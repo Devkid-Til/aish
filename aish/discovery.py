@@ -144,8 +144,73 @@ def _scan_tool_traces() -> List[str]:
     return hints
 
 
+# 本地 AI 代理/网关的「候选」配置：检测到工具痕迹就提示，但不主动发网络探测。
+# 网络探测脆弱（端口/IPv4v6/代理是否响应裸请求都不确定），所以只列出建议地址，
+# 由用户选择后再验证一次连通性——简单、可靠、每加一个工具只需加一行。
+_LOCAL_PROXY_CANDIDATES = [
+    # (痕迹判断函数, 工具名, 建议的 base_url, 说明)
+    (lambda h: (h / ".cc-switch").exists(),
+     "cc-switch", "http://127.0.0.1:15721", "本地代理"),
+    (lambda h: (h / ".claude-code-router").exists(),
+     "claude-code-router", "http://127.0.0.1:3456", "本地代理"),
+]
+
+
+def _scan_local_proxies() -> List[BackendConfig]:
+    """根据工具痕迹列出本地代理「候选」（不验证连通性）。
+
+    返回的候选用 source="local_proxy_candidate" 标记；CLI 应在用户选择后
+    调 verify_backend() 验证一次再使用，而不是默认它可用。
+    """
+    home = Path.home()
+    out: List[BackendConfig] = []
+    for trace_fn, tool_name, base, desc in _LOCAL_PROXY_CANDIDATES:
+        try:
+            if not trace_fn(home):
+                continue
+        except OSError:
+            continue
+        out.append(BackendConfig(
+            name=f"{tool_name} {desc}（{base}）",
+            provider="anthropic",
+            api_key=_env("ANTHROPIC_API_KEY") or "proxy",  # 代理通常自鉴权，占位即可
+            base_url=base,
+            model=_env("AISH_MODEL") or "claude-haiku-4-5-20251001",
+            source="local_proxy_candidate",
+        ))
+    return out
+
+
+def verify_backend(cfg: BackendConfig, timeout: int = 8) -> Tuple[bool, str]:
+    """用户选定后端后验证连通性。返回 (是否可用, 说明)。
+
+    对本地代理等候选后端，选定后调一次最小翻译请求确认可用。
+    """
+    from .llm import translate_to_command, LLMError
+    try:
+        probe = translate_to_command("list files", cfg)
+        if probe:
+            return True, "连接成功"
+        return False, "代理无响应内容"
+    except LLMError as e:
+        return False, str(e)
+    except Exception as e:  # 连接拒绝/超时等
+        return False, f"无法连接：{e}"
+
+
 def discover() -> Tuple[List[BackendConfig], List[str]]:
-    """返回 (可选用后端列表, 检测到但不可复用的提示列表)。"""
-    usable = _scan_env() + _scan_local_services()
+    """返回 (可选用后端列表, 检测到但不可复用的提示列表)。
+
+    探测来源（可扩展——新增来源只加一个 _scan_* 并拼进来）：
+      _scan_env             环境变量
+      _scan_local_services  本地服务（Ollama / LM Studio）
+      _scan_local_proxies   本地 AI 代理（cc-switch 等，按痕迹触发）
+      _scan_tool_traces     已知工具痕迹（仅提示，不可用）
+    """
+    usable = (
+        _scan_env()
+        + _scan_local_services()
+        + _scan_local_proxies()
+    )
     detected = _scan_tool_traces()
     return usable, detected
