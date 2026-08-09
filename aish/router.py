@@ -49,18 +49,23 @@ def classify(text: str) -> Route:
     if not stripped:
         return Route.COMMAND  # 空输入直接交给 shell（无害）
 
-    # 规则 1：含中文等非 ASCII → 自然语言
+    first_token = stripped.split()[0]
+    tokens = stripped.split()
+
+    # 规则 0（最高优先）：首词是「确定的命令」→ 整段就是命令，直接直通。
+    #   不管后续参数是否含中文：`ls 中文目录`、`git commit -m 修复` 都是命令。
+    #   必须放在中文判断之前，否则这类「命令+中文参数」会被误判成自然语言。
+    if shutil.which(first_token) is not None:      # 已安装的可执行文件
+        return Route.COMMAND
+    if stripped.startswith(_COMMAND_PREFIXES):
+        return Route.COMMAND                        # 内建/路径/符号开头
+
+    # 规则 1：含中文等非 ASCII 且首词不是命令 → 自然语言
     if _has_non_ascii(stripped):
         return Route.NATURAL
 
     # 规则 2：变量赋值 → 命令
     if _ASSIGNMENT_RE.match(stripped):
-        return Route.COMMAND
-
-    # 规则 3：第一个 token 是真实存在的可执行文件 → 命令
-    first_token = stripped.split()[0]
-    # 去掉可能的路径前缀，取 basename 判断
-    if shutil.which(first_token) is not None:
         return Route.COMMAND
 
     # 规则 3b：首词是命令形状但 which 找不到 → 查包管理器「是否可安装」，
@@ -69,10 +74,8 @@ def classify(text: str) -> Route:
     # 性能保护：is_installable 会调外部包管理器（~1s），只对「像命令」的输入触发：
     #   单个词（ffmpeg）或带命令参数（ffmpeg -i x …）；多个普通英文单词视为
     #   自然语言句子，直接跳过查询走后续逻辑，避免拖慢正常提问。
-    tokens = stripped.split()
     looks_commandish = (
         _CMD_TOKEN_RE.match(first_token)
-        and not _has_non_ascii(stripped)
         and (len(tokens) == 1 or any(t.startswith("-") for t in tokens[1:]))
     )
     if looks_commandish:
