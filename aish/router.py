@@ -38,9 +38,27 @@ _ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 # 命令名形状：小写字母/数字开头，可含 . _ + -（如 ffmpeg、python3、docker-compose）
 _CMD_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9._+-]*$")
 
+# 疑问意图标记：出现在命令后的中文文本里，说明用户在「问」这个命令，
+# 而不是要「执行」它。用于区分 `ls 中文目录`（命令+中文操作数 → 直通）
+# 与 `tar 命令怎么用`（询问 tar 的用法 → 交给 AI 回答）。
+_QUESTION_MARKERS = (
+    "怎么", "如何", "什么", "为啥", "为什么", "吗", "呢", "哪",
+    "用法", "意思", "区别", "含义", "原理", "是啥", "是什么",
+    "？", "?",
+)
+
 
 def _has_non_ascii(text: str) -> bool:
     return any(ord(ch) > 127 for ch in text)
+
+
+def _is_question_about(text_after_first_token: str) -> bool:
+    """判断「命令后面的那段文本」是否是在提问（而非操作数）。
+
+    含疑问词/疑问标点即视为提问。`ls 中文目录` 的「中文目录」不含这些 → False（是操作数）；
+    `tar 命令怎么用` 的「命令怎么用」含「怎么」→ True（在问用法）。
+    """
+    return any(marker in text_after_first_token for marker in _QUESTION_MARKERS)
 
 
 def classify(text: str) -> Route:
@@ -55,9 +73,14 @@ def classify(text: str) -> Route:
     # 规则 0（最高优先）：首词是「确定的命令」→ 整段就是命令，直接直通。
     #   不管后续参数是否含中文：`ls 中文目录`、`git commit -m 修复` 都是命令。
     #   必须放在中文判断之前，否则这类「命令+中文参数」会被误判成自然语言。
+    # 例外：命令后面跟的是「疑问」而非操作数时（`tar 命令怎么用`、`git 怎么撤销`），
+    #   用户是在「问」这个命令，不是要执行它——不直通，落到后面交给 AI 回答。
+    rest = stripped[len(first_token):]
     if shutil.which(first_token) is not None:      # 已安装的可执行文件
-        return Route.COMMAND
-    if stripped.startswith(_COMMAND_PREFIXES):
+        if not _is_question_about(rest):
+            return Route.COMMAND
+        # 是提问：继续往下走（含中文 → NATURAL，英文问句 → UNKNOWN 交 LLM）
+    elif stripped.startswith(_COMMAND_PREFIXES):
         return Route.COMMAND                        # 内建/路径/符号开头
 
     # 规则 1：含中文等非 ASCII 且首词不是命令 → 自然语言

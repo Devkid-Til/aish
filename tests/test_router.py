@@ -69,6 +69,34 @@ def test_mixed_git_commit_chinese_message():
     assert classify("git commit -m 修复登录问题") == Route.COMMAND
 
 
+# ---- 命令 + 疑问 → 不是执行，而是「问这个命令」→ 交 AI ----
+
+def test_command_followed_by_howto_question_is_natural():
+    # `tar 命令怎么用`：tar 虽装了，但用户在问用法，不是要执行
+    if shutil.which("tar") is None:
+        pytest.skip("系统无 tar")
+    assert classify("tar 命令怎么用") == Route.NATURAL
+
+
+def test_command_followed_by_what_question_is_natural():
+    if shutil.which("git") is None:
+        pytest.skip("系统无 git")
+    assert classify("git 是什么") == Route.NATURAL
+
+
+def test_command_followed_by_question_mark_is_natural():
+    if shutil.which("ls") is None:
+        pytest.skip("系统无 ls")
+    assert classify("ls 这个命令吗？") == Route.NATURAL
+
+
+def test_command_with_chinese_operand_still_command():
+    # 操作数里没有疑问词：仍是「命令+中文操作数」，直通执行
+    if shutil.which("ls") is None:
+        pytest.skip("系统无 ls")
+    assert classify("ls 月嫂服务合同20250803") == Route.COMMAND
+
+
 # ---- 纯自然语言 → NATURAL ----
 
 def test_chinese_is_natural():
