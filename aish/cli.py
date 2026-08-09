@@ -228,9 +228,60 @@ def repl(cfg: BackendConfig) -> None:
         handle_input(line, cfg)
 
 
+def _cmd_route(text: str) -> None:
+    """只输出路由结果（command/natural/unknown/not_installed），供 shell hook 用。"""
+    route = classify(text)
+    # 命令直通 / 未安装 都视为「命令类」由 shell 正常执行（未安装由执行兜底）
+    if route in (Route.COMMAND, Route.NOT_INSTALLED):
+        print("command")
+    else:
+        print("natural")
+
+
+def _cmd_translate(text: str) -> None:
+    """只翻译不执行：把自然语言翻成命令并打印，供 shell hook 填回命令行。"""
+    cfg = load_saved()
+    if not cfg or (not cfg.api_key and cfg.provider != "ollama"):
+        # 没配置后端：静默失败（输出空），由 hook 决定 fallback
+        return
+    try:
+        cmd = translate_to_command(text, cfg)
+        if cmd:
+            print(cmd)
+    except LLMError:
+        return  # 失败输出空，hook 会原样交给 shell
+
+
 def main() -> None:
     args = sys.argv[1:]
 
+    # ---- 子命令：不触发后端选择交互，先分流 ----
+    if args and args[0] == "shell-init":
+        from .shell import zsh_init
+        shell = args[1] if len(args) > 1 else "zsh"
+        if shell != "zsh":
+            print("目前仅支持 zsh。", file=sys.stderr)
+            sys.exit(2)
+        print(zsh_init())
+        return
+    if args and args[0] == "shell-install":
+        from .shell import install
+        print(install())
+        return
+    if args and args[0] == "shell-uninstall":
+        from .shell import uninstall
+        print(uninstall())
+        return
+    if args and args[0] == "route":
+        text = " ".join(a for a in args[1:] if a != "--")
+        _cmd_route(text)
+        return
+    if args and args[0] == "translate":
+        text = " ".join(a for a in args[1:] if a != "--")
+        _cmd_translate(text)
+        return
+
+    # ---- 常规：选择后端 → 单条 / REPL ----
     force_config = "--config" in args
     args = [a for a in args if a != "--config"]
 
