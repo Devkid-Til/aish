@@ -16,7 +16,7 @@ from typing import Optional
 from .router import classify, Route
 from .config import BackendConfig, load_saved, save_selected, load_readonly_whitelist
 from .discovery import discover
-from .llm import interpret, translate_to_command, LLMError, Interpretation
+from .llm import interpret, translate_to_command, LLMError, Interpretation, _EPHEMERAL_CONTEXT
 from .memory import Memory, Turn
 from .executor import (
     assess_risk, run_command, run_captured, confirm, Risk,
@@ -342,6 +342,11 @@ def handle_input(user_input: str, cfg: BackendConfig,
     # ---- agentic loop：AI 可自主「看一眼」(LOOK) 收集上下文，再作答/操作 ----
     history = memory.to_messages() if memory is not None else []
     history = list(history)          # 拷贝，loop 内的探查结果只进这份临时历史
+    if memory is None:
+        # 即时/无记忆模式（shell hook 单条调用）：把「无记忆、可用 LOOK 主动查」的
+        # 情境指引并入当前这条输入（而不是单独一条 user 消息）——否则 history 为空时
+        # 会出现「情境(user) + 输入(user)」两条相连，破坏 Anthropic 的角色交替约束。
+        text = f"{_EPHEMERAL_CONTEXT}\n\n【用户的提问】\n{text}"
     looks_used = 0                   # 已自主执行的只读命令数
     actions_used = 0                 # 自主动作总数（LOOK+CMD 合计），防失控死循环
     executed_cmds = set()            # 本轮 loop 已执行过的命令，用于防空转提示
