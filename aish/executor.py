@@ -46,29 +46,67 @@ _DANGEROUS_PATTERNS = [
     r">\s*/dev/sd[a-z]",                          # 写裸设备
 ]
 
-# 只读安全命令白名单
+# 只读安全命令白名单（首词匹配）。
+# 注意：绝不能包含「命令包装器」（env/xargs/nice/stdbuf/timeout/nohup/watch/sudo...）——
+# 它们的"首词"不代表真实命令，`env sh` 的首词是 env 但跑的是 sh。
 _SAFE_COMMANDS = {
     "ls", "pwd", "cat", "echo", "df", "du", "ps", "top", "htop", "head",
     "tail", "grep", "find", "which", "whoami", "date", "uname", "history",
-    "env", "printenv", "wc", "file", "stat", "tree", "hostname", "uptime",
+    "printenv", "wc", "file", "stat", "tree", "hostname", "uptime",
     "git status", "git log", "git diff", "git branch", "git show",
 }
 
+# 命令包装器：首词是个"运行别的命令"的壳。对其分级必须剥掉壳、取真实命令重新判。
+# 否则 `env sh`、`xargs rm` 会因壳被判只读而漏过。
+_WRAPPERS = {"env", "xargs", "nice", "stdbuf", "timeout", "nohup", "watch", "time", "command", "exec"}
 
 # 即便首词是只读命令，出现这些元字符/写标志也意味着可能有副作用，
 # 此时绝不能判 SAFE（否则 LOOK 会把 "find . -delete"、"cat x > y"、
 # "ls `rm -rf ~`" 这类当成纯只读而自动执行）。判 SAFE 前先挡掉它们。
 _WRITE_METACHARS = (">", "<", ";", "|", "&&", "||", "`", "$(", "&")
 _WRITE_FLAGS = (
-    "-delete", "--delete", "-exec", "-execdir",   # find 的副作用标志
+    "-delete", "--delete", "-exec", "-execdir",   # find 的「执行命令」标志
+    "-ok", "-okdir",                               # find 的交互式执行（同 -exec 攻击面）
+    "-fprintf", "-fprint", "-fprint0", "-fls",     # find 的「写文件」标志
     "-w", "--write",                               # 写模式
 )
+
+
+def _unwrap(tokens: list) -> list:
+    """剥掉命令包装器与「VAR=值」前缀，返回真实命令的 tokens。
+
+    例：['env', 'FOO=1', 'sh', '-i'] → ['sh', '-i']；['nice', '-n', '5', 'rm', 'x'] → ['rm', 'x']。
+    只剥一层已知包装器；剥不出真实命令时原样返回。
+    """
+    if not tokens or tokens[0] not in _WRAPPERS:
+        return tokens
+    rest = tokens[1:]
+    # 跳过包装器自身的选项（-i / -n 5 / -- 等）与 VAR=val 赋值
+    i = 0
+    while i < len(rest):
+        t = rest[i]
+        if t == "--":
+            i += 1
+            break
+        if t.startswith("-"):
+            # 有的选项带值（如 nice -n 5、timeout 10）：-n/-t 后跟一个非选项值则一并跳过
+            if t in ("-n", "-t", "-s", "-u", "-g") and i + 1 < len(rest):
+                i += 2
+            else:
+                i += 1
+            continue
+        if "=" in t and not t.startswith("="):
+            i += 1
+            continue
+        break
+    return rest[i:] if i < len(rest) else tokens
 
 
 def assess_risk(command: str) -> Risk:
     """对一条命令做风险分级。
 
     判定顺序：高危模式 → DANGEROUS；
+    剥掉命令包装器（env/nice/xargs…）取真实命令；
     含写元字符/写标志 → 至多 WRITE（绝不 SAFE）；
     纯只读首词 + 干净参数 → SAFE；其余 → WRITE。
     """
@@ -79,9 +117,12 @@ def assess_risk(command: str) -> Risk:
         if re.search(pattern, cmd, re.IGNORECASE):
             return Risk.DANGEROUS
 
+    # 剥掉命令包装器取真实命令（env sh → sh），否则壳会骗过只读首词判定
+    tokens = _unwrap(cmd.split())
+    real_cmd = " ".join(tokens)
+
     # 含写元字符或写标志 → 不可能是纯只读，至少 WRITE
     has_meta = any(m in cmd for m in _WRITE_METACHARS)
-    tokens = cmd.split()
     has_write_flag = any(t in _WRITE_FLAGS for t in tokens[1:])
     if has_meta or has_write_flag:
         return Risk.WRITE
@@ -89,8 +130,8 @@ def assess_risk(command: str) -> Risk:
     first = tokens[0] if tokens else ""
     if first in _SAFE_COMMANDS:
         return Risk.SAFE
-    # 命中 git 只读子命令（"git status" 这类复合前缀）
-    if any(cmd.startswith(s) for s in _SAFE_COMMANDS if " " in s):
+    # 命中 git 只读子命令（"git status" 这类复合前缀），用剥壳后的真实命令比
+    if any(real_cmd.startswith(s) for s in _SAFE_COMMANDS if " " in s):
         return Risk.SAFE
 
     return Risk.WRITE

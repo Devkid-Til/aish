@@ -89,7 +89,7 @@ def clear_saved() -> None:
 _DEFAULT_READONLY: List[str] = [
     "ls", "cat", "grep", "find", "pwd", "which", "echo", "head", "tail",
     "less", "more", "df", "du", "free", "ps", "top", "stat", "file", "tree",
-    "wc", "sort", "uniq", "env", "printenv", "date", "uname", "whoami", "id",
+    "wc", "sort", "uniq", "printenv", "date", "uname", "whoami", "id",
     "hostname", "uptime", "history",
     "git status", "git log", "git diff", "git show", "git branch",
     "git remote", "git ls-files", "git rev-parse", "git blame",

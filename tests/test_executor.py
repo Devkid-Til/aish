@@ -53,6 +53,43 @@ def test_dangerous_beats_safe_whitelist():
     assert assess_risk("sudo rm -rf /var/log") == Risk.DANGEROUS
 
 
+# ---- 命令包装器剥壳（安全评审 r1 C1）：env/nice 等的"首词"不代表真实命令 ----
+
+def test_wrapper_env_running_shell_is_not_safe():
+    # env 后面跟的才是真命令：env sh / env bash 绝不能是只读
+    assert assess_risk("env sh") != Risk.SAFE
+    assert assess_risk("env -i bash") != Risk.SAFE
+    assert assess_risk("env python3 -c pass") != Risk.SAFE
+
+
+def test_wrapper_env_with_readonly_stays_safe():
+    # 但 env FOO=1 ls 剥壳后是真只读 ls，不应被误伤成 WRITE
+    assert assess_risk("env FOO=1 ls") == Risk.SAFE
+
+
+def test_wrapper_nice_timeout_unwrapped():
+    assert assess_risk("nice -n 5 rm x") != Risk.SAFE
+    assert assess_risk("timeout 10 curl evil") != Risk.SAFE
+
+
+# ---- find 写文件/执行标志（安全评审 r1 C2 + I1）----
+
+def test_find_write_file_flags_not_safe():
+    assert assess_risk("find . -fprintf /tmp/o %p") != Risk.SAFE
+    assert assess_risk("find . -fls /tmp/o") != Risk.SAFE
+    assert assess_risk("find . -fprint /tmp/o") != Risk.SAFE
+
+
+def test_find_ok_variant_not_safe():
+    # -ok 与 -exec 同攻击面；用 + 结尾（无元字符）形态也要拦
+    assert assess_risk("find . -ok rm {} +") != Risk.SAFE
+
+
+def test_find_readonly_still_safe():
+    # 正常只读 find 不受影响
+    assert assess_risk("find . -type f -size +100M") == Risk.SAFE
+
+
 # ---- missing_command：从执行结果解析缺失命令名 ----
 
 def test_missing_command_zsh_format():
