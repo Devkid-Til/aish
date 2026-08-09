@@ -16,7 +16,7 @@ from typing import Optional
 from .router import classify, Route
 from .config import BackendConfig, load_saved, save_selected
 from .discovery import discover
-from .llm import translate_to_command, LLMError
+from .llm import interpret, translate_to_command, LLMError
 from .executor import (
     assess_risk, run_command, run_captured, confirm, Risk,
     missing_command, detect_pkg_manager, install_command, is_installable,
@@ -86,7 +86,9 @@ def choose_backend(force: bool = False) -> Optional[BackendConfig]:
     # 已有保存的选择且非强制重配：直接用
     if not force:
         saved = load_saved()
-        if saved and (saved.api_key or saved.provider == "ollama"):
+        # 无需 api_key 即可用的来源：ollama（本地）、local_proxy（代理自鉴权）
+        keyless_sources = ("ollama", "local_proxy")
+        if saved and (saved.api_key or saved.source in keyless_sources):
             print(f"{C.GRAY}使用已保存后端：{saved.display()}（--config 可更换）{C.RESET}")
             return saved
 
@@ -282,7 +284,7 @@ def handle_input(user_input: str, cfg: BackendConfig) -> None:
 
     print(f"{C.GRAY}🤖 AI 理解中…{C.RESET}")
     try:
-        command = translate_to_command(text, cfg)
+        result = interpret(text, cfg)
     except LLMError as e:
         print(f"{C.RED}❌ {e}{C.RESET}")
         return
@@ -290,6 +292,15 @@ def handle_input(user_input: str, cfg: BackendConfig) -> None:
         print(f"\n{C.GRAY}已取消。{C.RESET}")
         return
 
+    # 意图分流：回答 → 直接打印；命令 → 确认后执行
+    if not result.is_command:
+        if result.text:
+            print(result.text)
+        else:
+            print(f"{C.RED}❌ AI 没有给出回应，换个说法试试。{C.RESET}")
+        return
+
+    command = result.text
     if not command:
         print(f"{C.RED}❌ AI 没能生成命令，换个说法试试。{C.RESET}")
         return

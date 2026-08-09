@@ -61,3 +61,45 @@ def test_parse_diagnosis_empty():
     reason, fix = parse_diagnosis("")
     assert reason == ""
     assert fix == ""
+
+
+# ---- parse_interpretation：意图分流（命令 vs 回答）----
+
+def test_interpret_command_prefix():
+    from aish.llm import parse_interpretation
+    r = parse_interpretation("CMD: df -h")
+    assert r.is_command and r.text == "df -h"
+
+
+def test_interpret_answer_prefix():
+    from aish.llm import parse_interpretation
+    r = parse_interpretation("ANSWER: 你好！有什么可以帮你的？")
+    assert not r.is_command and "你好" in r.text
+
+
+def test_interpret_lowercase_prefix():
+    from aish.llm import parse_interpretation
+    r = parse_interpretation("cmd: ls -la")
+    assert r.is_command and r.text == "ls -la"
+
+
+def test_interpret_command_strips_code_block():
+    from aish.llm import parse_interpretation
+    r = parse_interpretation("CMD: ```bash\ndf -h\n```")
+    assert r.is_command and r.text == "df -h"
+
+
+def test_interpret_fallback_command_without_prefix():
+    import shutil
+    import pytest
+    if shutil.which("df") is None:
+        pytest.skip("无 df")
+    from aish.llm import parse_interpretation
+    r = parse_interpretation("df -h")   # 无前缀但首词是命令
+    assert r.is_command and r.text == "df -h"
+
+
+def test_interpret_fallback_answer_without_prefix():
+    from aish.llm import parse_interpretation
+    r = parse_interpretation("你好呀，今天天气怎么样")  # 无前缀且非命令
+    assert not r.is_command

@@ -11,6 +11,7 @@ provider 类型：
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 
 from .config import BackendConfig
@@ -20,15 +21,23 @@ class LLMError(Exception):
     pass
 
 
-_SYSTEM_PROMPT = """你是一个终端命令翻译器。把用户的自然语言需求转换成一条可直接执行的 shell 命令。
+_SYSTEM_PROMPT = """你是终端智能助手。先判断用户输入的意图，再决定怎么回应。
 
-严格要求：
-1. 只输出命令本身，不要任何解释、不要 markdown 代码块、不要反引号。
-2. 只输出一行命令。如果需要多步，用 && 连接成一行。
-3. 优先使用「运行环境」里已安装的工具；目标系统以运行环境为准。
-4. 生成的命令默认在「当前目录」下执行，路径请用相对路径或基于当前目录。
-5. 如果用户需求有破坏性，依然只输出命令，由调用方负责确认。
-6. 如果用户输入本来就是一条合法的 shell 命令，原样返回，不要改动。
+意图分两类：
+
+A) 用户想让系统做某个操作（查文件、装软件、改配置、跑任务等）
+   → 第一行输出：CMD: <一条可直接执行的 shell 命令>
+   要求：命令只一行（多步用 && 连接）；优先用「运行环境」里已安装的工具；
+        默认在「当前目录」执行，用相对路径；有破坏性也照常输出（调用方负责确认）。
+
+B) 用户在对话 / 提问 / 咨询（打招呼、问概念、问命令怎么用、闲聊等），并不想立刻执行操作
+   → 第一行输出：ANSWER: <用自然语言直接回答，简洁友好，用用户的语言>
+
+严格规则：
+1. 必须用 CMD: 或 ANSWER: 开头，二选一，不要两个都输出。
+2. 不要用 markdown 代码块、不要反引号包裹。
+3. 如果用户输入本来就是一条合法 shell 命令，输出 CMD: <原样命令>。
+4. 拿不准时：若输入像「想做件事」选 CMD，像「想说句话/问个问题」选 ANSWER。
 """
 
 
@@ -161,9 +170,55 @@ def _chat(text: str, cfg: BackendConfig, system: str | None = None) -> str:
         return _translate_openai_compat(text, cfg, system)
 
 
+class Interpretation:
+    """AI 对自然语言输入的理解结果：要么是要执行的命令，要么是自然语言回答。"""
+
+    def __init__(self, kind: str, text: str):
+        self.kind = kind    # "command" | "answer"
+        self.text = text    # 命令文本 或 回答文本
+
+    @property
+    def is_command(self) -> bool:
+        return self.kind == "command"
+
+    def __repr__(self) -> str:
+        return f"Interpretation({self.kind!r}, {self.text!r})"
+
+
+def parse_interpretation(raw: str) -> Interpretation:
+    """解析 AI 返回的 CMD:/ANSWER: 前缀。纯函数，便于测试。
+
+    容错：模型没按格式输出时——首词是可执行命令则当命令，否则当回答。
+    """
+    text = (raw or "").strip()
+    # 标准前缀
+    for prefix, kind in (("CMD:", "command"), ("ANSWER:", "answer")):
+        if text.upper().startswith(prefix):
+            body = text[len(prefix):].strip()
+            if kind == "command":
+                body = _clean_command(body)
+            return Interpretation(kind, body)
+
+    # 无前缀的兜底：清理后首词是真实命令 → 命令；否则 → 回答
+    cleaned = _clean_command(text)
+    first = cleaned.split()[0] if cleaned.split() else ""
+    if first and shutil.which(first):
+        return Interpretation("command", cleaned)
+    return Interpretation("answer", text)
+
+
+def interpret(natural_text: str, cfg: BackendConfig) -> Interpretation:
+    """理解自然语言输入，返回命令或回答。"""
+    return parse_interpretation(_chat(natural_text, cfg))
+
+
 def translate_to_command(natural_text: str, cfg: BackendConfig) -> str:
-    """把自然语言翻译成清理后的单行命令。"""
-    return _clean_command(_chat(natural_text, cfg))
+    """只取命令（兼容旧调用：verify 等只需要命令的场景）。
+
+    若 AI 判断为回答而非命令，返回空串。
+    """
+    r = interpret(natural_text, cfg)
+    return r.text if r.is_command else ""
 
 
 _DIAGNOSE_PROMPT = """你是一个终端命令诊断助手。用户执行了一条命令但失败了。根据命令、错误输出和运行环境，分析原因并给出修复。
