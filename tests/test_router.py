@@ -1,0 +1,106 @@
+"""路由分类测试（router.classify）。
+
+只测确定性规则；is_installable（联网查包管理器）一律 mock 掉，
+避免 CI 依赖网络 / 本机包管理器。
+"""
+
+from __future__ import annotations
+
+import shutil
+
+import pytest
+
+from aish import router
+from aish.router import classify, Route
+
+
+@pytest.fixture(autouse=True)
+def no_installable(monkeypatch):
+    """默认所有命令都「不可安装」，避免 is_installable 联网/依赖本机环境。
+
+    需要测 NOT_INSTALLED 的用例用自己的 monkeypatch 覆盖。
+    """
+    monkeypatch.setattr("aish.executor.is_installable", lambda name: False)
+    yield
+
+
+# ---- 已安装命令 → COMMAND ----
+
+def test_real_command_is_command():
+    # ls 几乎必然存在；用它断言「which 找到 → 命令」
+    if shutil.which("ls") is None:
+        pytest.skip("系统无 ls")
+    assert classify("ls -la") == Route.COMMAND
+
+
+def test_git_status_is_command():
+    if shutil.which("git") is None:
+        pytest.skip("系统无 git")
+    assert classify("git status") == Route.COMMAND
+
+
+def test_builtin_prefix_is_command():
+    # cd / echo 等内建在 _COMMAND_PREFIXES 里，即使 which 找不到也判命令
+    assert classify("cd /tmp") == Route.COMMAND
+    assert classify("echo hello") == Route.COMMAND
+
+
+def test_assignment_is_command():
+    assert classify("FOO=bar") == Route.COMMAND
+    assert classify("PATH=/usr/bin ls") == Route.COMMAND
+
+
+def test_pipe_metachar_is_command():
+    # 含 shell 元字符 → 命令（即便首词不是已装命令）
+    assert classify("somecmd | grep x") == Route.COMMAND
+
+
+# ---- 混合输入：命令 + 中文参数 → COMMAND ----
+
+def test_mixed_command_with_chinese_arg():
+    if shutil.which("ls") is None:
+        pytest.skip("系统无 ls")
+    assert classify("ls 中文目录") == Route.COMMAND
+
+
+def test_mixed_git_commit_chinese_message():
+    if shutil.which("git") is None:
+        pytest.skip("系统无 git")
+    assert classify("git commit -m 修复登录问题") == Route.COMMAND
+
+
+# ---- 纯自然语言 → NATURAL ----
+
+def test_chinese_is_natural():
+    assert classify("查看磁盘占用") == Route.NATURAL
+    assert classify("把大于100M的文件删了") == Route.NATURAL
+
+
+# ---- 英文问句 → UNKNOWN（交 LLM 兜底）----
+
+def test_english_sentence_is_unknown():
+    # 多个普通英文单词、首词不是命令 → UNKNOWN
+    assert classify("show me large files") == Route.UNKNOWN
+    assert classify("undo last commit") == Route.UNKNOWN
+
+
+# ---- 空输入 ----
+
+def test_empty_is_command():
+    assert classify("") == Route.COMMAND
+    assert classify("   ") == Route.COMMAND
+
+
+# ---- 未安装命令 → NOT_INSTALLED（需 mock is_installable 为 True）----
+
+def test_not_installed_when_installable(monkeypatch):
+    monkeypatch.setattr("aish.executor.is_installable", lambda name: True)
+    # 首词是命令形状、which 找不到、is_installable 查得到 → NOT_INSTALLED
+    assert classify("somefaketool123") == Route.NOT_INSTALLED
+    assert classify("somefaketool123 -i in out") == Route.NOT_INSTALLED
+
+
+def test_not_installed_requires_commandish_shape(monkeypatch):
+    # 即便 is_installable 为 True，多词英文句子也不应被判为未安装命令
+    monkeypatch.setattr("aish.executor.is_installable", lambda name: True)
+    assert classify("show me large files") == Route.UNKNOWN

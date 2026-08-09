@@ -15,8 +15,16 @@ keywords = ["ai", "shell", "terminal", "llm", "natural-language", "cli"]
 # MVP 零第三方依赖：LLM 调用用标准库 urllib，后续可加 openai/rich 等
 dependencies = []
 
+[project.optional-dependencies]
+# 开发/测试依赖：pipx install -e ".[dev]"
+dev = ["pytest>=7"]
+
 [project.scripts]
 aish = "aish.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["aish*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
