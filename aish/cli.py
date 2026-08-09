@@ -20,6 +20,7 @@ from .llm import translate_to_command, LLMError
 from .executor import (
     assess_risk, run_command, run_captured, confirm, Risk,
     missing_command, detect_pkg_manager, install_command, is_installable,
+    _ask,
 )
 
 
@@ -31,7 +32,15 @@ class C:
 # ---------- 后端选择 / 配置 ----------
 
 def _interactive_add() -> Optional[BackendConfig]:
-    """交互式录入一个新后端（当系统里一个可用后端都没有时）。"""
+    """交互式录入一个新后端（当系统里一个可用后端都没有时）。Ctrl+C 中止返回 None。"""
+    try:
+        return _interactive_add_inner()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return None
+
+
+def _interactive_add_inner() -> Optional[BackendConfig]:
     print(f"\n{C.BOLD}交互式配置新后端{C.RESET}")
     print("  1) DeepSeek        （中文好、便宜，推荐）")
     print("  2) OpenAI 兼容     （自定义 base_url）")
@@ -91,7 +100,10 @@ def choose_backend(force: bool = False) -> Optional[BackendConfig]:
         for i, b in enumerate(options, 1):
             print(f"  {C.GREEN}{i}){C.RESET} {b.display()}")
         print(f"  {C.GREEN}{len(options)+1}){C.RESET} 手动配置新后端")
-        sel = input(f"选择 [1-{len(options)+1}]: ").strip()
+        sel = _ask(f"选择 [1-{len(options)+1}]: ")
+        if sel is None:
+            print(f"{C.GRAY}已取消。{C.RESET}")
+            return None
         try:
             idx = int(sel)
         except ValueError:
@@ -113,8 +125,8 @@ def choose_backend(force: bool = False) -> Optional[BackendConfig]:
 
     # 持久化：手动录入的 Key 询问是否保存；env/ollama 直接存引用
     if chosen.source == "manual" and chosen.api_key:
-        keep = input("保存该配置到 ~/.config/aish/config.json 以便下次使用？[Y/n] ").strip().lower()
-        persist = keep in ("", "y", "yes")
+        keep = _ask("保存该配置到 ~/.config/aish/config.json 以便下次使用？[Y/n] ")
+        persist = keep is not None and keep.lower() in ("", "y", "yes")
         path = save_selected(chosen, persist_key=persist)
         if not persist:
             print(f"{C.YELLOW}未保存 Key，仅本次会话有效。{C.RESET}")
@@ -139,8 +151,8 @@ def _offer_install(cmd_name: str, rerun: str) -> None:
     pm = detect_pkg_manager()
     print(f"{C.YELLOW}⚠️  命令 {C.BOLD}{cmd_name}{C.RESET}{C.YELLOW} 未安装。{C.RESET}")
     print(f"{C.BLUE}💡 可用 {pm['name']} 安装：{C.RESET} {C.BOLD}{install_cmd}{C.RESET}")
-    ans = input("现在安装吗？[Y/n] ").strip().lower()
-    if ans not in ("", "y", "yes"):
+    ans = _ask("现在安装吗？[Y/n] ")
+    if ans is None or ans.lower() not in ("", "y", "yes"):
         print(f"{C.GRAY}已取消安装。{C.RESET}")
         return
     code = run_command(install_cmd)
@@ -159,6 +171,9 @@ def _diagnose(command: str, output: str, cfg: BackendConfig) -> None:
         result = diagnose_failure(command, output, cfg)
     except LLMError as e:
         print(f"{C.RED}❌ {e}{C.RESET}")
+        return
+    except KeyboardInterrupt:
+        print(f"\n{C.GRAY}已取消。{C.RESET}")
         return
     if not result:
         print(f"{C.RED}❌ AI 没能给出分析。{C.RESET}")
@@ -183,6 +198,9 @@ def _execute_checked(command: str, cfg: BackendConfig | None = None) -> None:
     code, out = run_captured(command)
     if code == 0:
         return
+    if code == 130:
+        # 用户 Ctrl+C 主动中断了命令：不是失败，安静返回，不触发诊断
+        return
     miss = missing_command(code, out)
     if miss is None and code == 127:
         # 退出码 127 但解析不出名字 → 用首词兜底
@@ -194,11 +212,7 @@ def _execute_checked(command: str, cfg: BackendConfig | None = None) -> None:
     # 非 127 的失败：提示可按 ? 诊断
     print(f"{C.GRAY}(退出码 {code}){C.RESET}")
     if cfg is not None:
-        try:
-            ans = input(f"{C.GRAY}按 ? 让 AI 分析原因，其它键跳过：{C.RESET}").strip()
-        except (EOFError, KeyboardInterrupt):
-            print()
-            return
+        ans = _ask(f"{C.GRAY}按 ? 让 AI 分析原因，其它键跳过：{C.RESET}")
         if ans == "?":
             _diagnose(command, out, cfg)
 
@@ -226,6 +240,9 @@ def handle_input(user_input: str, cfg: BackendConfig) -> None:
     except LLMError as e:
         print(f"{C.RED}❌ {e}{C.RESET}")
         return
+    except KeyboardInterrupt:
+        print(f"\n{C.GRAY}已取消。{C.RESET}")
+        return
 
     if not command:
         print(f"{C.RED}❌ AI 没能生成命令，换个说法试试。{C.RESET}")
@@ -250,7 +267,12 @@ def repl(cfg: BackendConfig) -> None:
     while True:
         try:
             line = input(f"{C.GREEN}aish>{C.RESET} ")
-        except (EOFError, KeyboardInterrupt):
+        except KeyboardInterrupt:
+            # Ctrl+C：清掉当前行，回到新提示符（像 shell 一样），不退出 REPL
+            print()
+            continue
+        except EOFError:
+            # Ctrl+D：退出
             print(f"\n{C.GRAY}再见 👋{C.RESET}")
             break
         s = line.strip()
@@ -326,10 +348,15 @@ def main() -> None:
     if not cfg:
         sys.exit(1)
 
-    if args:
-        handle_input(" ".join(args), cfg)
-    else:
-        repl(cfg)
+    try:
+        if args:
+            handle_input(" ".join(args), cfg)
+        else:
+            repl(cfg)
+    except KeyboardInterrupt:
+        # 顶层兜底：任何遗漏的 Ctrl+C 都优雅退出，不抛栈
+        print(f"\n{C.GRAY}已中断。{C.RESET}")
+        sys.exit(130)
 
 
 if __name__ == "__main__":

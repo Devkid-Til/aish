@@ -14,6 +14,19 @@ from enum import Enum
 from typing import Optional, Tuple
 
 
+def _ask(prompt: str) -> Optional[str]:
+    """统一的用户输入：优雅处理 Ctrl+C / Ctrl+D。
+
+    返回 None 表示用户中断（取消）；否则返回输入文本（已 strip）。
+    中断时不抛栈，只换行，由调用方决定如何收尾。
+    """
+    try:
+        return input(prompt).strip()
+    except (EOFError, KeyboardInterrupt):
+        print()  # 换行，避免提示符粘在输入行
+        return None
+
+
 class Risk(Enum):
     SAFE = "safe"          # 只读操作：ls, cat, df, ps...
     WRITE = "write"        # 写入/修改：cp, mv, mkdir, git commit...
@@ -62,22 +75,33 @@ def assess_risk(command: str) -> Risk:
 
 
 def run_command(command: str) -> int:
-    """用当前 shell 执行命令，返回退出码。输出直接走终端。"""
+    """用当前 shell 执行命令，返回退出码。输出直接走终端。
+
+    Ctrl+C 中断命令时返回 130（128+SIGINT，shell 惯例），不抛栈。
+    """
     # 用 shell=True 让用户可以用管道、重定向等；继承当前终端的 stdin/stdout/stderr
-    completed = subprocess.run(command, shell=True)
-    return completed.returncode
+    try:
+        completed = subprocess.run(command, shell=True)
+        return completed.returncode
+    except KeyboardInterrupt:
+        print()
+        return 130
 
 
 def run_captured(command: str) -> Tuple[int, str]:
     """执行命令并捕获 stdout+stderr，返回 (退出码, 合并输出)。
 
     用于需要检查失败原因（如 command not found）的场景。输出仍会回显到终端，
-    以免用户看不到结果。
+    以免用户看不到结果。Ctrl+C 中断返回 (130, 已捕获的部分输出)。
     """
-    proc = subprocess.run(
-        command, shell=True,
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-    )
+    try:
+        proc = subprocess.run(
+            command, shell=True,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        )
+    except KeyboardInterrupt:
+        print()
+        return 130, ""
     out = proc.stdout or ""
     if out:
         print(out, end="" if out.endswith("\n") else "\n")
@@ -181,7 +205,7 @@ def is_installable(pkg: str, timeout: int = 8) -> bool:
 
 
 def confirm(command: str, risk: Risk) -> bool:
-    """根据风险等级决定是否确认。返回 True 表示执行。"""
+    """根据风险等级决定是否确认。返回 True 表示执行。中断（Ctrl+C）视为取消。"""
     if risk == Risk.SAFE:
         return True  # 只读命令直接执行，不打扰
 
@@ -189,9 +213,9 @@ def confirm(command: str, risk: Risk) -> bool:
     if risk == Risk.DANGEROUS:
         print(f"\n⚠️  【高危命令】请仔细确认：")
         print(f"    {command}")
-        ans = input("确认执行？输入 yes 才会执行 [yes/N]: ").strip().lower()
-        return ans == "yes"
+        ans = _ask("确认执行？输入 yes 才会执行 [yes/N]: ")
+        return ans is not None and ans.lower() == "yes"
 
     # WRITE：普通确认
-    ans = input(f"执行以上命令？[Y/n] ").strip().lower()
-    return ans in ("", "y", "yes")
+    ans = _ask(f"执行以上命令？[Y/n] ")
+    return ans is not None and ans.lower() in ("", "y", "yes")
