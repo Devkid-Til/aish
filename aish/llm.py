@@ -237,13 +237,14 @@ def interpret(natural_text: str, cfg: BackendConfig,
 
 
 def translate_to_command(natural_text: str, cfg: BackendConfig) -> str:
-    """只取命令（兼容旧调用：verify / hook，只需要命令的场景）。
+    """只取命令（供 hook 填回命令行 / verify 探活）。
 
-    **保持无状态**（不带 history）：hook 每次是独立新进程，verify 只是探活，
-    都不需要也不应该带记忆。若 AI 判断为回答而非命令，返回空串。
+    **保持无状态**（不带 history）：hook 每次是独立新进程，verify 只是探活。
+    look 和 command 对 hook 而言都是「该填回命令行的命令」，故都取其文本；
+    仅当 AI 判定为纯对话（answer）时返回空串——由 hook 决定如何兜底。
     """
     r = interpret(natural_text, cfg)   # 不传 history → 无状态
-    return r.text if r.is_command else ""
+    return r.text if r.kind in ("command", "look") else ""
 
 
 _DIAGNOSE_PROMPT = """你是一个终端命令诊断助手。用户执行了一条命令但失败了。根据命令、错误输出和运行环境，分析原因并给出修复。

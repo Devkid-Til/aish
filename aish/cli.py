@@ -478,7 +478,9 @@ def _cmd_route(text: str) -> None:
 def _cmd_translate(text: str) -> None:
     """只翻译不执行：把自然语言翻成命令并打印，供 shell hook 填回命令行。"""
     cfg = load_saved()
-    if not cfg or (not cfg.api_key and cfg.provider != "ollama"):
+    # 无需 api_key 即可用的来源：ollama（本地）、local_proxy（代理自鉴权，如 cc-switch）
+    keyless_sources = ("ollama", "local_proxy")
+    if not cfg or (not cfg.api_key and cfg.source not in keyless_sources and cfg.provider != "ollama"):
         # 没配置后端：静默失败（输出空），由 hook 决定 fallback
         return
     try:
