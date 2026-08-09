@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+from typing import List, Optional
 
 from .config import BackendConfig
 
@@ -99,7 +100,8 @@ def _post(url: str, payload: dict, headers: dict, timeout: int = 30) -> dict:
         raise LLMError(f"LLM 返回非 JSON: {body_text[:300]}") from e
 
 
-def _translate_openai_compat(text: str, cfg: BackendConfig, system: str | None = None) -> str:
+def _translate_openai_compat(text: str, cfg: BackendConfig, system: str | None = None,
+                             history: Optional[List[dict]] = None) -> str:
     base = cfg.base_url.rstrip("/")
     # Ollama 的 OpenAI 兼容端点与原生 /api/chat 不同，这里统一走 /v1/chat/completions 或 /api
     url = base + "/v1/chat/completions"
@@ -107,6 +109,7 @@ def _translate_openai_compat(text: str, cfg: BackendConfig, system: str | None =
         "model": cfg.model,
         "messages": [
             {"role": "system", "content": system or _build_system_prompt()},
+            *(history or []),                      # 历史插在 system 之后、当前输入之前
             {"role": "user", "content": text},
         ],
         "temperature": 0.1,
@@ -118,14 +121,15 @@ def _translate_openai_compat(text: str, cfg: BackendConfig, system: str | None =
         raise LLMError(f"返回格式异常: {str(body)[:300]}") from e
 
 
-def _translate_anthropic(text: str, cfg: BackendConfig, system: str | None = None) -> str:
+def _translate_anthropic(text: str, cfg: BackendConfig, system: str | None = None,
+                         history: Optional[List[dict]] = None) -> str:
     base = cfg.base_url.rstrip("/") or "https://api.anthropic.com"
     url = base + "/v1/messages"
     body = _post(url, {
         "model": cfg.model,
         "max_tokens": 1024,  # 留足空间：thinking 模型的思考也占用输出额度
         "system": system or _build_system_prompt(),
-        "messages": [{"role": "user", "content": text}],
+        "messages": [*(history or []), {"role": "user", "content": text}],
     }, {
         "x-api-key": cfg.api_key,
         "anthropic-version": "2023-06-01",
@@ -139,13 +143,15 @@ def _translate_anthropic(text: str, cfg: BackendConfig, system: str | None = Non
         raise LLMError(f"返回格式异常: {str(body)[:300]}") from e
 
 
-def _translate_ollama(text: str, cfg: BackendConfig, system: str | None = None) -> str:
+def _translate_ollama(text: str, cfg: BackendConfig, system: str | None = None,
+                      history: Optional[List[dict]] = None) -> str:
     base = cfg.base_url.rstrip("/")
     url = base + "/api/chat"
     body = _post(url, {
         "model": cfg.model,
         "messages": [
             {"role": "system", "content": system or _build_system_prompt()},
+            *(history or []),
             {"role": "user", "content": text},
         ],
         "stream": False,
@@ -157,17 +163,22 @@ def _translate_ollama(text: str, cfg: BackendConfig, system: str | None = None) 
         raise LLMError(f"返回格式异常: {str(body)[:300]}") from e
 
 
-def _chat(text: str, cfg: BackendConfig, system: str | None = None) -> str:
-    """按 provider 分发一次对话请求，返回原始文本。system 缺省用翻译 prompt。"""
+def _chat(text: str, cfg: BackendConfig, system: str | None = None,
+          history: Optional[List[dict]] = None) -> str:
+    """按 provider 分发一次对话请求，返回原始文本。system 缺省用翻译 prompt。
+
+    history 是「问→答→执行结果」的完整闭环摊平成的 messages，插在 system 之后、
+    当前输入之前，给模型上下文（记忆）。缺省 None = 无状态（hook/verify 用）。
+    """
     if cfg.provider in ("openai_compat",) and not cfg.api_key:
         raise LLMError(f"后端「{cfg.name}」缺少 API Key。")
 
     if cfg.provider == "anthropic":
-        return _translate_anthropic(text, cfg, system)
+        return _translate_anthropic(text, cfg, system, history)
     elif cfg.provider == "ollama":
-        return _translate_ollama(text, cfg, system)
+        return _translate_ollama(text, cfg, system, history)
     else:  # openai_compat
-        return _translate_openai_compat(text, cfg, system)
+        return _translate_openai_compat(text, cfg, system, history)
 
 
 class Interpretation:
@@ -207,17 +218,19 @@ def parse_interpretation(raw: str) -> Interpretation:
     return Interpretation("answer", text)
 
 
-def interpret(natural_text: str, cfg: BackendConfig) -> Interpretation:
-    """理解自然语言输入，返回命令或回答。"""
-    return parse_interpretation(_chat(natural_text, cfg))
+def interpret(natural_text: str, cfg: BackendConfig,
+              history: Optional[List[dict]] = None) -> Interpretation:
+    """理解自然语言输入，返回命令或回答。history 提供多轮上下文（记忆）。"""
+    return parse_interpretation(_chat(natural_text, cfg, history=history))
 
 
 def translate_to_command(natural_text: str, cfg: BackendConfig) -> str:
-    """只取命令（兼容旧调用：verify 等只需要命令的场景）。
+    """只取命令（兼容旧调用：verify / hook，只需要命令的场景）。
 
-    若 AI 判断为回答而非命令，返回空串。
+    **保持无状态**（不带 history）：hook 每次是独立新进程，verify 只是探活，
+    都不需要也不应该带记忆。若 AI 判断为回答而非命令，返回空串。
     """
-    r = interpret(natural_text, cfg)
+    r = interpret(natural_text, cfg)   # 不传 history → 无状态
     return r.text if r.is_command else ""
 
 

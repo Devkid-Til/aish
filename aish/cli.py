@@ -17,6 +17,7 @@ from .router import classify, Route
 from .config import BackendConfig, load_saved, save_selected
 from .discovery import discover
 from .llm import interpret, translate_to_command, LLMError
+from .memory import Memory, Turn
 from .executor import (
     assess_risk, run_command, run_captured, confirm, Risk,
     missing_command, detect_pkg_manager, install_command, is_installable,
@@ -235,21 +236,24 @@ def _diagnose(command: str, output: str, cfg: BackendConfig) -> None:
             print(f"{C.GRAY}已取消。{C.RESET}")
 
 
-def _execute_checked(command: str, cfg: BackendConfig | None = None) -> None:
-    """执行命令并处理失败：未安装 → 安装引导；其它失败 → 可按 ? 诊断。"""
+def _execute_checked(command: str, cfg: BackendConfig | None = None) -> tuple[int, str]:
+    """执行命令并处理失败：未安装 → 安装引导；其它失败 → 可按 ? 诊断。
+
+    返回 (退出码, 输出)，供调用方登记进记忆（闭环的最后一步）。
+    """
     code, out = run_captured(command)
     if code == 0:
-        return
+        return code, out
     if code == 130:
         # 用户 Ctrl+C 主动中断了命令：不是失败，安静返回，不触发诊断
-        return
+        return code, out
     miss = missing_command(code, out)
     if miss is None and code == 127:
         # 退出码 127 但解析不出名字 → 用首词兜底
         miss = command.split()[0] if command.split() else None
     if miss:
         _offer_install(miss, rerun=command)
-        return
+        return code, out
 
     # 非 127 的失败：提示可按 ? 诊断
     print(f"{C.GRAY}(退出码 {code}){C.RESET}")
@@ -257,9 +261,11 @@ def _execute_checked(command: str, cfg: BackendConfig | None = None) -> None:
         ans = _ask(f"{C.GRAY}按 ? 让 AI 分析原因，其它键跳过：{C.RESET}")
         if ans == "?":
             _diagnose(command, out, cfg)
+    return code, out
 
 
-def handle_input(user_input: str, cfg: BackendConfig) -> None:
+def handle_input(user_input: str, cfg: BackendConfig,
+                 memory: Memory | None = None) -> None:
     text = user_input.strip()
     if not text:
         return
@@ -267,7 +273,12 @@ def handle_input(user_input: str, cfg: BackendConfig) -> None:
     route = classify(text)
 
     if route == Route.COMMAND:
-        _execute_checked(text, cfg)
+        # 用户自己敲的命令直接执行；同时记进记忆（系统状态变了，AI 后续该知道）
+        code, out = _execute_checked(text, cfg)
+        if memory is not None:
+            t = Turn(user_text=text, ai_response="", kind="command")
+            memory.record_execution(t, text, code, out)
+            memory.add(t)
         return
 
     # 首词是没装的命令：跳过 AI，直接给安装引导
@@ -283,8 +294,10 @@ def handle_input(user_input: str, cfg: BackendConfig) -> None:
         return
 
     print(f"{C.GRAY}🤖 AI 理解中…{C.RESET}")
+    # 带上历史（记忆）让 AI 知道「刚才/它/再」指什么；无 memory 则退化为无状态
+    history = memory.to_messages() if memory is not None else None
     try:
-        result = interpret(text, cfg)
+        result = interpret(text, cfg, history=history)
     except LLMError as e:
         print(f"{C.RED}❌ {e}{C.RESET}")
         return
@@ -292,10 +305,12 @@ def handle_input(user_input: str, cfg: BackendConfig) -> None:
         print(f"\n{C.GRAY}已取消。{C.RESET}")
         return
 
-    # 意图分流：回答 → 直接打印；命令 → 确认后执行
+    # 意图分流：回答 → 直接打印并记一轮；命令 → 确认后执行并记一轮
     if not result.is_command:
         if result.text:
             print(result.text)
+            if memory is not None:
+                memory.add(Turn(user_text=text, ai_response=result.text, kind="answer"))
         else:
             print(f"{C.RED}❌ AI 没有给出回应，换个说法试试。{C.RESET}")
         return
@@ -314,13 +329,24 @@ def handle_input(user_input: str, cfg: BackendConfig) -> None:
     print(f"{C.BLUE}💡 建议命令{C.RESET} {tag} {C.BOLD}{command}{C.RESET}")
 
     if confirm(command, risk):
-        _execute_checked(command, cfg)
+        code, out = _execute_checked(command, cfg)
+        if memory is not None:
+            # 完整闭环：问 → AI 给命令 → 执行 → 执行结果
+            t = Turn(user_text=text, ai_response=f"CMD: {command}", kind="command")
+            memory.record_execution(t, command, code, out)
+            memory.add(t)
     else:
         print(f"{C.GRAY}已取消。{C.RESET}")
+        # 用户取消了：仍记一轮（AI 建议了但没执行），保持对话连贯，但无执行结果
+        if memory is not None:
+            memory.add(Turn(user_text=text,
+                            ai_response=f"CMD: {command}（用户取消未执行）",
+                            kind="answer"))
 
 
 def repl(cfg: BackendConfig) -> None:
-    print(f"{C.BOLD}aish{C.RESET} {C.GRAY}— 命令直接执行，自然语言交给 AI。exit 退出，/config 换后端。{C.RESET}")
+    print(f"{C.BOLD}aish{C.RESET} {C.GRAY}— 命令直接执行，自然语言交给 AI。exit 退出，/config 换后端，/clear 清空记忆。{C.RESET}")
+    memory = Memory()   # REPL 常驻进程 → 内存态记忆；exit/Ctrl+D 进程退出即销毁
     while True:
         try:
             line = input(f"{C.GREEN}aish>{C.RESET} ")
@@ -341,7 +367,11 @@ def repl(cfg: BackendConfig) -> None:
             if new:
                 cfg = new
             continue
-        handle_input(line, cfg)
+        if s == "/clear":
+            memory.clear()
+            print(f"{C.GRAY}记忆已清空。{C.RESET}")
+            continue
+        handle_input(line, cfg, memory)
 
 
 def _cmd_route(text: str) -> None:
