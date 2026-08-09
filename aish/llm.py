@@ -25,10 +25,20 @@ _SYSTEM_PROMPT = """你是一个终端命令翻译器。把用户的自然语言
 严格要求：
 1. 只输出命令本身，不要任何解释、不要 markdown 代码块、不要反引号。
 2. 只输出一行命令。如果需要多步，用 && 连接成一行。
-3. 目标系统是 macOS / Linux，优先使用常见、通用的命令。
-4. 如果用户需求有破坏性，依然只输出命令，由调用方负责确认。
-5. 如果用户输入本来就是一条合法的 shell 命令，原样返回，不要改动。
+3. 优先使用「运行环境」里已安装的工具；目标系统以运行环境为准。
+4. 生成的命令默认在「当前目录」下执行，路径请用相对路径或基于当前目录。
+5. 如果用户需求有破坏性，依然只输出命令，由调用方负责确认。
+6. 如果用户输入本来就是一条合法的 shell 命令，原样返回，不要改动。
 """
+
+
+def _build_system_prompt() -> str:
+    """把当前运行环境上下文拼进 system prompt，让命令更贴合实际。"""
+    from .context import collect  # 延迟导入
+    ctx = collect()
+    if not ctx:
+        return _SYSTEM_PROMPT
+    return _SYSTEM_PROMPT + "\n运行环境：\n" + ctx + "\n"
 
 
 def _post(url: str, payload: dict, headers: dict, timeout: int = 30) -> dict:
@@ -87,7 +97,7 @@ def _translate_openai_compat(text: str, cfg: BackendConfig) -> str:
     body = _post(url, {
         "model": cfg.model,
         "messages": [
-            {"role": "system", "content": _SYSTEM_PROMPT},
+            {"role": "system", "content": _build_system_prompt()},
             {"role": "user", "content": text},
         ],
         "temperature": 0.1,
@@ -105,7 +115,7 @@ def _translate_anthropic(text: str, cfg: BackendConfig) -> str:
     body = _post(url, {
         "model": cfg.model,
         "max_tokens": 1024,  # 留足空间：thinking 模型的思考也占用输出额度
-        "system": _SYSTEM_PROMPT,
+        "system": _build_system_prompt(),
         "messages": [{"role": "user", "content": text}],
     }, {
         "x-api-key": cfg.api_key,
@@ -126,7 +136,7 @@ def _translate_ollama(text: str, cfg: BackendConfig) -> str:
     body = _post(url, {
         "model": cfg.model,
         "messages": [
-            {"role": "system", "content": _SYSTEM_PROMPT},
+            {"role": "system", "content": _build_system_prompt()},
             {"role": "user", "content": text},
         ],
         "stream": False,
