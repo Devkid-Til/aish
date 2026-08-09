@@ -134,6 +134,19 @@ def test_to_messages_command_turn_includes_exec_result():
     assert "退出码 0" in msgs[2]["content"]
 
 
+def test_to_messages_merges_consecutive_user_roles():
+    """连续 command 轮会产生 上轮执行结果(user)+下轮 user_text(user) 相邻。
+    Anthropic API 要求角色严格交替，连续 user 报 400。必须合并。"""
+    m = Memory()
+    for i in range(3):
+        t = Turn(user_text=f"cmd{i}", ai_response="（执行）", kind="command")
+        m.record_execution(t, f"ls{i}", 0, "out")
+        m.add(t)
+    roles = [x["role"] for x in m.to_messages()]
+    assert not any(roles[i] == roles[i+1] for i in range(len(roles)-1)), \
+        f"存在连续同角色: {roles}"
+
+
 def test_to_messages_command_turn_no_output():
     m = Memory()
     t = Turn(user_text="清屏", ai_response="CMD: clear", kind="command")

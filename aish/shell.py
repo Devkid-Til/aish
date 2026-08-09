@@ -37,9 +37,10 @@ _ZSH_INIT = r"""# aish zsh integration —— 回车自动判断命令 / 自然�
 # 由 `aish shell-init zsh` 生成；卸载：aish shell-uninstall
 #
 # 设计：自然语言不再「翻译成命令填回 BUFFER」，而是直接交给 `aish` 前台处理并
-# 输出结果。这样（相比旧的填回模式）：
+# 输出结果（stdin 接 /dev/tty 以便交互确认，原文 print -s 入 history 可 ↑ 找回）。
+# 这样（相比旧的填回模式）：
 #   - 不用 $(...) 捕获输出 → 不阻塞 ZLE、不冻结回车
-#   - 不操作 BUFFER/CURSOR → 不会中文删不干净、光标错位
+#   - 不操作 BUFFER/CURSOR 做填回 → 不会中文删不干净、光标错位
 #   - aish 作为普通前台进程跑，卡了可 Ctrl+C，绝不锁死终端
 # 命令（含未安装命令）照常走 zsh：进 history、可 cd、可用别名。
 
@@ -61,13 +62,17 @@ _aish_accept_line() {
   route=$(aish route -- "$buf" 2>/dev/null)
 
   if [[ "$route" == "natural" ]]; then
-    # 自然语言：先正常结束当前行（换行、入 zsh history），再前台交给 aish 处理。
-    # 用 .accept-line 让这一行进 history（可 ↑ 找回原文），随后 aish 输出结果。
+    # 自然语言：换行后前台交给 aish 处理（agentic loop / 翻译执行），输出直接到屏幕。
+    # 关键：stdin 显式接回 /dev/tty —— zsh 在 ZLE widget 内会把外部命令的 stdin
+    # 重定向到 /dev/null（防阻塞 ZLE），不接回的话 aish 里 confirm 的 input()
+    # 会立即读到 EOF，导致「未等用户输入就取消」。
+    BUFFER="$buf"                  # 保留原文，print -s 入 history 后可 ↑ 找回
+    print -s -- "$buf"             # 仅入 zsh history，不执行
     BUFFER=""
     CURSOR=0
-    print ""                      # 换行，避免 aish 输出粘在提示符上
-    aish -- "$buf"                # 前台跑：agentic loop / 翻译执行，输出直接到屏幕
-    zle reset-prompt              # aish 结束后重绘提示符
+    print ""                       # 换行，避免 aish 输出粘在提示符上
+    aish -- "$buf" < /dev/tty      # 前台跑，stdin 来自终端，可正常交互确认
+    zle reset-prompt               # aish 结束后重绘提示符
     return
   fi
 

@@ -225,7 +225,7 @@ class Memory:
                 else:
                     result += "（无输出）"
                 msgs.append({"role": "user", "content": result})
-        return msgs
+        return _merge_adjacent_same_role(msgs)
 
     # ---- 维护 ----
 
@@ -235,3 +235,19 @@ class Memory:
 
     def __len__(self) -> int:
         return len(self.turns)
+
+
+def _merge_adjacent_same_role(msgs: List[dict]) -> List[dict]:
+    """合并相邻的同角色消息（用换行连接内容）。
+
+    为什么需要：连续的 command 轮会产生「上轮执行结果(user) + 下轮 user_text(user)」
+    相邻两条 user。Anthropic /v1/messages 硬性要求 user/assistant 严格交替，
+    连续 user 会返回 400。合并后角色严格交替，对 OpenAI 兼容路径也无害。
+    """
+    merged: List[dict] = []
+    for m in msgs:
+        if merged and merged[-1]["role"] == m["role"]:
+            merged[-1]["content"] += "\n" + m["content"]
+        else:
+            merged.append({"role": m["role"], "content": m["content"]})
+    return merged

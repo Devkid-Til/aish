@@ -32,6 +32,9 @@ class C:
 
 # agentic loop：AI 自主「看一眼」(LOOK) 的最大轮数。到顶则强制带已有信息收尾。
 MAX_LOOK_ROUNDS = 5
+# 自主动作总上限（LOOK+CMD 合计）：防 AI 失控一直返回 SAFE 命令（confirm 对 SAFE
+# 直接放行、无用户干预）而无干预空转烧 API。到顶强制收尾，留「继续」活口。
+MAX_TOTAL_ACTIONS = 10
 
 
 def _now() -> str:
@@ -340,8 +343,27 @@ def handle_input(user_input: str, cfg: BackendConfig,
     history = memory.to_messages() if memory is not None else []
     history = list(history)          # 拷贝，loop 内的探查结果只进这份临时历史
     looks_used = 0                   # 已自主执行的只读命令数
+    actions_used = 0                 # 自主动作总数（LOOK+CMD 合计），防失控死循环
 
     while True:
+        # 失控刹车：自主动作总数到顶 → 强制收尾，不再给 AI 继续执行的机会。
+        # 防 AI 失控一直返回 SAFE 命令（confirm 对 SAFE 直接放行）无干预空转烧 API。
+        if actions_used >= MAX_TOTAL_ACTIONS:
+            history.append({"role": "user", "content": (
+                f"你已连续执行 {actions_used} 个动作，达到上限，不能再执行任何命令了。"
+                "请基于目前掌握的信息，立即用 ANSWER: 给出最终回答；若信息不足，"
+                "说明已查到什么、还差什么、建议用户怎么做。"
+            )})
+            try:
+                final = interpret(text, cfg, history=history)
+                print(final.text or f"{C.RED}❌ AI 没能给出结论。{C.RESET}")
+                if memory is not None and final.text:
+                    memory.add(Turn(user_text=text, ai_response=final.text, kind="answer"))
+            except (LLMError, KeyboardInterrupt):
+                print(f"\n{C.GRAY}已达动作上限，停止。{C.RESET}")
+            print(f"{C.GRAY}（已自主执行 {actions_used} 个动作。想继续，输入「继续」。）{C.RESET}")
+            return
+
         print(f"{C.GRAY}🤖 AI 理解中…{C.RESET}")
         try:
             result = interpret(text, cfg, history=history)
@@ -370,6 +392,7 @@ def handle_input(user_input: str, cfg: BackendConfig,
                 return
             if _is_safe_look(look_cmd) and looks_used < MAX_LOOK_ROUNDS:
                 looks_used += 1
+                actions_used += 1
                 print(f"{C.GRAY}👀 AI 自动查看:{C.RESET} {C.BOLD}{look_cmd}{C.RESET}")
                 code, out = run_captured(look_cmd)
                 # 探查结果回喂 AI（带时间戳），进临时历史，继续 loop
@@ -413,6 +436,7 @@ def handle_input(user_input: str, cfg: BackendConfig,
         print(f"{C.BLUE}💡 建议命令{C.RESET} {tag} {C.BOLD}{command}{C.RESET}")
 
         if confirm(command, risk):
+            actions_used += 1
             code, out = _execute_checked(command, cfg)
             if memory is not None:
                 _finalize_command_turn(memory, text, command, code, out)

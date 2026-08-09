@@ -69,7 +69,15 @@ _WRITE_FLAGS = (
     "-ok", "-okdir",                               # find 的交互式执行（同 -exec 攻击面）
     "-fprintf", "-fprint", "-fprint0", "-fls",     # find 的「写文件」标志
     "-w", "--write",                               # 写模式
+    "-D",                                          # git branch -D 强删分支（大写，短且危险）
+    "--hard",                                      # git reset --hard
+    "--force",                                     # git push --force 等
 )
+
+# git 只读子命令前缀（命中这些才谈得上只读），但命中后仍要确认没有写标志。
+# 用「前缀 + 词边界」匹配，且只接受「纯只读、无额外 flag」的形态。
+_GIT_READONLY_PREFIXES = ("status", "log", "diff", "show", "branch", "remote",
+                          "ls-files", "rev-parse", "blame", "stash list")
 
 
 def _unwrap(tokens: list) -> list:
