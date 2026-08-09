@@ -114,6 +114,50 @@ def test_redirect_and_substitution_still_write():
     assert assess_risk("ls && rm x") != Risk.SAFE
 
 
+# ---- r2 误伤修复（fail-safe 方向的假阳性，多弹确认）----
+
+def test_git_readonly_subcommands_safe():
+    # r2 I-a：_GIT_READONLY_PREFIXES 接线，这批只读 git 子命令不再误判 WRITE
+    assert assess_risk("git remote -v") == Risk.SAFE
+    assert assess_risk("git stash list") == Risk.SAFE
+    assert assess_risk("git blame file.py") == Risk.SAFE
+    assert assess_risk("git ls-files") == Risk.SAFE
+    assert assess_risk("git rev-parse HEAD") == Risk.SAFE
+
+
+def test_git_write_subcommands_not_safe():
+    # r2 I-a 边界：只读前缀不能放过会改状态的 git 子命令
+    assert assess_risk("git stash pop") != Risk.SAFE      # 改工作区
+    assert assess_risk("git stash drop") != Risk.SAFE     # 删 stash
+    assert assess_risk("git remote add x y") != Risk.SAFE  # 写 .git/config
+    assert assess_risk("git remote remove x") != Risk.SAFE
+
+
+def test_dash_w_per_command_not_global():
+    # r2 I-b：-w 按命令归属——grep 整词匹配 / wc 数词数都是只读，不误伤
+    assert assess_risk("grep -w pattern file") == Risk.SAFE
+    assert assess_risk("wc -w file") == Risk.SAFE
+    assert assess_risk("grep -rw pattern .") == Risk.SAFE
+
+
+def test_quoted_metachars_not_write():
+    # r2 I-c：引号内的元字符是字符串字面量，shell 不解释，不误伤
+    assert assess_risk('echo "R&D"') == Risk.SAFE
+    assert assess_risk('grep "a&b" file') == Risk.SAFE
+    assert assess_risk('echo "a>b"') == Risk.SAFE
+    # 引号内的 | 不是管道，不应被拆段误判
+    assert assess_risk('grep "a|b" file') == Risk.SAFE
+
+
+def test_unquoted_metachars_still_write():
+    # r2 引号感知的前提是「真 shell 层面」的元字符仍要拦住（安全不能漏）
+    assert assess_risk("cmd &") != Risk.SAFE            # 真后台执行
+    assert assess_risk("cat x > y") != Risk.SAFE        # 真重定向
+    assert assess_risk("ls && rm x") != Risk.SAFE       # 真连接
+    assert assess_risk("echo $(date)") != Risk.SAFE     # 命令替换（保守拦）
+    assert assess_risk("echo `hostname`") != Risk.SAFE  # 反引号替换（保守拦）
+
+
 # ---- missing_command：从执行结果解析缺失命令名 ----
 
 def test_missing_command_zsh_format():

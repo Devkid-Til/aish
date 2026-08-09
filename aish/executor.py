@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import re
+import shlex
 import shutil
 import subprocess
 from enum import Enum
@@ -63,26 +64,107 @@ _WRAPPERS = {"env", "xargs", "nice", "stdbuf", "timeout", "nohup", "watch", "tim
 # 即便首词是只读命令，出现这些元字符/写标志也意味着可能有副作用，
 # 此时绝不能判 SAFE（否则 LOOK 会把 "find . -delete"、"cat x > y"、
 # "ls `rm -rf ~`" 这类当成纯只读而自动执行）。判 SAFE 前先挡掉它们。
-# 即便首词是只读命令，出现这些元字符/写标志也意味着可能有副作用，
-# 此时绝不能判 SAFE（否则 LOOK 会把 "find . -delete"、"cat x > y"、
-# "ls `rm -rf ~`" 这类当成纯只读而自动执行）。判 SAFE 前先挡掉它们。
 # 注意：管道 | 不在此列——它由 assess_risk 拆段逐段判只读（见下），
 # 以便 history|tail、ps|grep 这类纯只读管道不被误伤。
+#
+# 判这些元字符前会先做 shell 词法分析（_shell_level_chars），只看「非引号包裹」
+# 那部分——否则 echo "R&D"、grep "a&b" 这类引号内的 & 会被误伤成 WRITE（r2 发现）。
 _WRITE_METACHARS = (">", "<", ";", "&&", "||", "`", "$(", "&")
-_WRITE_FLAGS = (
+
+# 「写标志」分两类，区别在于是否按命令归属：
+# 1) _WRITE_FLAGS_ANY：对任何命令都无歧义地表写/执行，见到就 WRITE
+#    （find 的 -delete/-exec/-fprintf，git 的 -D/--hard/--force 等）。
+# 2) _WRITE_FLAGS_BY_CMD：短标志含义随命令而定，只在「该命令里它确实表写」时才算。
+#    -w 在 grep 里是整词匹配（只读）、在 wc 里是数词数（只读），但在许多工具里表
+#    写文件/写模式——若把 -w 全局禁，grep -w / wc -w 这类高频只读命令会被误伤（r2）。
+#    所以 -w 只对「已知它表写」的命令判 WRITE，其余命令的 -w 不算写标志。
+_WRITE_FLAGS_ANY = (
     "-delete", "--delete", "-exec", "-execdir",   # find 的「执行命令」标志
     "-ok", "-okdir",                               # find 的交互式执行（同 -exec 攻击面）
     "-fprintf", "-fprint", "-fprint0", "-fls",     # find 的「写文件」标志
-    "-w", "--write",                               # 写模式
+    "--write",                                     # 明确的长写标志（无歧义）
     "-D",                                          # git branch -D 强删分支（大写，短且危险）
     "--hard",                                      # git reset --hard
     "--force",                                     # git push --force 等
 )
+# -w 在这些命令里表「写/覆盖」，故这些命令带 -w 时判 WRITE。
+# 不在表里的命令（grep/wc/tail 等）的 -w 不算写标志——保守但不误伤只读。
+_W_FLAGS_WRITE_FOR = {
+    # 例：某些下载/打包/文本处理工具的 -w 是写文件。按需扩充。
+    "curl", "wget", "tar", "sed", "awk", "dd", "tee",
+}
+_WRITE_FLAGS_BY_CMD = {"-w": _W_FLAGS_WRITE_FOR}
 
 # git 只读子命令前缀（命中这些才谈得上只读），但命中后仍要确认没有写标志。
-# 用「前缀 + 词边界」匹配，且只接受「纯只读、无额外 flag」的形态。
+# 用「前缀 + 词边界」匹配。注意 stash 只放行「stash list」这种纯查看，
+# stash pop/apply/drop 会改工作区/删 stash，不在此列。
 _GIT_READONLY_PREFIXES = ("status", "log", "diff", "show", "branch", "remote",
                           "ls-files", "rev-parse", "blame", "stash list")
+
+
+def _shell_metachars(cmd: str) -> set:
+    """提取命令里「shell 层面」（引号外）的元字符/操作符集合。
+
+    用 shlex 的 punctuation_chars 把 > & ; | ( ) 等操作符独立成 token；
+    被引号包裹的字符串会成为带引号的一个整体 token（如 '"R&D"'），其内部的
+    & > | 不会独立成操作符 token，自然不会出现在结果里——这正是「引号感知」。
+
+    只收集「纯操作符 token」（整个 token 就是操作符），因此：
+      cat x > y      → {'>'}          真重定向，捕获
+      cmd &          → {'&'}          真后台，捕获
+      ls && rm x     → {'&&'}         真连接，捕获
+      echo "R&D"     → {}             & 在引号内，不捕获（字符串字面量）
+      grep "a|b" f   → {}             | 在引号内，不当管道
+      echo $(date)   → {'$', '(', ')'} 命令替换，捕获（保守判 WRITE）
+    解析失败（引号未闭合等）→ 返回全体元字符，保守兜底（宁可误判 WRITE 不漏判）。
+    """
+    try:
+        lexer = shlex.shlex(cmd, posix=False, punctuation_chars=True)
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+    except ValueError:
+        return set(_WRITE_METACHARS) | {"|", "$("}
+    meta = set()
+    for t in tokens:
+        # 整个 token 由操作符字符构成 → shell 层面的操作符
+        if t and all(ch in "><;&|`$()|" for ch in t):
+            meta.add(t)
+        # $( 命令替换：$ 与 ( 可能分开成两个 token，单独捕获 $ 再配 ( 判断
+        elif t == "$" or t.startswith("$"):
+            meta.add("$")
+    # 反引号命令替换：shlex 的 punctuation_chars 不含反引号，posix=False 下
+    # `hostname` 可能整段留在一个 token 里而不独立成操作符。命令替换能藏
+    # `rm -rf ~`，必须保守捕获——只要 shell 层面（任一 token）含反引号即算。
+    # （引号内反引号在 posix=False 下仍在带引号的 token 里，这里 substring 检查
+    #   会连引号内的一起算——保守方向，可接受：宁可把 echo "`x`" 误判 WRITE。）
+    if any("`" in t for t in tokens):
+        meta.add("`")
+    return meta
+
+
+def _split_pipeline(cmd: str) -> "list[str] | None":
+    """按「shell 层面」（引号外）的管道符 | 把命令拆成各段。
+
+    引号内的 |（grep "a|b"）不拆。返回 None 表示没有管道。
+    实现：逐段累积 token，遇纯 | 操作符（非 || ）切分。段内容用去引号后的
+    token 重拼——引号内字符串不影响该段命令的风险面（风险由命令名+标志决定）。
+    """
+    try:
+        lexer = shlex.shlex(cmd, posix=False, punctuation_chars=True)
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+    except ValueError:
+        return [cmd]                    # 解析失败 → 当单段保守处理
+    if not any(t == "|" for t in tokens):
+        return None                     # 无 shell 层面的管道
+    segs, cur = [], []
+    for t in tokens:
+        if t == "|":
+            segs.append(" ".join(cur)); cur = []
+        else:
+            cur.append(t)
+    segs.append(" ".join(cur))
+    return segs
 
 
 def _unwrap(tokens: list) -> list:
@@ -133,31 +215,54 @@ def assess_risk(command: str) -> Risk:
     # 含管道：拆段逐段递归判。每段都是独立的命令，全 SAFE 则整条管道 SAFE。
     # history|tail、ps aux|grep py 这类纯只读管道因此不误判 WRITE；
     # cat x|sh、cat x|tee f 因 sh/tee 不在只读表，对应段判 WRITE → 整条 WRITE。
-    if "|" in cmd:
-        segs = [s.strip() for s in cmd.split("|")]
-        if all(s for s in segs):  # 无空段
-            risks = [assess_risk(s) for s in segs]
-            if all(r == Risk.SAFE for r in risks):
-                return Risk.SAFE
-            return Risk.WRITE
-        return Risk.WRITE  # 空段（如 "ls |"）异常，按 WRITE 兜底
+    # 只在「shell 层面」（引号外）的 | 才拆段——grep "a|b" 的 | 是字符串字面量，
+    # 拆了会把后半截 "b" 当命令误判（r2 引号感知修复）。
+    pipe_segs = _split_pipeline(cmd)
+    if pipe_segs is not None:
+        segs = [s for s in (s.strip() for s in pipe_segs) if s]
+        if not segs:
+            return Risk.WRITE             # 空段（如 "ls |"）异常，保守兜底
+        risks = [assess_risk(s) for s in segs]
+        return Risk.SAFE if all(r == Risk.SAFE for r in risks) else Risk.WRITE
 
     # 剥掉命令包装器取真实命令（env sh → sh），否则壳会骗过只读首词判定
     tokens = _unwrap(cmd.split())
     real_cmd = " ".join(tokens)
+    first = tokens[0] if tokens else ""
 
-    # 含写元字符或写标志 → 不可能是纯只读，至少 WRITE
-    has_meta = any(m in cmd for m in _WRITE_METACHARS)
-    has_write_flag = any(t in _WRITE_FLAGS for t in tokens[1:])
+    # shell 层面（引号外）的元字符：> < ; && || & ` $( 等。
+    # 引号内的 & > | 只是字符串内容，不算（echo "R&D" / grep "a>b" 不误伤）。
+    meta = _shell_metachars(cmd)
+    has_meta = bool(meta)                 # 提取到任一 shell 操作符即保守判 WRITE
+
+    # 写标志分两类：无歧义的（任何命令见到都算）+ 按命令归属的（如 -w）。
+    has_write_flag = any(t in _WRITE_FLAGS_ANY for t in tokens[1:])
+    if not has_write_flag:
+        for flag, cmds in _WRITE_FLAGS_BY_CMD.items():
+            if flag in tokens[1:] and first in cmds:
+                has_write_flag = True
+                break
     if has_meta or has_write_flag:
         return Risk.WRITE
 
-    first = tokens[0] if tokens else ""
     if first in _SAFE_COMMANDS:
         return Risk.SAFE
-    # 命中 git 只读子命令（"git status" 这类复合前缀），用剥壳后的真实命令比
+    # 命中只读复合前缀（"git status"/"kubectl get" 这类），用剥壳后的真实命令比。
     if any(real_cmd.startswith(s) for s in _SAFE_COMMANDS if " " in s):
         return Risk.SAFE
+    # git 只读子命令接线（r2 修复死代码）：git remote -v / stash list / blame 等。
+    # 前缀 + 词边界：子命令恰好等于前缀，或紧随其后是空格，避免误命中。
+    # 写标志（-D/--hard/--force）已在上面拦截，这里只放纯只读形态。
+    # 注意「git remote」只放 -v/无参（列出）；remote add/rename/remove 写配置，不放。
+    if first == "git":
+        sub = real_cmd[len("git"):].strip()
+        for p in _GIT_READONLY_PREFIXES:
+            if sub == p or sub.startswith(p + " "):
+                # remote 特例：只有「remote」或「remote -v」是只读列出，
+                # remote add/rename/remove/set-url 都写配置，排除。
+                if p == "remote" and sub != "remote" and sub != "remote -v":
+                    break
+                return Risk.SAFE
 
     return Risk.WRITE
 
