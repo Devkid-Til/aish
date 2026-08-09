@@ -63,7 +63,12 @@ _WRAPPERS = {"env", "xargs", "nice", "stdbuf", "timeout", "nohup", "watch", "tim
 # 即便首词是只读命令，出现这些元字符/写标志也意味着可能有副作用，
 # 此时绝不能判 SAFE（否则 LOOK 会把 "find . -delete"、"cat x > y"、
 # "ls `rm -rf ~`" 这类当成纯只读而自动执行）。判 SAFE 前先挡掉它们。
-_WRITE_METACHARS = (">", "<", ";", "|", "&&", "||", "`", "$(", "&")
+# 即便首词是只读命令，出现这些元字符/写标志也意味着可能有副作用，
+# 此时绝不能判 SAFE（否则 LOOK 会把 "find . -delete"、"cat x > y"、
+# "ls `rm -rf ~`" 这类当成纯只读而自动执行）。判 SAFE 前先挡掉它们。
+# 注意：管道 | 不在此列——它由 assess_risk 拆段逐段判只读（见下），
+# 以便 history|tail、ps|grep 这类纯只读管道不被误伤。
+_WRITE_METACHARS = (">", "<", ";", "&&", "||", "`", "$(", "&")
 _WRITE_FLAGS = (
     "-delete", "--delete", "-exec", "-execdir",   # find 的「执行命令」标志
     "-ok", "-okdir",                               # find 的交互式执行（同 -exec 攻击面）
@@ -114,16 +119,28 @@ def assess_risk(command: str) -> Risk:
     """对一条命令做风险分级。
 
     判定顺序：高危模式 → DANGEROUS；
+    含管道 → 拆段，每段递归判，全 SAFE 才 SAFE（任一段非只读则 WRITE）；
     剥掉命令包装器（env/nice/xargs…）取真实命令；
     含写元字符/写标志 → 至多 WRITE（绝不 SAFE）；
     纯只读首词 + 干净参数 → SAFE；其余 → WRITE。
     """
     cmd = command.strip()
-    lower = cmd.lower()
 
     for pattern in _DANGEROUS_PATTERNS:
         if re.search(pattern, cmd, re.IGNORECASE):
             return Risk.DANGEROUS
+
+    # 含管道：拆段逐段递归判。每段都是独立的命令，全 SAFE 则整条管道 SAFE。
+    # history|tail、ps aux|grep py 这类纯只读管道因此不误判 WRITE；
+    # cat x|sh、cat x|tee f 因 sh/tee 不在只读表，对应段判 WRITE → 整条 WRITE。
+    if "|" in cmd:
+        segs = [s.strip() for s in cmd.split("|")]
+        if all(s for s in segs):  # 无空段
+            risks = [assess_risk(s) for s in segs]
+            if all(r == Risk.SAFE for r in risks):
+                return Risk.SAFE
+            return Risk.WRITE
+        return Risk.WRITE  # 空段（如 "ls |"）异常，按 WRITE 兜底
 
     # 剥掉命令包装器取真实命令（env sh → sh），否则壳会骗过只读首词判定
     tokens = _unwrap(cmd.split())
