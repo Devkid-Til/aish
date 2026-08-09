@@ -1,0 +1,248 @@
+"""aish 命令行入口：探测后端 → 用户选择 → 使用。
+
+用法：
+  aish                     进入交互模式（REPL）
+  aish 查看磁盘占用          单条自然语言
+  aish ls -la             单条命令
+  aish --config           重新探测并选择/配置后端
+"""
+
+from __future__ import annotations
+
+import getpass
+import sys
+from typing import Optional
+
+from .router import classify, Route
+from .config import BackendConfig, load_saved, save_selected
+from .discovery import discover
+from .llm import translate_to_command, LLMError
+from .executor import (
+    assess_risk, run_command, run_captured, confirm, Risk,
+    missing_command, detect_pkg_manager, install_command, is_installable,
+)
+
+
+class C:
+    BLUE = "\033[94m"; GREEN = "\033[92m"; YELLOW = "\033[93m"
+    RED = "\033[91m"; GRAY = "\033[90m"; BOLD = "\033[1m"; RESET = "\033[0m"
+
+
+# ---------- 后端选择 / 配置 ----------
+
+def _interactive_add() -> Optional[BackendConfig]:
+    """交互式录入一个新后端（当系统里一个可用后端都没有时）。"""
+    print(f"\n{C.BOLD}交互式配置新后端{C.RESET}")
+    print("  1) DeepSeek        （中文好、便宜，推荐）")
+    print("  2) OpenAI 兼容     （自定义 base_url）")
+    print("  3) Anthropic")
+    print("  4) Ollama 本地     （离线、无需 Key）")
+    choice = input("选择类型 [1-4]: ").strip()
+
+    if choice == "1":
+        key = getpass.getpass("DeepSeek API Key (sk-...): ").strip()
+        if not key:
+            return None
+        return BackendConfig("DeepSeek", "openai_compat", key,
+                             "https://api.deepseek.com", "deepseek-chat", "manual")
+    if choice == "2":
+        base = input("base_url (如 https://api.openai.com): ").strip()
+        model = input("model (如 gpt-4o-mini): ").strip()
+        key = getpass.getpass("API Key: ").strip()
+        if not (base and key):
+            return None
+        return BackendConfig(f"OpenAI 兼容 ({base})", "openai_compat", key,
+                             base, model or "gpt-4o-mini", "manual")
+    if choice == "3":
+        key = getpass.getpass("Anthropic API Key (sk-ant-...): ").strip()
+        if not key:
+            return None
+        return BackendConfig("Anthropic", "anthropic", key,
+                             "https://api.anthropic.com", "claude-haiku-4-5-20251001", "manual")
+    if choice == "4":
+        base = input("Ollama 地址 [http://localhost:11434]: ").strip() or "http://localhost:11434"
+        model = input("模型名 [qwen2.5:3b]: ").strip() or "qwen2.5:3b"
+        return BackendConfig("Ollama 本地", "ollama", "", base, model, "manual")
+
+    print(f"{C.RED}无效选择。{C.RESET}")
+    return None
+
+
+def choose_backend(force: bool = False) -> Optional[BackendConfig]:
+    """探测 → 列出 → 用户选 → 持久化。返回选中的后端。"""
+    # 已有保存的选择且非强制重配：直接用
+    if not force:
+        saved = load_saved()
+        if saved and (saved.api_key or saved.provider == "ollama"):
+            print(f"{C.GRAY}使用已保存后端：{saved.display()}（--config 可更换）{C.RESET}")
+            return saved
+
+    usable, detected = discover()
+
+    if detected:
+        print(f"{C.GRAY}检测到以下工具，但其凭证无法被复用调用模型：{C.RESET}")
+        for h in detected:
+            print(f"  {C.GRAY}· {h}{C.RESET}")
+        print()
+
+    options = list(usable)
+    if options:
+        print(f"{C.BOLD}检测到 {len(options)} 个可用后端：{C.RESET}")
+        for i, b in enumerate(options, 1):
+            print(f"  {C.GREEN}{i}){C.RESET} {b.display()}")
+        print(f"  {C.GREEN}{len(options)+1}){C.RESET} 手动配置新后端")
+        sel = input(f"选择 [1-{len(options)+1}]: ").strip()
+        try:
+            idx = int(sel)
+        except ValueError:
+            idx = -1
+        if 1 <= idx <= len(options):
+            chosen = options[idx-1]
+        elif idx == len(options) + 1:
+            chosen = _interactive_add()
+        else:
+            print(f"{C.RED}无效选择。{C.RESET}")
+            return None
+    else:
+        print(f"{C.YELLOW}未在系统中检测到可用后端。{C.RESET}")
+        chosen = _interactive_add()
+
+    if not chosen:
+        print(f"{C.RED}未完成配置，退出。{C.RESET}")
+        return None
+
+    # 持久化：手动录入的 Key 询问是否保存；env/ollama 直接存引用
+    if chosen.source == "manual" and chosen.api_key:
+        keep = input("保存该配置到 ~/.config/aish/config.json 以便下次使用？[Y/n] ").strip().lower()
+        persist = keep in ("", "y", "yes")
+        path = save_selected(chosen, persist_key=persist)
+        if not persist:
+            print(f"{C.YELLOW}未保存 Key，仅本次会话有效。{C.RESET}")
+        else:
+            print(f"{C.GRAY}已保存到 {path}{C.RESET}")
+    else:
+        path = save_selected(chosen, persist_key=False)
+        print(f"{C.GRAY}已保存选择到 {path}{C.RESET}")
+
+    print(f"{C.GREEN}✓ 已选用：{chosen.display()}{C.RESET}\n")
+    return chosen
+
+
+# ---------- 核心处理 ----------
+
+def _offer_install(cmd_name: str, rerun: str) -> None:
+    """检测到命令未安装时，给出安装建议，确认后安装并重跑原命令。"""
+    install_cmd = install_command(cmd_name)
+    if not install_cmd:
+        print(f"{C.YELLOW}⚠️  命令 {C.BOLD}{cmd_name}{C.RESET}{C.YELLOW} 未安装，且未找到可用包管理器。{C.RESET}")
+        return
+    pm = detect_pkg_manager()
+    print(f"{C.YELLOW}⚠️  命令 {C.BOLD}{cmd_name}{C.RESET}{C.YELLOW} 未安装。{C.RESET}")
+    print(f"{C.BLUE}💡 可用 {pm['name']} 安装：{C.RESET} {C.BOLD}{install_cmd}{C.RESET}")
+    ans = input("现在安装吗？[Y/n] ").strip().lower()
+    if ans not in ("", "y", "yes"):
+        print(f"{C.GRAY}已取消安装。{C.RESET}")
+        return
+    code = run_command(install_cmd)
+    if code == 0:
+        print(f"{C.GREEN}✓ 安装完成，重新执行原命令…{C.RESET}")
+        run_command(rerun)
+    else:
+        print(f"{C.RED}安装失败（退出码 {code}），未重跑原命令。{C.RESET}")
+
+
+def _execute_checked(command: str) -> None:
+    """执行命令并检查「命令未安装」；命中则进入安装引导。直通命令也走这里。"""
+    code, out = run_captured(command)
+    if code == 0:
+        return
+    miss = missing_command(code, out)
+    if miss is None and code == 127:
+        # 退出码 127 但解析不出名字 → 用首词兜底
+        miss = command.split()[0] if command.split() else None
+    if miss:
+        _offer_install(miss, rerun=command)
+    else:
+        print(f"{C.GRAY}(退出码 {code}){C.RESET}")
+
+
+def handle_input(user_input: str, cfg: BackendConfig) -> None:
+    text = user_input.strip()
+    if not text:
+        return
+
+    route = classify(text)
+
+    if route == Route.COMMAND:
+        _execute_checked(text)
+        return
+
+    # 首词是没装的命令：跳过 AI，直接给安装引导
+    if route == Route.NOT_INSTALLED:
+        cmd_name = text.split()[0]
+        _offer_install(cmd_name, rerun=text)
+        return
+
+    print(f"{C.GRAY}🤖 AI 理解中…{C.RESET}")
+    try:
+        command = translate_to_command(text, cfg)
+    except LLMError as e:
+        print(f"{C.RED}❌ {e}{C.RESET}")
+        return
+
+    if not command:
+        print(f"{C.RED}❌ AI 没能生成命令，换个说法试试。{C.RESET}")
+        return
+
+    risk = assess_risk(command)
+    tag = {
+        Risk.SAFE: f"{C.GREEN}[只读]{C.RESET}",
+        Risk.WRITE: f"{C.YELLOW}[写入]{C.RESET}",
+        Risk.DANGEROUS: f"{C.RED}[高危]{C.RESET}",
+    }[risk]
+    print(f"{C.BLUE}💡 建议命令{C.RESET} {tag} {C.BOLD}{command}{C.RESET}")
+
+    if confirm(command, risk):
+        _execute_checked(command)
+    else:
+        print(f"{C.GRAY}已取消。{C.RESET}")
+
+
+def repl(cfg: BackendConfig) -> None:
+    print(f"{C.BOLD}aish{C.RESET} {C.GRAY}— 命令直接执行，自然语言交给 AI。exit 退出，/config 换后端。{C.RESET}")
+    while True:
+        try:
+            line = input(f"{C.GREEN}aish>{C.RESET} ")
+        except (EOFError, KeyboardInterrupt):
+            print(f"\n{C.GRAY}再见 👋{C.RESET}")
+            break
+        s = line.strip()
+        if s in ("exit", "quit"):
+            print(f"{C.GRAY}再见 👋{C.RESET}")
+            break
+        if s == "/config":
+            new = choose_backend(force=True)
+            if new:
+                cfg = new
+            continue
+        handle_input(line, cfg)
+
+
+def main() -> None:
+    args = sys.argv[1:]
+
+    force_config = "--config" in args
+    args = [a for a in args if a != "--config"]
+
+    cfg = choose_backend(force=force_config)
+    if not cfg:
+        sys.exit(1)
+
+    if args:
+        handle_input(" ".join(args), cfg)
+    else:
+        repl(cfg)
+
+
+if __name__ == "__main__":
+    main()

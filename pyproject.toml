@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aish"
+version = "0.1.0"
+description = "AI Shell：命令与自然语言无缝切换的终端助手"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [{ name = "herrshi" }]
+keywords = ["ai", "shell", "terminal", "llm", "natural-language", "cli"]
+
+# MVP 零第三方依赖：LLM 调用用标准库 urllib，后续可加 openai/rich 等
+dependencies = []
+
+[project.scripts]
+aish = "aish.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["aish*"]

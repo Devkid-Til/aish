@@ -1,0 +1,197 @@
+"""执行模块：运行 shell 命令，并对 AI 生成的命令做风险分级 + 确认。
+
+另含「命令未安装」处理：
+  - run_captured：捕获输出执行，用于检测 command not found
+  - detect_pkg_manager：识别系统包管理器（brew/apt/dnf/yum/pacman）
+"""
+
+from __future__ import annotations
+
+import re
+import shutil
+import subprocess
+from enum import Enum
+from typing import Optional, Tuple
+
+
+class Risk(Enum):
+    SAFE = "safe"          # 只读操作：ls, cat, df, ps...
+    WRITE = "write"        # 写入/修改：cp, mv, mkdir, git commit...
+    DANGEROUS = "danger"   # 高危：rm -rf, dd, mkfs, 删库, fork bomb...
+
+
+# 高危命令特征
+_DANGEROUS_PATTERNS = [
+    r"\brm\s+(-[a-zA-Z]*[rf][a-zA-Z]*\s+)?/",   # rm 根目录
+    r"\brm\s+-[a-zA-Z]*[rf]",                    # rm -rf / rm -f
+    r"\bmkfs\b",                                  # 格式化
+    r"\bdd\s+.*of=/dev/",                         # dd 写设备
+    r":\(\)\s*\{\s*:\|:\&\s*\}\s*;:",             # fork bomb
+    r"\b(shutdown|reboot|halt|poweroff)\b",       # 关机重启
+    r"\bDROP\s+TABLE\b",                          # 删表（不区分大小写另处理）
+    r"\bmkfs\.",                                  # 各种文件系统格式化
+    r">\s*/dev/sd[a-z]",                          # 写裸设备
+]
+
+# 只读安全命令白名单
+_SAFE_COMMANDS = {
+    "ls", "pwd", "cat", "echo", "df", "du", "ps", "top", "htop", "head",
+    "tail", "grep", "find", "which", "whoami", "date", "uname", "history",
+    "env", "printenv", "wc", "file", "stat", "tree", "hostname", "uptime",
+    "git status", "git log", "git diff", "git branch", "git show",
+}
+
+
+def assess_risk(command: str) -> Risk:
+    """对一条命令做简单风险分级。"""
+    cmd = command.strip()
+    lower = cmd.lower()
+
+    for pattern in _DANGEROUS_PATTERNS:
+        if re.search(pattern, cmd, re.IGNORECASE):
+            return Risk.DANGEROUS
+
+    first = cmd.split()[0] if cmd.split() else ""
+    if first in _SAFE_COMMANDS:
+        return Risk.SAFE
+    # 命中 git 只读子命令
+    if any(cmd.startswith(s) for s in _SAFE_COMMANDS if " " in s):
+        return Risk.SAFE
+
+    return Risk.WRITE
+
+
+def run_command(command: str) -> int:
+    """用当前 shell 执行命令，返回退出码。输出直接走终端。"""
+    # 用 shell=True 让用户可以用管道、重定向等；继承当前终端的 stdin/stdout/stderr
+    completed = subprocess.run(command, shell=True)
+    return completed.returncode
+
+
+def run_captured(command: str) -> Tuple[int, str]:
+    """执行命令并捕获 stdout+stderr，返回 (退出码, 合并输出)。
+
+    用于需要检查失败原因（如 command not found）的场景。输出仍会回显到终端，
+    以免用户看不到结果。
+    """
+    proc = subprocess.run(
+        command, shell=True,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )
+    out = proc.stdout or ""
+    if out:
+        print(out, end="" if out.endswith("\n") else "\n")
+    return proc.returncode, out
+
+
+def missing_command(returncode: int, output: str) -> Optional[str]:
+    """从执行结果判断是否「命令未安装」。是则返回缺失的命令名，否则 None。
+
+    依据：POSIX shell 对「命令不存在」返回退出码 127，stderr 常见
+    "command not found" / "not found" 字样。
+    """
+    if returncode != 127:
+        return None
+    # 尝试从输出里提取缺失的命令名
+    m = re.search(r"[: ]\s*([A-Za-z0-9_.+-]+)\s*:\s*(?:command )?not found", output)
+    if m:
+        return m.group(1)
+    m = re.search(r"command not found[:\s]+([A-Za-z0-9_.+-]+)", output)
+    if m:
+        return m.group(1)
+    return None  # 是 127 但解析不出名字，调用方可用首词兜底
+
+
+# 每个包管理器：安装命令模板 + 「是否可安装」查询命令模板。
+# 查询命令必须满足：只读、不真正安装、退出码为 0 表示该包存在可安装。
+# {pkg} 为包名占位符。
+_PKG_MANAGERS = [
+    {
+        "name": "brew",
+        "install": "brew install {pkg}",
+        "check": ["brew", "info", "{pkg}"],          # 远程 formula 可查，未装也能查
+    },
+    {
+        "name": "apt",
+        "install": "sudo apt install {pkg}",
+        "check": ["apt", "show", "{pkg}"],           # apt-cache show 同义
+    },
+    {
+        "name": "dnf",
+        "install": "sudo dnf install {pkg}",
+        "check": ["dnf", "info", "{pkg}"],
+    },
+    {
+        "name": "yum",
+        "install": "sudo yum install {pkg}",
+        "check": ["yum", "info", "{pkg}"],
+    },
+    {
+        "name": "pacman",
+        "install": "sudo pacman -S {pkg}",
+        "check": ["pacman", "-Si", "{pkg}"],         # 查同步仓库信息，只读
+    },
+    {
+        "name": "zypper",
+        "install": "sudo zypper install {pkg}",
+        "check": ["zypper", "info", "{pkg}"],
+    },
+    {
+        "name": "apk",
+        "install": "sudo apk add {pkg}",
+        "check": ["apk", "info", "--description", "{pkg}"],
+    },
+]
+
+
+def detect_pkg_manager() -> Optional[dict]:
+    """返回当前系统可用的包管理器配置 dict，找不到返回 None。"""
+    for pm in _PKG_MANAGERS:
+        if shutil.which(pm["name"]):
+            return pm
+    return None
+
+
+def install_command(pkg: str) -> Optional[str]:
+    """给出安装某包的完整命令；无包管理器返回 None。"""
+    pm = detect_pkg_manager()
+    if not pm:
+        return None
+    return pm["install"].format(pkg=pkg)
+
+
+def is_installable(pkg: str, timeout: int = 8) -> bool:
+    """查询某命令是否可通过当前包管理器安装（只读，不真正安装）。
+
+    返回 True 表示「这是一个真实存在、可安装的包」；查询失败/超时/无包管理器
+    一律返回 False（宁可漏判、不误判，交给后续逻辑处理）。
+    """
+    pm = detect_pkg_manager()
+    if not pm:
+        return False
+    argv = [part.format(pkg=pkg) for part in pm["check"]]
+    try:
+        proc = subprocess.run(
+            argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=timeout,
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def confirm(command: str, risk: Risk) -> bool:
+    """根据风险等级决定是否确认。返回 True 表示执行。"""
+    if risk == Risk.SAFE:
+        return True  # 只读命令直接执行，不打扰
+
+    # 风险越高提示越重
+    if risk == Risk.DANGEROUS:
+        print(f"\n⚠️  【高危命令】请仔细确认：")
+        print(f"    {command}")
+        ans = input("确认执行？输入 yes 才会执行 [yes/N]: ").strip().lower()
+        return ans == "yes"
+
+    # WRITE：普通确认
+    ans = input(f"执行以上命令？[Y/n] ").strip().lower()
+    return ans in ("", "y", "yes")

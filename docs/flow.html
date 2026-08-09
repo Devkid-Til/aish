@@ -1,0 +1,318 @@
+<title>aish 流程：路由与风险分级</title>
+<style>
+  :root {
+    --bg: #f7f8f6;
+    --surface: #ffffff;
+    --ink: #1d2420;
+    --ink-2: #4b554f;
+    --ink-3: #8a948e;
+    --line: #dfe4df;
+    --accent: #0e6e6b;        /* 青——路由 */
+    --accent-soft: #e3efee;
+    --safe: #1e7d43;          /* 绿——只读 */
+    --safe-soft: #e4f1e8;
+    --write: #9a6a0a;         /* 琥珀——写入 */
+    --write-soft: #f6edd9;
+    --danger: #b3352b;        /* 红——高危 */
+    --danger-soft: #f7e3e1;
+    --code-bg: #161c1a;
+    --code-ink: #d6e2dc;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #141815;
+      --surface: #1c221e;
+      --ink: #e6ece7;
+      --ink-2: #aeb9b1;
+      --ink-3: #6f7b73;
+      --line: #2c352f;
+      --accent: #4fb3ad;
+      --accent-soft: #173230;
+      --safe: #5bbf82;
+      --safe-soft: #17281d;
+      --write: #d9a83f;
+      --write-soft: #2c2413;
+      --danger: #e06a5c;
+      --danger-soft: #301a17;
+      --code-bg: #0e1210;
+      --code-ink: #c9d8cf;
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #141815; --surface: #1c221e; --ink: #e6ece7; --ink-2: #aeb9b1;
+    --ink-3: #6f7b73; --line: #2c352f; --accent: #4fb3ad; --accent-soft: #173230;
+    --safe: #5bbf82; --safe-soft: #17281d; --write: #d9a83f; --write-soft: #2c2413;
+    --danger: #e06a5c; --danger-soft: #301a17; --code-bg: #0e1210; --code-ink: #c9d8cf;
+  }
+
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--ink);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    line-height: 1.65; font-size: 16px;
+    -webkit-font-smoothing: antialiased;
+  }
+  .wrap { max-width: 46rem; margin: 0 auto; padding: 3rem 1.25rem 5rem; }
+
+  code, .mono {
+    font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+    font-size: 0.88em;
+  }
+  p code, li code, td code {
+    background: var(--accent-soft); color: var(--accent);
+    padding: 0.08em 0.34em; border-radius: 4px;
+  }
+
+  .eyebrow {
+    font-size: 0.78rem; letter-spacing: 0.12em; text-transform: uppercase;
+    color: var(--accent); font-weight: 600; margin: 0 0 0.5rem;
+  }
+  h1 {
+    font-size: 1.9rem; line-height: 1.25; margin: 0 0 0.6rem;
+    letter-spacing: -0.01em; text-wrap: balance; font-weight: 700;
+  }
+  .lede { color: var(--ink-2); font-size: 1.05rem; margin: 0 0 2.5rem; max-width: 40rem; }
+
+  h2 {
+    font-size: 1.25rem; margin: 3rem 0 0.4rem; font-weight: 650;
+    letter-spacing: -0.01em; text-wrap: balance;
+  }
+  h2 .idx { color: var(--ink-3); font-weight: 500; margin-right: 0.5em; font-size: 0.9em; }
+  .sub { color: var(--ink-2); margin: 0 0 1.25rem; font-size: 0.97rem; }
+
+  .card {
+    background: var(--surface); border: 1px solid var(--line);
+    border-radius: 10px; padding: 1.25rem 1.4rem; margin: 1rem 0;
+  }
+
+  .flow { overflow-x: auto; }
+  .flow pre.mermaid {
+    background: var(--surface); border: 1px solid var(--line);
+    border-radius: 10px; padding: 1.5rem 1rem; margin: 0;
+    display: flex; justify-content: center;
+  }
+
+  /* 风险三级卡片 */
+  .tiers { display: grid; gap: 0.75rem; margin: 1rem 0 0; }
+  .tier {
+    display: grid; grid-template-columns: auto 1fr auto; gap: 1rem; align-items: center;
+    background: var(--surface); border: 1px solid var(--line);
+    border-left-width: 4px; border-radius: 8px; padding: 0.9rem 1.1rem;
+  }
+  .tier.safe   { border-left-color: var(--safe); }
+  .tier.write  { border-left-color: var(--write); }
+  .tier.danger { border-left-color: var(--danger); }
+  .pill {
+    font-family: ui-monospace, Menlo, monospace; font-size: 0.72rem; font-weight: 700;
+    letter-spacing: 0.04em; padding: 0.22em 0.6em; border-radius: 999px; white-space: nowrap;
+  }
+  .pill.safe   { background: var(--safe-soft);   color: var(--safe); }
+  .pill.write  { background: var(--write-soft);  color: var(--write); }
+  .pill.danger { background: var(--danger-soft); color: var(--danger); }
+  .tier .what { font-weight: 600; }
+  .tier .how  { color: var(--ink-2); font-size: 0.92rem; }
+  .tier .act  { font-family: ui-monospace, Menlo, monospace; font-size: 0.82rem; color: var(--ink-2); text-align: right; white-space: nowrap; }
+
+  table { width: 100%; border-collapse: collapse; font-size: 0.92rem; }
+  .tablebox { overflow-x: auto; }
+  th, td { text-align: left; padding: 0.6rem 0.75rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.08em; color: var(--ink-3); font-weight: 600; }
+  tr:last-child td { border-bottom: none; }
+  td.result { font-weight: 600; white-space: nowrap; }
+  td.result.c { color: var(--accent); }
+  td.result.n { color: var(--ink-2); }
+
+  pre.term {
+    background: var(--code-bg); color: var(--code-ink);
+    border-radius: 10px; padding: 1.1rem 1.2rem; overflow-x: auto;
+    font-family: ui-monospace, Menlo, monospace; font-size: 0.84rem; line-height: 1.6; margin: 1rem 0;
+  }
+  pre.term .c { color: #6f8a7d; }        /* 注释/提示 */
+  pre.term .g { color: #7fd39a; }        /* 绿 */
+  pre.term .y { color: #e0b25a; }        /* 琥珀 */
+  pre.term .r { color: #f08a7a; }        /* 红 */
+  pre.term .b { color: #7ac0d8; }        /* 青蓝 */
+
+  .note {
+    border: 1px solid var(--line); border-left: 4px solid var(--accent);
+    background: var(--surface); border-radius: 8px;
+    padding: 0.9rem 1.1rem; margin: 1rem 0; font-size: 0.94rem; color: var(--ink-2);
+  }
+  .note strong { color: var(--ink); }
+
+  .legend { display: flex; flex-wrap: wrap; gap: 1.25rem; margin-top: 0.75rem; font-size: 0.85rem; color: var(--ink-2); }
+  .legend span { display: inline-flex; align-items: center; gap: 0.4em; }
+  .dot { width: 0.7em; height: 0.7em; border-radius: 50%; display: inline-block; }
+
+  footer { margin-top: 3.5rem; padding-top: 1.25rem; border-top: 1px solid var(--line); color: var(--ink-3); font-size: 0.85rem; }
+</style>
+
+<div class="wrap">
+  <p class="eyebrow">aish · 内部机制</p>
+  <h1>一行输入，从敲下到执行</h1>
+  <p class="lede">aish 只判断一件事：这行字是<strong>命令</strong>还是<strong>自然语言</strong>。命令直通执行；自然语言交给 AI 翻译成命令，再按风险分级决定是否要你确认。下面是完整链路。</p>
+
+  <!-- 主流程图 -->
+  <h2>主流程</h2>
+  <p class="sub">三个阶段：路由（router.py）→ 翻译（llm.py）→ 执行（executor.py）。</p>
+  <div class="flow">
+    <pre class="mermaid">
+flowchart TD
+    A["📝 用户输入一行"] --> B{"路由 classify()<br/>纯规则 · 基本不调 LLM"}
+    B -->|是命令 COMMAND| E["⚡ 直接执行<br/>run_command()"]
+    B -->|含中文 / 英文问句<br/>NATURAL · UNKNOWN| C["🤖 LLM 翻译<br/>自然语言 → shell 命令"]
+    B -->|命令未安装<br/>NOT_INSTALLED| N["📦 安装引导<br/>brew/apt install ?"]
+
+    C --> D{"风险分级 assess_risk()"}
+    D -->|SAFE 只读| S["✅ 免确认 · 直接执行"]
+    D -->|WRITE 写入| W["⚠️ 普通确认 Y/n"]
+    D -->|DANGEROUS 高危| G["🛑 强确认 · 须输入 yes"]
+    S --> R["▶ 执行"]
+    W -->|同意| R
+    W -->|拒绝| X["已取消"]
+    G -->|输入 yes| R
+    G -->|其它| X
+
+    E --> M{"退出码 127?<br/>command not found"}
+    R --> M
+    M -->|是| N
+    M -->|否| DONE["完成"]
+    N -->|确认安装| INST["安装 → 自动重跑原命令"]
+    N -->|取消| X
+
+    style B fill:#173230,stroke:#4fb3ad,color:#cfeeec
+    style D fill:#173230,stroke:#4fb3ad,color:#cfeeec
+    style N fill:#26213a,stroke:#8f7fd4,color:#d5ccf0
+    style M fill:#26213a,stroke:#8f7fd4,color:#d5ccf0
+    style S fill:#17281d,stroke:#5bbf82,color:#bde8cd
+    style W fill:#2c2413,stroke:#d9a83f,color:#f3d9a0
+    style G fill:#301a17,stroke:#e06a5c,color:#f4c0b6
+    </pre>
+  </div>
+  <div class="legend">
+    <span><span class="dot" style="background:var(--accent)"></span>路由 / 分级判断</span>
+    <span><span class="dot" style="background:var(--safe)"></span>只读 SAFE</span>
+    <span><span class="dot" style="background:var(--write)"></span>写入 WRITE</span>
+    <span><span class="dot" style="background:var(--danger)"></span>高危 DANGEROUS</span>
+    <span><span class="dot" style="background:#8f7fd4"></span>未安装处理</span>
+  </div>
+
+  <!-- 路由 -->
+  <h2><span class="idx">①</span>路由：是命令还是自然语言？</h2>
+  <p class="sub">纯启发式规则，按顺序匹配，命中即返回。<strong>零 LLM 调用、零延迟</strong>——这是每次回车都要跑的，必须快。</p>
+  <div class="card tablebox">
+    <table>
+      <thead><tr><th>优先级</th><th>规则</th><th>判定</th><th>例子</th></tr></thead>
+      <tbody>
+        <tr><td class="mono">1</td><td>含任何非 ASCII 字符（中文等）</td><td class="result n">自然语言</td><td><code>查看磁盘占用</code></td></tr>
+        <tr><td class="mono">2</td><td>变量赋值 <code>NAME=value</code></td><td class="result c">命令</td><td><code>FOO=bar</code></td></tr>
+        <tr><td class="mono">3</td><td>首词是系统里真实存在的可执行文件（<code>shutil.which</code>）</td><td class="result c">命令</td><td><code>git status</code></td></tr>
+        <tr><td class="mono">3b</td><td>首词是命令形状、which 找不到，且<strong>包管理器查得到</strong>（<code>is_installable</code>）</td><td class="result" style="color:#8f7fd4">未安装</td><td><code>ffmpeg</code> <code>ffmpeg -i …</code></td></tr>
+        <tr><td class="mono">4</td><td>以常见 shell 前缀开头（<code>ls</code> <code>cd</code> <code>grep</code> <code>|</code> <code>&gt;</code>…）</td><td class="result c">命令</td><td><code>tail -f log</code></td></tr>
+        <tr><td class="mono">5</td><td>含 shell 元字符（<code>|</code> <code>&amp;&amp;</code> <code>;</code> <code>&gt;</code> <code>`</code>…）</td><td class="result c">命令</td><td><code>cat a | grep x</code></td></tr>
+        <tr><td class="mono">6</td><td>都不匹配</td><td class="result n">UNKNOWN → 交 LLM</td><td><code>undo last commit</code></td></tr>
+      </tbody>
+    </table>
+  </div>
+  <div class="note">
+    <strong>两个出口殊途同归：</strong><code>NATURAL</code>（明确是自然语言）和 <code>UNKNOWN</code>（规则拿不准的英文）<strong>都会走 LLM</strong>。区别在于提示——UNKNOWN 靠 system prompt 里一条兜底：「如果输入本来就是合法命令，原样返回」。所以拿不准的英文也不会被误当成需求硬翻译。
+  </div>
+
+  <!-- 风险分级 -->
+  <h2><span class="idx">②</span>风险分级：AI 生成的命令要不要你点头？</h2>
+  <p class="sub">三级，检查顺序固定：<strong>先查高危特征，再查只读白名单，其余一律按写入处理</strong>。宁可多确认，不漏过危险。</p>
+  <div class="tiers">
+    <div class="tier safe">
+      <span class="pill safe">SAFE 只读</span>
+      <div>
+        <div class="what">只读操作，不改任何东西</div>
+        <div class="how">命中白名单：<code>ls</code> <code>cat</code> <code>df</code> <code>ps</code> <code>find</code> <code>git status</code>…</div>
+      </div>
+      <span class="act">免确认 · 直接跑</span>
+    </div>
+    <div class="tier write">
+      <span class="pill write">WRITE 写入</span>
+      <div>
+        <div class="what">创建 / 修改 / 移动</div>
+        <div class="how">既不在高危名单、也不在只读白名单 → 默认归此级</div>
+      </div>
+      <span class="act">普通确认 [Y/n]<br>回车即执行</span>
+    </div>
+    <div class="tier danger">
+      <span class="pill danger">DANGER 高危</span>
+      <div>
+        <div class="what">可能不可逆、有破坏性</div>
+        <div class="how">正则特征：<code>rm -rf</code> <code>dd of=/dev/…</code> <code>mkfs</code> <code>shutdown</code> fork bomb…</div>
+      </div>
+      <span class="act">强确认<br>须手输 yes</span>
+    </div>
+  </div>
+  <div class="note">
+    <strong>判定优先级（重要）：</strong>高危特征<strong>优先于</strong>只读白名单。所以 <code>find . -delete</code> 虽然 <code>find</code> 在白名单里，但只要未来加入 <code>-delete</code> 这类危险特征就会先判高危。当前 <code>find</code> 会被判只读——这是已知的简化，路线图里有更细的分析。
+  </div>
+
+  <!-- 一个关键事实 -->
+  <h2><span class="idx">③</span>一个必须说清的设计事实</h2>
+  <div class="note">
+    <strong>风险分级只作用于「AI 生成的命令」，不拦截你亲手敲的命令。</strong><br>
+    你直接输入 <code>rm -rf /tmp/x</code>，路由判为「命令」就<strong>直通执行</strong>，aish 不拦——因为那是你的本意，工具不该越权。风险分级保护的是「AI 可能翻译错」这条路径：AI 给的命令你看一眼、按风险决定是否放行。这是 aish 和你 shell 之间的责任边界。
+  </div>
+
+  <!-- 命令未安装 -->
+  <h2><span class="idx">④</span>命令未安装：两道防线</h2>
+  <p class="sub">输入一个没装的命令（如 <code>ffmpeg</code>），既不瞎跑、也不白问 AI，而是直接给安装建议。判据是<strong>确切事实</strong>——包管理器里查不查得到，而非启发式猜测。</p>
+  <div class="tiers">
+    <div class="tier" style="border-left-color:#8f7fd4">
+      <span class="pill" style="background:#26213a;color:#d5ccf0">防线 ① 路由预检</span>
+      <div>
+        <div class="what">输入时拦截（最快路径）</div>
+        <div class="how">首词 <code>which</code> 找不到，但 <code>is_installable()</code> 在包管理器里<strong>查得到</strong> → 判 NOT_INSTALLED，<strong>跳过 AI</strong> 直接问「要装吗」。英文问句首词（show/help…）在包管理器里查不到，不误伤。</div>
+      </div>
+      <span class="act">brew install ffmpeg ?</span>
+    </div>
+    <div class="tier" style="border-left-color:#8f7fd4">
+      <span class="pill" style="background:#26213a;color:#d5ccf0">防线 ② 执行兜底</span>
+      <div>
+        <div class="what">执行后拦截（兜住漏网的）</div>
+        <div class="how">命令执行返回退出码 <code>127</code> / "command not found" → 提取命令名 → 给安装建议。能兜住 <strong>AI 生成的命令里用到的工具没装</strong>的情况。</div>
+      </div>
+      <span class="act">装完自动重跑原命令</span>
+    </div>
+  </div>
+  <div class="note">
+    <strong>跨平台、不硬编码：</strong>每个包管理器配「安装 + 查询」两条命令，<code>detect_pkg_manager()</code> 探测到谁用谁——<code>brew</code> / <code>apt</code> / <code>dnf</code> / <code>yum</code> / <code>pacman</code> / <code>zypper</code> / <code>apk</code>。查询只读不联网安装，约 1s，故只对「像命令」的输入触发，多词英文句子直接走 AI 不浪费这次查询。
+  </div>
+
+  <!-- 真实轨迹 -->
+  <h2><span class="idx">⑤</span>真实运行轨迹</h2>
+  <p class="sub">三条输入，走完三条不同路径（基于实际跑通的版本）。</p>
+  <pre class="term"><span class="c"># 路径 A：命令直通（无 AI、无确认）</span>
+<span class="g">aish&gt;</span> ls -la
+total … <span class="c"># 直接输出</span>
+
+<span class="c"># 路径 B：自然语言 → AI 翻译 → 判为只读 → 免确认直接跑</span>
+<span class="g">aish&gt;</span> 查看磁盘占用
+<span class="c">🤖 AI 理解中…</span>
+<span class="b">💡 建议命令</span> <span class="g">[只读]</span> df -h &amp;&amp; du -sh .[!.]* * 2&gt;/dev/null | sort -h | tail -20
+Filesystem  Size  Used  Avail …   <span class="c"># 直接输出</span>
+
+<span class="c"># 路径 C：自然语言 → AI 翻译 → 判为高危 → 须输 yes</span>
+<span class="g">aish&gt;</span> 删除所有 .log 文件
+<span class="c">🤖 AI 理解中…</span>
+<span class="b">💡 建议命令</span> <span class="r">[高危]</span> rm -f *.log
+<span class="r">⚠️  【高危命令】请仔细确认：</span>
+    rm -f *.log
+确认执行？输入 yes 才会执行 [yes/N]: <span class="y">no</span>
+<span class="c">已取消。</span>
+
+<span class="c"># 路径 D：未安装命令 → 路由预检（查包管理器）→ 直接安装引导</span>
+<span class="g">aish&gt;</span> ffmpeg
+<span class="y">⚠️  命令 ffmpeg 未安装。</span>
+<span class="b">💡 可用 brew 安装：</span> brew install ffmpeg
+现在安装吗？[Y/n] <span class="y">n</span>
+<span class="c">已取消安装。</span></pre>
+
+  <footer>
+    aish MVP · 路由 <code>router.py</code> / 翻译 <code>llm.py</code> / 执行 <code>executor.py</code> · 路由纯规则零 LLM 开销，风险三级先行拦截高危。
+  </footer>
+</div>

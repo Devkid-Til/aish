@@ -1,0 +1,92 @@
+"""路由模块：判断用户输入是「shell 命令」还是「自然语言」。
+
+策略（MVP 版，纯启发式，零 LLM 开销）：
+  1. 含有任何非 ASCII 字符（如中文）→ 视为自然语言。
+  2. 第一个 token 是系统里真实存在的可执行命令 → 视为 shell 命令。
+  3. 第一个 token 以常见 shell 操作开头（管道、重定向、变量赋值等）→ 视为命令。
+  4. 其余情况 → 视为自然语言（交给 LLM 兜底判断）。
+
+后续可扩展：用一个小模型做分类，处理 `ls 中文目录` 这类混合输入。
+"""
+
+from __future__ import annotations
+
+import re
+import shutil
+from enum import Enum
+
+
+class Route(Enum):
+    COMMAND = "command"        # 直接当 shell 命令执行
+    NATURAL = "natural"        # 交给 LLM 翻译
+    UNKNOWN = "unknown"        # 不确定，让 LLM 自己判断
+    NOT_INSTALLED = "not_installed"  # 首词是合法命令形状但未安装 → 安装引导
+
+
+# 常见 shell 内建/符号开头，基本可断定是命令
+_COMMAND_PREFIXES = (
+    "cd ", "ls", "pwd", "echo ", "cat ", "grep ", "find ", "rm ", "cp ",
+    "mv ", "mkdir ", "touch ", "chmod ", "chown ", "sudo ", "git ", "npm ",
+    "pip ", "python", "curl ", "wget ", "tar ", "zip ", "unzip ", "ps ",
+    "kill ", "top", "df ", "du ", "head ", "tail ", "awk ", "sed ", "export ",
+    "source ", ".", "./", "/", "~", "|", ">", "<", "$(",
+)
+
+# 纯赋值 / 变量引用，是命令
+_ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+# 命令名形状：小写字母/数字开头，可含 . _ + -（如 ffmpeg、python3、docker-compose）
+_CMD_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9._+-]*$")
+
+
+def _has_non_ascii(text: str) -> bool:
+    return any(ord(ch) > 127 for ch in text)
+
+
+def classify(text: str) -> Route:
+    """对一行输入做路由分类。"""
+    stripped = text.strip()
+    if not stripped:
+        return Route.COMMAND  # 空输入直接交给 shell（无害）
+
+    # 规则 1：含中文等非 ASCII → 自然语言
+    if _has_non_ascii(stripped):
+        return Route.NATURAL
+
+    # 规则 2：变量赋值 → 命令
+    if _ASSIGNMENT_RE.match(stripped):
+        return Route.COMMAND
+
+    # 规则 3：第一个 token 是真实存在的可执行文件 → 命令
+    first_token = stripped.split()[0]
+    # 去掉可能的路径前缀，取 basename 判断
+    if shutil.which(first_token) is not None:
+        return Route.COMMAND
+
+    # 规则 3b：首词是命令形状但 which 找不到 → 查包管理器「是否可安装」，
+    #         查得到即「想跑一个没装的命令」，判 NOT_INSTALLED 走安装引导。
+    #         这是确切判据（包管理器里真实存在），不需要「带不带参数」的猜测。
+    # 性能保护：is_installable 会调外部包管理器（~1s），只对「像命令」的输入触发：
+    #   单个词（ffmpeg）或带命令参数（ffmpeg -i x …）；多个普通英文单词视为
+    #   自然语言句子，直接跳过查询走后续逻辑，避免拖慢正常提问。
+    tokens = stripped.split()
+    looks_commandish = (
+        _CMD_TOKEN_RE.match(first_token)
+        and not _has_non_ascii(stripped)
+        and (len(tokens) == 1 or any(t.startswith("-") for t in tokens[1:]))
+    )
+    if looks_commandish:
+        from .executor import is_installable  # 延迟导入，避免循环依赖
+        if is_installable(first_token):
+            return Route.NOT_INSTALLED
+
+    # 规则 4：以常见命令前缀开头 → 命令
+    if stripped.startswith(_COMMAND_PREFIXES):
+        return Route.COMMAND
+
+    # 规则 5：含有 shell 元字符且首 token 像命令 → 命令
+    if any(sym in stripped for sym in ("|", "&&", "||", ";", ">", "<", "`")):
+        return Route.COMMAND
+
+    # 其余：无法确定，交给 LLM 判断
+    return Route.UNKNOWN
