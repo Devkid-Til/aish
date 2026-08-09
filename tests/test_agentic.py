@@ -1,0 +1,145 @@
+"""agentic loop 测试：只读白名单 + 双闸安全 + 循环行为。
+
+网络（interpret）与命令执行一律 mock，不联网、不真跑命令。
+白名单用 AISH_CONFIG_DIR + importlib.reload 隔离到临时目录。
+"""
+
+from __future__ import annotations
+
+import importlib
+
+import pytest
+
+import aish.config as cfg_mod
+import aish.cli as cli
+from aish.memory import Memory
+
+
+@pytest.fixture()
+def cfg_tmp(monkeypatch, tmp_path):
+    """把 config 指向临时目录并 reload，返回 (config 模块, cli 模块)。"""
+    monkeypatch.setenv("AISH_CONFIG_DIR", str(tmp_path))
+    importlib.reload(cfg_mod)
+    importlib.reload(cli)   # cli 引用了 config 的白名单加载
+    yield cfg_mod, cli
+
+
+# ---- 只读白名单加载 ----
+
+def test_whitelist_bootstrap_default(cfg_tmp, tmp_path):
+    m, _ = cfg_tmp
+    wl = m.load_readonly_whitelist()
+    assert "ls" in wl and "git status" in wl
+    assert "git" not in wl                      # 裸 git 不是只读
+    assert (tmp_path / "readonly_commands.json").exists()   # 自举生成
+
+
+def test_whitelist_user_override(cfg_tmp, tmp_path):
+    m, _ = cfg_tmp
+    (tmp_path / "readonly_commands.json").write_text('["ls", "mycmd"]')
+    assert m.load_readonly_whitelist() == ["ls", "mycmd"]
+
+
+def test_whitelist_corrupt_falls_back(cfg_tmp, tmp_path):
+    m, _ = cfg_tmp
+    (tmp_path / "readonly_commands.json").write_text("{损坏")
+    wl = m.load_readonly_whitelist()
+    assert wl == m._DEFAULT_READONLY
+
+
+# ---- 双闸安全 _is_safe_look ----
+
+def test_safe_look_allows_plain_readonly(cfg_tmp):
+    _, c = cfg_tmp
+    assert c._is_safe_look("ls -la") is True
+    assert c._is_safe_look("git status") is True
+    assert c._is_safe_look("pwd") is True
+
+
+def test_safe_look_rejects_not_in_whitelist(cfg_tmp):
+    _, c = cfg_tmp
+    assert c._is_safe_look("python3 script.py") is False   # 不在白名单
+    assert c._is_safe_look("git push") is False            # 裸 git 写操作
+    assert c._is_safe_look("rm file") is False
+
+
+def test_safe_look_word_boundary(cfg_tmp):
+    _, c = cfg_tmp
+    # "lsat" 不能误中 "ls"（词边界）
+    assert c._is_safe_look("lsat foo") is False
+
+
+def test_safe_look_rejects_dangerous_form(cfg_tmp):
+    _, c = cfg_tmp
+    # 首词在白名单，但被构造出危险形态 → 风险分级非 SAFE → 拒绝自动执行
+    assert c._is_safe_look("find . -delete") is False
+    assert c._is_safe_look("cat x > y") is False           # 重定向写入
+    assert c._is_safe_look("ls `rm -rf ~`") is False       # 命令替换
+
+
+# ---- agentic loop 行为 ----
+
+class _FakeCfg:
+    provider = "anthropic"
+
+
+def _mk_interp(responses):
+    """构造一个按队列依次返回 Interpretation 的 interpret stub。"""
+    from aish.llm import Interpretation
+    it = iter(responses)
+    def stub(text, cfg, history=None):
+        return next(it)
+    return stub
+
+
+def test_loop_look_then_answer(cfg_tmp, monkeypatch):
+    """LOOK（安全）→ 自动执行 → 再 ANSWER，全程无需用户确认。"""
+    _, c = cfg_tmp
+    from aish.llm import Interpretation
+    monkeypatch.setattr(c, "interpret", _mk_interp([
+        Interpretation("look", "ls"),
+        Interpretation("answer", "目录里有 aish 和 tests"),
+    ]))
+    monkeypatch.setattr(c, "run_captured", lambda cmd: (0, "aish\ntests"))
+    # confirm 若被调到就失败（LOOK 不该要确认）
+    monkeypatch.setattr(c, "confirm", lambda *a, **k: (_ for _ in ()).throw(AssertionError("不该确认")))
+
+    mem = Memory()
+    c.handle_input("这个目录里有什么", _FakeCfg(), mem)
+    # 最后一轮是 answer
+    assert mem.turns[-1].kind == "answer"
+
+
+def test_loop_look_unsafe_degrades_to_confirm(cfg_tmp, monkeypatch):
+    """LOOK 但不安全（find -delete）→ 降级为 CMD，必须用户确认。"""
+    _, c = cfg_tmp
+    from aish.llm import Interpretation
+    monkeypatch.setattr(c, "interpret", _mk_interp([
+        Interpretation("look", "find . -delete"),
+        Interpretation("answer", "ok"),
+    ]))
+    asked = []
+    monkeypatch.setattr(c, "confirm", lambda cmd, risk: asked.append(cmd) or False)  # 用户取消
+    monkeypatch.setattr(c, "run_captured", lambda cmd: (0, ""))
+
+    c.handle_input("清理一下", _FakeCfg(), Memory())
+    assert asked == ["find . -delete"]   # 确实走了用户确认
+
+
+def test_loop_stops_at_max_looks(cfg_tmp, monkeypatch):
+    """AI 一直 LOOK 不停 → 到 MAX_LOOK_ROUNDS 后强制收尾，不死循环。"""
+    _, c = cfg_tmp
+    from aish.llm import Interpretation
+    calls = {"n": 0}
+    def interp(text, cfg, history=None):
+        calls["n"] += 1
+        # 前 N 次都 LOOK，最后一次（强制收尾）给 ANSWER
+        if calls["n"] <= c.MAX_LOOK_ROUNDS:
+            return Interpretation("look", "ls")
+        return Interpretation("answer", "查了这么多，还是没有")
+    monkeypatch.setattr(c, "interpret", interp)
+    monkeypatch.setattr(c, "run_captured", lambda cmd: (0, "x"))
+
+    c.handle_input("找个东西", _FakeCfg(), Memory())
+    # interpret 调用次数 = MAX_LOOK_ROUNDS 次 LOOK + 1 次强制收尾
+    assert calls["n"] == c.MAX_LOOK_ROUNDS + 1

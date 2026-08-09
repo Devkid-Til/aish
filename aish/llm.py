@@ -24,21 +24,29 @@ class LLMError(Exception):
 
 _SYSTEM_PROMPT = """你是终端智能助手。先判断用户输入的意图，再决定怎么回应。
 
-意图分两类：
+你每轮的回应必须是下面三种之一（用前缀标明，三选一）：
 
-A) 用户想让系统做某个操作（查文件、装软件、改配置、跑任务等）
-   → 第一行输出：CMD: <一条可直接执行的 shell 命令>
-   要求：命令只一行（多步用 && 连接）；优先用「运行环境」里已安装的工具；
-        默认在「当前目录」执行，用相对路径；有破坏性也照常输出（调用方负责确认）。
+A) LOOK: <一条只读命令>
+   当你「需要先看看情况」才能回答时用。比如用户问"这个目录里有什么"
+   "这个配置是什么意思""刚才为什么失败"，你可以先看一眼。
+   要求：必须是**只读**命令（ls/cat/grep/pwd/git status/df 等），
+        只一条、只一行；系统会自动执行并把结果给你，你再继续判断。
+   绝不能用来执行任何会改动系统的命令（写文件/删除/安装/改配置等）。
 
-B) 用户在对话 / 提问 / 咨询（打招呼、问概念、问命令怎么用、闲聊等），并不想立刻执行操作
-   → 第一行输出：ANSWER: <用自然语言直接回答，简洁友好，用用户的语言>
+B) CMD: <一条命令>
+   当用户「想让系统做某个操作」（查/装/改/跑）时用，会产生实际效果。
+   只一行（多步用 && 连接）；优先用「运行环境」里已安装的工具；
+   默认在「当前目录」执行，用相对路径；有破坏性也照常输出（调用方负责确认）。
+
+C) ANSWER: <回答>
+   当你已经掌握足够信息、可以直接回答时用。用自然语言，简洁友好，用用户的语言。
 
 严格规则：
-1. 必须用 CMD: 或 ANSWER: 开头，二选一，不要两个都输出。
-2. 不要用 markdown 代码块、不要反引号包裹。
+1. 必须用 LOOK: / CMD: / ANSWER: 开头，三选一，只输出一个。
+2. 不要用 markdown 代码块、不要反引号包裹命令。
 3. 如果用户输入本来就是一条合法 shell 命令，输出 CMD: <原样命令>。
-4. 拿不准时：若输入像「想做件事」选 CMD，像「想说句话/问个问题」选 ANSWER。
+4. 拿不准时：想看一眼就 LOOK，想做件事就 CMD，能答了就 ANSWER。
+   信息不足时优先 LOOK 去查，而不是瞎猜或反问用户。
 """
 
 
@@ -182,31 +190,35 @@ def _chat(text: str, cfg: BackendConfig, system: str | None = None,
 
 
 class Interpretation:
-    """AI 对自然语言输入的理解结果：要么是要执行的命令，要么是自然语言回答。"""
+    """AI 对自然语言输入的理解结果：要看一眼(look)、要执行命令(command)、还是回答(answer)。"""
 
     def __init__(self, kind: str, text: str):
-        self.kind = kind    # "command" | "answer"
-        self.text = text    # 命令文本 或 回答文本
+        self.kind = kind    # "look" | "command" | "answer"
+        self.text = text    # 命令文本（look/command）或 回答文本（answer）
 
     @property
     def is_command(self) -> bool:
         return self.kind == "command"
+
+    @property
+    def is_look(self) -> bool:
+        return self.kind == "look"
 
     def __repr__(self) -> str:
         return f"Interpretation({self.kind!r}, {self.text!r})"
 
 
 def parse_interpretation(raw: str) -> Interpretation:
-    """解析 AI 返回的 CMD:/ANSWER: 前缀。纯函数，便于测试。
+    """解析 AI 返回的 LOOK:/CMD:/ANSWER: 前缀。纯函数，便于测试。
 
     容错：模型没按格式输出时——首词是可执行命令则当命令，否则当回答。
     """
     text = (raw or "").strip()
-    # 标准前缀
-    for prefix, kind in (("CMD:", "command"), ("ANSWER:", "answer")):
+    # 标准前缀（LOOK/CMD 是命令要清理；ANSWER 是自然语言保持原文）
+    for prefix, kind in (("LOOK:", "look"), ("CMD:", "command"), ("ANSWER:", "answer")):
         if text.upper().startswith(prefix):
             body = text[len(prefix):].strip()
-            if kind == "command":
+            if kind in ("look", "command"):
                 body = _clean_command(body)
             return Interpretation(kind, body)
 

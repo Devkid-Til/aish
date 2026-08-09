@@ -103,3 +103,24 @@ def test_interpret_fallback_answer_without_prefix():
     from aish.llm import parse_interpretation
     r = parse_interpretation("你好呀，今天天气怎么样")  # 无前缀且非命令
     assert not r.is_command
+
+
+# ---- LOOK 前缀（agentic loop 的「看一眼」）----
+
+def test_interpret_look_prefix():
+    from aish.llm import parse_interpretation
+    r = parse_interpretation("LOOK: ls -la")
+    assert r.kind == "look" and r.is_look and not r.is_command
+    assert r.text == "ls -la"
+
+
+def test_interpret_look_strips_code_block():
+    from aish.llm import parse_interpretation
+    r = parse_interpretation("LOOK: ```bash\ngit status\n```")
+    assert r.is_look and r.text == "git status"
+
+
+def test_interpret_look_case_insensitive():
+    from aish.llm import parse_interpretation
+    r = parse_interpretation("look: pwd")
+    assert r.is_look and r.text == "pwd"

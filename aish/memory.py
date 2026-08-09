@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import List, Optional
 
 # ---- 阈值常量（默认值，按体验可调）----
@@ -55,6 +56,7 @@ class Turn:
     output: str = ""               # 发给 LLM 的那份（可能已压缩/截断）
     full_output: str = ""          # 本地完整版（offload 用）；≤上限时与 output 相同
     output_offloaded: bool = False  # 是否发生了 offload（完整版 > 发给 LLM 版）
+    timestamp: str = ""            # 命令执行时间 "YYYY-MM-DD HH:MM:SS"，仅操作轮有
 
     @property
     def failed(self) -> bool:
@@ -144,6 +146,7 @@ class Memory:
         turn.command = command
         turn.exit_code = exit_code
         turn.full_output = raw_output or ""
+        turn.timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
         if len(turn.full_output) > self.max_output_chars:
             turn.output_offloaded = True
@@ -215,6 +218,8 @@ class Memory:
                 msgs.append({"role": "assistant", "content": t.ai_response})
             if t.kind == "command" and t.command:
                 result = f"[执行结果] 命令 `{t.command}`，退出码 {t.exit_code}。"
+                if t.timestamp:
+                    result += f"执行于 {t.timestamp}。"
                 if t.output:
                     result += f"\n输出：\n{t.output}"
                 else:

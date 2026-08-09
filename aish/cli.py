@@ -14,9 +14,9 @@ import sys
 from typing import Optional
 
 from .router import classify, Route
-from .config import BackendConfig, load_saved, save_selected
+from .config import BackendConfig, load_saved, save_selected, load_readonly_whitelist
 from .discovery import discover
-from .llm import interpret, translate_to_command, LLMError
+from .llm import interpret, translate_to_command, LLMError, Interpretation
 from .memory import Memory, Turn
 from .executor import (
     assess_risk, run_command, run_captured, confirm, Risk,
@@ -28,6 +28,15 @@ from .executor import (
 class C:
     BLUE = "\033[94m"; GREEN = "\033[92m"; YELLOW = "\033[93m"
     RED = "\033[91m"; GRAY = "\033[90m"; BOLD = "\033[1m"; RESET = "\033[0m"
+
+
+# agentic loop：AI 自主「看一眼」(LOOK) 的最大轮数。到顶则强制带已有信息收尾。
+MAX_LOOK_ROUNDS = 5
+
+
+def _now() -> str:
+    from datetime import datetime
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
 # ---------- 后端选择 / 配置 ----------
@@ -264,6 +273,38 @@ def _execute_checked(command: str, cfg: BackendConfig | None = None) -> tuple[in
     return code, out
 
 
+def _is_safe_look(command: str) -> bool:
+    """判断一条 LOOK 命令是否「真只读」，可自动执行（AI 的眼睛，不打扰用户）。
+
+    双重把关，都过才放行：
+      闸1 前缀命中只读白名单（可配置，支持 "git status" 复合前缀）——
+          按「命令以某条目开头且词边界对齐」匹配，防 "lsat" 误中 "ls"。
+      闸2 风险分级必须是 SAFE——防白名单首词被构造出危险形态：
+          "find . -delete"、"cat x > y"、"ls `rm -rf ~`" 等会因含
+          重定向/命令替换/删除标志而被判非 SAFE，从而降级为需用户确认。
+    任何一闸不过 → 不当 LOOK 自动跑，回到「用户确认」的老路（安全兜底）。
+    """
+    cmd = command.strip()
+    if not cmd:
+        return False
+    whitelist = load_readonly_whitelist()
+    hit = any(
+        cmd == entry or cmd.startswith(entry + " ") or cmd.startswith(entry + "\t")
+        for entry in whitelist
+    )
+    if not hit:
+        return False
+    return assess_risk(cmd) == Risk.SAFE
+
+
+def _finalize_command_turn(memory: Memory, user_text: str, command: str,
+                           code: int, out: str) -> None:
+    """把一次「命令执行」闭环记进记忆（供 agentic loop 的 LOOK/CMD 共用）。"""
+    t = Turn(user_text=user_text, ai_response=f"CMD: {command}", kind="command")
+    memory.record_execution(t, command, code, out)
+    memory.add(t)
+
+
 def handle_input(user_input: str, cfg: BackendConfig,
                  memory: Memory | None = None) -> None:
     text = user_input.strip()
@@ -276,7 +317,9 @@ def handle_input(user_input: str, cfg: BackendConfig,
         # 用户自己敲的命令直接执行；同时记进记忆（系统状态变了，AI 后续该知道）
         code, out = _execute_checked(text, cfg)
         if memory is not None:
-            t = Turn(user_text=text, ai_response="", kind="command")
+            # ai_response 给个确认语而非空串：保证 user/assistant 角色交替，
+            # 否则「user命令 + user执行结果」两条相连，模型可能丢失因果。
+            t = Turn(user_text=text, ai_response="（执行用户命令）", kind="command")
             memory.record_execution(t, text, code, out)
             memory.add(t)
         return
@@ -293,55 +336,103 @@ def handle_input(user_input: str, cfg: BackendConfig,
         print(f"{C.GRAY}运行 aish --config 配置 AI 后端后即可用自然语言。{C.RESET}")
         return
 
-    print(f"{C.GRAY}🤖 AI 理解中…{C.RESET}")
-    # 带上历史（记忆）让 AI 知道「刚才/它/再」指什么；无 memory 则退化为无状态
-    history = memory.to_messages() if memory is not None else None
-    try:
-        result = interpret(text, cfg, history=history)
-    except LLMError as e:
-        print(f"{C.RED}❌ {e}{C.RESET}")
-        return
-    except KeyboardInterrupt:
-        print(f"\n{C.GRAY}已取消。{C.RESET}")
-        return
+    # ---- agentic loop：AI 可自主「看一眼」(LOOK) 收集上下文，再作答/操作 ----
+    history = memory.to_messages() if memory is not None else []
+    history = list(history)          # 拷贝，loop 内的探查结果只进这份临时历史
+    looks_used = 0                   # 已自主执行的只读命令数
 
-    # 意图分流：回答 → 直接打印并记一轮；命令 → 确认后执行并记一轮
-    if not result.is_command:
-        if result.text:
-            print(result.text)
+    while True:
+        print(f"{C.GRAY}🤖 AI 理解中…{C.RESET}")
+        try:
+            result = interpret(text, cfg, history=history)
+        except LLMError as e:
+            print(f"{C.RED}❌ {e}{C.RESET}")
+            return
+        except KeyboardInterrupt:
+            print(f"\n{C.GRAY}已取消。{C.RESET}")
+            return
+
+        # C) ANSWER：信息够了，给最终回答，结束本轮
+        if result.kind == "answer":
+            if result.text:
+                print(result.text)
+                if memory is not None:
+                    memory.add(Turn(user_text=text, ai_response=result.text, kind="answer"))
+            else:
+                print(f"{C.RED}❌ AI 没有给出回应，换个说法试试。{C.RESET}")
+            return
+
+        # A) LOOK：AI 想先「看一眼」。仅当双重把关（白名单前缀 + 风险=SAFE）通过
+        #    才自动执行；否则降级为 CMD 走用户确认。
+        if result.kind == "look":
+            look_cmd = result.text
+            if not look_cmd:
+                return
+            if _is_safe_look(look_cmd) and looks_used < MAX_LOOK_ROUNDS:
+                looks_used += 1
+                print(f"{C.GRAY}👀 AI 自动查看:{C.RESET} {C.BOLD}{look_cmd}{C.RESET}")
+                code, out = run_captured(look_cmd)
+                # 探查结果回喂 AI（带时间戳），进临时历史，继续 loop
+                fb = f"[查看结果] 命令 `{look_cmd}`，退出码 {code}，执行于 {_now()}。\n输出：\n{out or '（无输出）'}"
+                history.append({"role": "assistant", "content": f"LOOK: {look_cmd}"})
+                history.append({"role": "user", "content": fb})
+                continue
+            # 不安全 或 已到探查上限 → 不当自动 LOOK
+            if looks_used >= MAX_LOOK_ROUNDS and _is_safe_look(look_cmd):
+                # 策略 B：到顶强制带已有信息收尾，并留「继续」活口（策略 C）
+                history.append({"role": "user", "content": (
+                    f"你已达到自动探查上限（{MAX_LOOK_ROUNDS} 次），不能再执行命令了。"
+                    "请基于目前已经收集到的信息直接给出最好的回答；若信息仍不足，"
+                    "明确说明「我查到了 X，但还差 Y」，并建议用户下一步怎么做。"
+                )})
+                try:
+                    final = interpret(text, cfg, history=history)
+                except (LLMError, KeyboardInterrupt):
+                    print(f"\n{C.GRAY}已取消。{C.RESET}")
+                    return
+                print(final.text or f"{C.RED}❌ AI 没能给出结论。{C.RESET}")
+                print(f"{C.GRAY}（我已探查 {looks_used} 轮。想让我继续深入，输入「继续」。）{C.RESET}")
+                if memory is not None:
+                    memory.add(Turn(user_text=text, ai_response=final.text, kind="answer"))
+                return
+            # 不在白名单/非 SAFE：降级为 CMD，走下面的确认流程
+            result = Interpretation("command", look_cmd)
+
+        # B) CMD：会产生实际效果，风险分级 + 用户确认（无论 loop 第几轮都要确认）
+        command = result.text
+        if not command:
+            print(f"{C.RED}❌ AI 没能生成命令，换个说法试试。{C.RESET}")
+            return
+
+        risk = assess_risk(command)
+        tag = {
+            Risk.SAFE: f"{C.GREEN}[只读]{C.RESET}",
+            Risk.WRITE: f"{C.YELLOW}[写入]{C.RESET}",
+            Risk.DANGEROUS: f"{C.RED}[高危]{C.RESET}",
+        }[risk]
+        print(f"{C.BLUE}💡 建议命令{C.RESET} {tag} {C.BOLD}{command}{C.RESET}")
+
+        if confirm(command, risk):
+            code, out = _execute_checked(command, cfg)
             if memory is not None:
-                memory.add(Turn(user_text=text, ai_response=result.text, kind="answer"))
+                _finalize_command_turn(memory, text, command, code, out)
+            # 命令执行完，把结果也回喂临时历史，让 AI 可基于结果再说（连贯性）
+            history.append({"role": "assistant", "content": f"CMD: {command}"})
+            history.append({"role": "user", "content": (
+                f"[执行结果] 命令 `{command}`，退出码 {code}，执行于 {_now()}。"
+                f"\n输出：\n{out or '（无输出）'}"
+                "\n请基于该结果继续：若已完成用户意图，用 ANSWER: 总结；"
+                "若还需查看/操作，继续 LOOK:/CMD:。"
+            )})
+            # 命令已执行，继续 loop 让 AI 收尾（可能再给一句确认/补充）
+            continue
         else:
-            print(f"{C.RED}❌ AI 没有给出回应，换个说法试试。{C.RESET}")
-        return
-
-    command = result.text
-    if not command:
-        print(f"{C.RED}❌ AI 没能生成命令，换个说法试试。{C.RESET}")
-        return
-
-    risk = assess_risk(command)
-    tag = {
-        Risk.SAFE: f"{C.GREEN}[只读]{C.RESET}",
-        Risk.WRITE: f"{C.YELLOW}[写入]{C.RESET}",
-        Risk.DANGEROUS: f"{C.RED}[高危]{C.RESET}",
-    }[risk]
-    print(f"{C.BLUE}💡 建议命令{C.RESET} {tag} {C.BOLD}{command}{C.RESET}")
-
-    if confirm(command, risk):
-        code, out = _execute_checked(command, cfg)
-        if memory is not None:
-            # 完整闭环：问 → AI 给命令 → 执行 → 执行结果
-            t = Turn(user_text=text, ai_response=f"CMD: {command}", kind="command")
-            memory.record_execution(t, command, code, out)
-            memory.add(t)
-    else:
-        print(f"{C.GRAY}已取消。{C.RESET}")
-        # 用户取消了：仍记一轮（AI 建议了但没执行），保持对话连贯，但无执行结果
-        if memory is not None:
-            memory.add(Turn(user_text=text,
-                            ai_response=f"CMD: {command}（用户取消未执行）",
-                            kind="answer"))
+            print(f"{C.GRAY}已取消。{C.RESET}")
+            if memory is not None:
+                memory.add(Turn(user_text=text,
+                                ai_response=f"CMD: {command}（用户取消未执行）",
+                                kind="answer"))
+            return
 
 
 def repl(cfg: BackendConfig) -> None:

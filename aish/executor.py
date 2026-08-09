@@ -55,8 +55,23 @@ _SAFE_COMMANDS = {
 }
 
 
+# 即便首词是只读命令，出现这些元字符/写标志也意味着可能有副作用，
+# 此时绝不能判 SAFE（否则 LOOK 会把 "find . -delete"、"cat x > y"、
+# "ls `rm -rf ~`" 这类当成纯只读而自动执行）。判 SAFE 前先挡掉它们。
+_WRITE_METACHARS = (">", "<", ";", "|", "&&", "||", "`", "$(", "&")
+_WRITE_FLAGS = (
+    "-delete", "--delete", "-exec", "-execdir",   # find 的副作用标志
+    "-w", "--write",                               # 写模式
+)
+
+
 def assess_risk(command: str) -> Risk:
-    """对一条命令做简单风险分级。"""
+    """对一条命令做风险分级。
+
+    判定顺序：高危模式 → DANGEROUS；
+    含写元字符/写标志 → 至多 WRITE（绝不 SAFE）；
+    纯只读首词 + 干净参数 → SAFE；其余 → WRITE。
+    """
     cmd = command.strip()
     lower = cmd.lower()
 
@@ -64,10 +79,17 @@ def assess_risk(command: str) -> Risk:
         if re.search(pattern, cmd, re.IGNORECASE):
             return Risk.DANGEROUS
 
-    first = cmd.split()[0] if cmd.split() else ""
+    # 含写元字符或写标志 → 不可能是纯只读，至少 WRITE
+    has_meta = any(m in cmd for m in _WRITE_METACHARS)
+    tokens = cmd.split()
+    has_write_flag = any(t in _WRITE_FLAGS for t in tokens[1:])
+    if has_meta or has_write_flag:
+        return Risk.WRITE
+
+    first = tokens[0] if tokens else ""
     if first in _SAFE_COMMANDS:
         return Risk.SAFE
-    # 命中 git 只读子命令
+    # 命中 git 只读子命令（"git status" 这类复合前缀）
     if any(cmd.startswith(s) for s in _SAFE_COMMANDS if " " in s):
         return Risk.SAFE
 
