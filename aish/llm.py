@@ -90,14 +90,14 @@ def _post(url: str, payload: dict, headers: dict, timeout: int = 30) -> dict:
         raise LLMError(f"LLM 返回非 JSON: {body_text[:300]}") from e
 
 
-def _translate_openai_compat(text: str, cfg: BackendConfig) -> str:
+def _translate_openai_compat(text: str, cfg: BackendConfig, system: str | None = None) -> str:
     base = cfg.base_url.rstrip("/")
     # Ollama 的 OpenAI 兼容端点与原生 /api/chat 不同，这里统一走 /v1/chat/completions 或 /api
     url = base + "/v1/chat/completions"
     body = _post(url, {
         "model": cfg.model,
         "messages": [
-            {"role": "system", "content": _build_system_prompt()},
+            {"role": "system", "content": system or _build_system_prompt()},
             {"role": "user", "content": text},
         ],
         "temperature": 0.1,
@@ -109,13 +109,13 @@ def _translate_openai_compat(text: str, cfg: BackendConfig) -> str:
         raise LLMError(f"返回格式异常: {str(body)[:300]}") from e
 
 
-def _translate_anthropic(text: str, cfg: BackendConfig) -> str:
+def _translate_anthropic(text: str, cfg: BackendConfig, system: str | None = None) -> str:
     base = cfg.base_url.rstrip("/") or "https://api.anthropic.com"
     url = base + "/v1/messages"
     body = _post(url, {
         "model": cfg.model,
         "max_tokens": 1024,  # 留足空间：thinking 模型的思考也占用输出额度
-        "system": _build_system_prompt(),
+        "system": system or _build_system_prompt(),
         "messages": [{"role": "user", "content": text}],
     }, {
         "x-api-key": cfg.api_key,
@@ -130,13 +130,13 @@ def _translate_anthropic(text: str, cfg: BackendConfig) -> str:
         raise LLMError(f"返回格式异常: {str(body)[:300]}") from e
 
 
-def _translate_ollama(text: str, cfg: BackendConfig) -> str:
+def _translate_ollama(text: str, cfg: BackendConfig, system: str | None = None) -> str:
     base = cfg.base_url.rstrip("/")
     url = base + "/api/chat"
     body = _post(url, {
         "model": cfg.model,
         "messages": [
-            {"role": "system", "content": _build_system_prompt()},
+            {"role": "system", "content": system or _build_system_prompt()},
             {"role": "user", "content": text},
         ],
         "stream": False,
@@ -148,19 +148,57 @@ def _translate_ollama(text: str, cfg: BackendConfig) -> str:
         raise LLMError(f"返回格式异常: {str(body)[:300]}") from e
 
 
-def translate_to_command(natural_text: str, cfg: BackendConfig) -> str:
-    """按 provider 分发翻译请求，返回清理后的单行命令。"""
+def _chat(text: str, cfg: BackendConfig, system: str | None = None) -> str:
+    """按 provider 分发一次对话请求，返回原始文本。system 缺省用翻译 prompt。"""
     if cfg.provider in ("openai_compat",) and not cfg.api_key:
         raise LLMError(f"后端「{cfg.name}」缺少 API Key。")
 
     if cfg.provider == "anthropic":
-        raw = _translate_anthropic(natural_text, cfg)
+        return _translate_anthropic(text, cfg, system)
     elif cfg.provider == "ollama":
-        raw = _translate_ollama(natural_text, cfg)
+        return _translate_ollama(text, cfg, system)
     else:  # openai_compat
-        raw = _translate_openai_compat(natural_text, cfg)
+        return _translate_openai_compat(text, cfg, system)
 
-    return _clean_command(raw)
+
+def translate_to_command(natural_text: str, cfg: BackendConfig) -> str:
+    """把自然语言翻译成清理后的单行命令。"""
+    return _clean_command(_chat(natural_text, cfg))
+
+
+_DIAGNOSE_PROMPT = """你是一个终端命令诊断助手。用户执行了一条命令但失败了。根据命令、错误输出和运行环境，分析原因并给出修复。
+
+输出格式（严格遵守）：
+1. 第一行用「原因：」开头，一句话说明失败原因。
+2. 如果能给出一条修复命令，另起一行用「修复：」开头，只放那一条可执行的命令（不要反引号、不要代码块）。
+3. 如果无法给出确切修复命令，只输出「原因：」部分即可。
+4. 不要多余解释、不要客套话。
+"""
+
+
+def diagnose_failure(command: str, output: str, cfg: BackendConfig) -> str:
+    """分析失败命令，返回「原因 + 可选修复命令」的文本。"""
+    from .context import collect
+    ctx = collect()
+    user_msg = f"失败的命令：{command}\n\n错误输出：\n{output.strip()[:1500]}"
+    if ctx:
+        user_msg += f"\n\n运行环境：\n{ctx}"
+    return _chat(user_msg, cfg, system=_DIAGNOSE_PROMPT).strip()
+
+
+def parse_diagnosis(text: str) -> tuple[str, str]:
+    """把诊断结果拆成 (原因文本, 修复命令)。无修复命令时后者为空串。
+
+    纯函数，便于测试。输入是 AI 返回的原始文本。
+    """
+    reason_lines, fix = [], ""
+    for line in (text or "").splitlines():
+        s = line.strip()
+        if s.startswith("修复："):
+            fix = s[len("修复："):].strip().strip("`").strip()
+        elif s:
+            reason_lines.append(line.rstrip())
+    return "\n".join(reason_lines).strip(), fix
 
 
 def _clean_command(text: str) -> str:

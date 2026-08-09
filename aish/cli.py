@@ -151,8 +151,35 @@ def _offer_install(cmd_name: str, rerun: str) -> None:
         print(f"{C.RED}安装失败（退出码 {code}），未重跑原命令。{C.RESET}")
 
 
-def _execute_checked(command: str) -> None:
-    """执行命令并检查「命令未安装」；命中则进入安装引导。直通命令也走这里。"""
+def _diagnose(command: str, output: str, cfg: BackendConfig) -> None:
+    """命令失败后按 ? 触发：AI 分析原因并给修复建议。"""
+    print(f"{C.GRAY}🤖 AI 分析中…{C.RESET}")
+    try:
+        from .llm import diagnose_failure
+        result = diagnose_failure(command, output, cfg)
+    except LLMError as e:
+        print(f"{C.RED}❌ {e}{C.RESET}")
+        return
+    if not result:
+        print(f"{C.RED}❌ AI 没能给出分析。{C.RESET}")
+        return
+
+    # 拆分「原因：」与「修复：」
+    from .llm import parse_diagnosis
+    reason, fix = parse_diagnosis(result)
+    print(f"{C.YELLOW}{reason}{C.RESET}")
+
+    if fix:
+        risk = assess_risk(fix)
+        print(f"{C.BLUE}💡 修复命令{C.RESET} {C.BOLD}{fix}{C.RESET}")
+        if confirm(fix, risk):
+            _execute_checked(fix, cfg)
+        else:
+            print(f"{C.GRAY}已取消。{C.RESET}")
+
+
+def _execute_checked(command: str, cfg: BackendConfig | None = None) -> None:
+    """执行命令并处理失败：未安装 → 安装引导；其它失败 → 可按 ? 诊断。"""
     code, out = run_captured(command)
     if code == 0:
         return
@@ -162,8 +189,18 @@ def _execute_checked(command: str) -> None:
         miss = command.split()[0] if command.split() else None
     if miss:
         _offer_install(miss, rerun=command)
-    else:
-        print(f"{C.GRAY}(退出码 {code}){C.RESET}")
+        return
+
+    # 非 127 的失败：提示可按 ? 诊断
+    print(f"{C.GRAY}(退出码 {code}){C.RESET}")
+    if cfg is not None:
+        try:
+            ans = input(f"{C.GRAY}按 ? 让 AI 分析原因，其它键跳过：{C.RESET}").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return
+        if ans == "?":
+            _diagnose(command, out, cfg)
 
 
 def handle_input(user_input: str, cfg: BackendConfig) -> None:
@@ -174,7 +211,7 @@ def handle_input(user_input: str, cfg: BackendConfig) -> None:
     route = classify(text)
 
     if route == Route.COMMAND:
-        _execute_checked(text)
+        _execute_checked(text, cfg)
         return
 
     # 首词是没装的命令：跳过 AI，直接给安装引导
@@ -203,7 +240,7 @@ def handle_input(user_input: str, cfg: BackendConfig) -> None:
     print(f"{C.BLUE}💡 建议命令{C.RESET} {tag} {C.BOLD}{command}{C.RESET}")
 
     if confirm(command, risk):
-        _execute_checked(command)
+        _execute_checked(command, cfg)
     else:
         print(f"{C.GRAY}已取消。{C.RESET}")
 
