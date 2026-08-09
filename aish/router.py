@@ -35,6 +35,19 @@ _COMMAND_PREFIXES = (
 # 纯赋值 / 变量引用，是命令
 _ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 
+# shell 内建命令：没有独立可执行文件，shutil.which 查不到，
+# 若不单独列出，单字输入（如 "history"、"alias"）会被误判成自然语言。
+# 覆盖 POSIX + zsh 常用内建。
+_SHELL_BUILTINS = {
+    "cd", "pwd", "echo", "history", "alias", "unalias", "jobs", "fg", "bg",
+    "set", "unset", "export", "readonly", "local", "typeset", "declare",
+    "source", ".", "eval", "exec", "exit", "return", "break", "continue",
+    "shift", "test", "[", "[[", "type", "which", "whence", "hash", "umask",
+    "ulimit", "wait", "trap", "kill", "let", "read", "printf", "getopts",
+    "pushd", "popd", "dirs", "disown", "suspend", "builtin", "command",
+    "times", "true", "false", ":", "fc", "bindkey", "zle", "setopt", "unsetopt",
+}
+
 # 命令名形状：小写字母/数字开头，可含 . _ + -（如 ffmpeg、python3、docker-compose）
 _CMD_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9._+-]*$")
 
@@ -80,6 +93,9 @@ def classify(text: str) -> Route:
         if not _is_question_about(rest):
             return Route.COMMAND
         # 是提问：继续往下走（含中文 → NATURAL，英文问句 → UNKNOWN 交 LLM）
+    elif first_token in _SHELL_BUILTINS:            # shell 内建（which 查不到）
+        if not _is_question_about(rest):
+            return Route.COMMAND
     elif stripped.startswith(_COMMAND_PREFIXES):
         return Route.COMMAND                        # 内建/路径/符号开头
 

@@ -344,6 +344,7 @@ def handle_input(user_input: str, cfg: BackendConfig,
     history = list(history)          # 拷贝，loop 内的探查结果只进这份临时历史
     looks_used = 0                   # 已自主执行的只读命令数
     actions_used = 0                 # 自主动作总数（LOOK+CMD 合计），防失控死循环
+    executed_cmds = set()            # 本轮 loop 已执行过的命令，用于防空转提示
 
     while True:
         # 失控刹车：自主动作总数到顶 → 强制收尾，不再给 AI 继续执行的机会。
@@ -437,16 +438,24 @@ def handle_input(user_input: str, cfg: BackendConfig,
 
         if confirm(command, risk):
             actions_used += 1
+            repeated = command in executed_cmds      # 本轮 loop 是否已执行过同一条
+            executed_cmds.add(command)
             code, out = _execute_checked(command, cfg)
             if memory is not None:
                 _finalize_command_turn(memory, text, command, code, out)
             # 命令执行完，把结果也回喂临时历史，让 AI 可基于结果再说（连贯性）
             history.append({"role": "assistant", "content": f"CMD: {command}"})
+            note = ""
+            if repeated:
+                # 防空转：同一条命令重复执行得不到新信息，明确提示 AI 换思路，
+                # 否则它会原地打转反复建议同一条（直到撞动作上限）。
+                note = ("\n注意：这条命令本轮已执行过，重复执行不会得到新信息。"
+                        "请不要再次建议它——换个命令（LOOK/CMD），或直接用 ANSWER: 回答。")
             history.append({"role": "user", "content": (
                 f"[执行结果] 命令 `{command}`，退出码 {code}，执行于 {_now()}。"
                 f"\n输出：\n{out or '（无输出）'}"
                 "\n请基于该结果继续：若已完成用户意图，用 ANSWER: 总结；"
-                "若还需查看/操作，继续 LOOK:/CMD:。"
+                "若还需查看/操作，继续 LOOK:/CMD:。" + note
             )})
             # 命令已执行，继续 loop 让 AI 收尾（可能再给一句确认/补充）
             continue
