@@ -33,16 +33,18 @@ eval "$(aish shell-init zsh)"
 """
 
 # zsh init 脚本。关键：widget 名用 aish-accept-line，内部委托原始 accept-line。
-_ZSH_INIT = r"""# aish zsh integration —— 回车自动判断命令 / 自然语言
+_ZSH_INIT = r"""# aish zsh integration —— 回车自动判断命令 / 自然语言（直接输出模式）
 # 由 `aish shell-init zsh` 生成；卸载：aish shell-uninstall
+#
+# 设计：自然语言不再「翻译成命令填回 BUFFER」，而是直接交给 `aish` 前台处理并
+# 输出结果。这样（相比旧的填回模式）：
+#   - 不用 $(...) 捕获输出 → 不阻塞 ZLE、不冻结回车
+#   - 不操作 BUFFER/CURSOR → 不会中文删不干净、光标错位
+#   - aish 作为普通前台进程跑，卡了可 Ctrl+C，绝不锁死终端
+# 命令（含未安装命令）照常走 zsh：进 history、可 cd、可用别名。
 
 # 仅交互式 zsh 启用
 [[ -o interactive ]] || return 0
-
-# 自然语言翻译：调 aish 后端，仅回显命令，不执行
-_aish_translate() {
-  aish translate -- "$1" 2>/dev/null
-}
 
 # 回车拦截 widget
 _aish_accept_line() {
@@ -54,24 +56,18 @@ _aish_accept_line() {
     return
   fi
 
-  # 询问 aish：这是命令还是自然语言？exit code 决定走向
-  #   0 = 命令（原样执行）  3 = 自然语言（需翻译）
+  # 询问 aish：这是命令还是自然语言？（纯本地启发式，~0.2s，不碰网络）
   local route
   route=$(aish route -- "$buf" 2>/dev/null)
 
   if [[ "$route" == "natural" ]]; then
-    # 自然语言：翻译并填回命令行，等用户确认（再敲回车）
-    local cmd
-    cmd=$(_aish_translate "$buf")
-    if [[ -n "$cmd" ]]; then
-      BUFFER="$cmd"
-      CURSOR=$#BUFFER
-      zle redisplay
-      # 不执行，让用户审阅后自行回车
-      return
-    fi
-    # 翻译失败则原样交给 shell（让 shell 报错）
-    zle .accept-line
+    # 自然语言：先正常结束当前行（换行、入 zsh history），再前台交给 aish 处理。
+    # 用 .accept-line 让这一行进 history（可 ↑ 找回原文），随后 aish 输出结果。
+    BUFFER=""
+    CURSOR=0
+    print ""                      # 换行，避免 aish 输出粘在提示符上
+    aish -- "$buf"                # 前台跑：agentic loop / 翻译执行，输出直接到屏幕
+    zle reset-prompt              # aish 结束后重绘提示符
     return
   fi
 

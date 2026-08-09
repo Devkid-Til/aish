@@ -522,7 +522,7 @@ def main() -> None:
 
     # ---- 常规：选择后端 → 单条 / REPL ----
     force_config = "--config" in args
-    args = [a for a in args if a != "--config"]
+    args = [a for a in args if a not in ("--config", "--")]  # -- 是 hook 的分隔符，剥掉
 
     cfg = choose_backend(force=force_config)
     if not cfg:
