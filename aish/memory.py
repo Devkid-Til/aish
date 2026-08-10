@@ -170,6 +170,10 @@ class Memory:
     def _total_chars(self) -> int:
         return sum(t.char_count() for t in self.turns)
 
+    def total_chars(self) -> int:
+        """公开的当前总字符量（供 /status 等展示；与内部阈值判断同一口径）。"""
+        return self._total_chars()
+
     def _shrink_to_fit(self) -> None:
         # 1) 总字符超限：从最老轮开始，把「尚未压缩的大输出」替换成摘要。
         #    失败命令的高价值输出最后动（反向跳过 failed）。

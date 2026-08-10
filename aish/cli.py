@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import getpass
+import os
 import sys
 from typing import Optional
 
@@ -218,27 +219,62 @@ def _command_only_backend() -> BackendConfig:
     )
 
 
+# ---------- 元命令（/xxx，aish 自身控制指令，不是 shell 命令）----------
+
+# 已知元命令名。/config、/clear、/status 在 repl() 里分发（依赖会话态）；
+# 未知 /xxx 在 repl 与 handle_input 两层拦截，绝不直通 shell（否则 brew install /foo 之荒谬）。
+_META_COMMANDS = ("/config", "/clear", "/status", "/help")
+
+
+def _is_meta_command(text: str) -> bool:
+    """首词是否以 / 开头（aish 元命令形状）。已知/未知都算——用于拦截不直通 shell。"""
+    first = text.strip().split()[0] if text.strip() else ""
+    return first.startswith("/")
+
+
+def _print_meta_help() -> None:
+    print(f"{C.BOLD}可用命令：{C.RESET}")
+    print(f"  {C.GREEN}/config{C.RESET}  重新选择 / 配置 AI 后端")
+    print(f"  {C.GREEN}/clear{C.RESET}   清空当前对话记忆")
+    print(f"  {C.GREEN}/status{C.RESET}  查看 aish 当前状态（后端 / 记忆 / shell 集成）")
+    print(f"  {C.GREEN}/help{C.RESET}    显示本帮助")
+    print(f"  {C.GRAY}exit / quit  退出（或 Ctrl+D）{C.RESET}")
+
+
+def _handle_unknown_meta(text: str) -> None:
+    """未知 /xxx：提示，不执行。绝不落到 shell（避免被当路径/命令跑）。"""
+    first = text.strip().split()[0]
+    print(f"{C.YELLOW}未知命令 {C.BOLD}{first}{C.RESET}{C.YELLOW}。{C.RESET}", end="")
+    print(f"{C.GRAY}输入 /help 查看可用命令；若你想执行的是 shell 命令，请不要以 / 开头。{C.RESET}")
+
+
 # ---------- 核心处理 ----------
 
-def _offer_install(cmd_name: str, rerun: str) -> None:
-    """检测到命令未安装时，给出安装建议，确认后安装并重跑原命令。"""
+def _offer_install(cmd_name: str, rerun: str) -> str:
+    """检测到命令未安装时，给出安装建议，确认后安装并重跑原命令。
+
+    返回一段简述本次引导结果的文本（供调用方并入记忆）：未安装提示、安装建议、
+    用户是否取消/安装成败。这段交互本是「这个/刚才那个」指代的语义核心，
+    不进记忆会让模型在后续追问里丢失上下文。
+    """
     install_cmd = install_command(cmd_name)
     if not install_cmd:
         print(f"{C.YELLOW}⚠️  命令 {C.BOLD}{cmd_name}{C.RESET}{C.YELLOW} 未安装，且未找到可用包管理器。{C.RESET}")
-        return
+        return f"命令 `{cmd_name}` 未安装，且系统无可用包管理器，未予安装。"
     pm = detect_pkg_manager()
     print(f"{C.YELLOW}⚠️  命令 {C.BOLD}{cmd_name}{C.RESET}{C.YELLOW} 未安装。{C.RESET}")
     print(f"{C.BLUE}💡 可用 {pm['name']} 安装：{C.RESET} {C.BOLD}{install_cmd}{C.RESET}")
     ans = _ask("现在安装吗？[Y/n] ")
     if ans is None or ans.lower() not in ("", "y", "yes"):
         print(f"{C.GRAY}已取消安装。{C.RESET}")
-        return
+        return f"命令 `{cmd_name}` 未安装；建议用 `{install_cmd}` 安装，但用户取消了安装。"
     code = run_command(install_cmd)
     if code == 0:
         print(f"{C.GREEN}✓ 安装完成，重新执行原命令…{C.RESET}")
         run_command(rerun)
-    else:
-        print(f"{C.RED}安装失败（退出码 {code}），未重跑原命令。{C.RESET}")
+        return f"命令 `{cmd_name}` 原未安装；已用 `{install_cmd}` 安装成功，并重跑了原命令。"
+    print(f"{C.RED}安装失败（退出码 {code}），未重跑原命令。{C.RESET}")
+    return f"命令 `{cmd_name}` 未安装；尝试 `{install_cmd}` 安装但失败（退出码 {code}）。"
 
 
 def _diagnose(command: str, output: str, cfg: BackendConfig) -> None:
@@ -287,7 +323,11 @@ def _execute_checked(command: str, cfg: BackendConfig | None = None) -> tuple[in
         # 退出码 127 但解析不出名字 → 用首词兜底
         miss = command.split()[0] if command.split() else None
     if miss:
-        _offer_install(miss, rerun=command)
+        # 安装引导的交互（建议/取消/成败）并入输出——否则模型在后续「这个/刚才」
+        # 追问里看不到「用户想装又取消」这段闭环，指代会丢。
+        note = _offer_install(miss, rerun=command)
+        if note:
+            out = (out or "") + f"\n[安装引导] {note}"
         return code, out
 
     # 非 127 的失败：提示可按 ? 诊断
@@ -338,15 +378,23 @@ def handle_input(user_input: str, cfg: BackendConfig,
     if not text:
         return
 
+    # 未知 /xxx 兜底：单条模式（aish /foo）不经 repl，在此拦截，绝不直通 shell。
+    # 已知元命令（/config 等）已在 repl 分发；到这里的 /xxx 基本都是未知。
+    # 但真实绝对路径（/bin/ls、/etc/hosts）是合法命令，不拦——交由 classify 判。
+    if _is_meta_command(text) and not os.path.exists(text.split()[0]):
+        _handle_unknown_meta(text)
+        return
+
     route = classify(text)
 
     if route == Route.COMMAND:
         # 用户自己敲的命令直接执行；同时记进记忆（系统状态变了，AI 后续该知道）
         code, out = _execute_checked(text, cfg)
         if memory is not None:
-            # ai_response 给个确认语而非空串：保证 user/assistant 角色交替，
-            # 否则「user命令 + user执行结果」两条相连，模型可能丢失因果。
-            t = Turn(user_text=text, ai_response="（执行用户命令）", kind="command")
+            # ai_response 带上命令实体（而非空占位「（执行用户命令）」）：保证
+            # user/assistant 角色交替的同时，让 assistant 环节出现该命令实体，
+            # 供后续「这个/刚才那条」指代回它。空占位会切断因果、丢失指代。
+            t = Turn(user_text=text, ai_response=f"执行了命令 `{text}`", kind="command")
             memory.record_execution(t, text, code, out)
             memory.add(t)
         return
@@ -497,8 +545,39 @@ def handle_input(user_input: str, cfg: BackendConfig,
             return
 
 
+def _cmd_status(cfg: BackendConfig, memory: Memory | None = None) -> None:
+    """`/status`：展示 aish 当前运行状态。纯本地字段，不联网、不探活（探活会阻塞+烧 token）。"""
+    from . import __version__
+    from .shell import is_installed
+
+    print(f"{C.BOLD}aish 状态{C.RESET}  {C.GRAY}v{__version__}{C.RESET}")
+
+    # 后端
+    if cfg.provider == "none":
+        print(f"  {C.GRAY}后端{C.RESET}    {C.YELLOW}仅命令模式（自然语言未启用）{C.RESET}")
+    else:
+        print(f"  {C.GRAY}后端{C.RESET}    {cfg.display()}")
+        if cfg.base_url:
+            print(f"  {C.GRAY}地址{C.RESET}    {cfg.base_url}")
+        if cfg.source:
+            print(f"  {C.GRAY}来源{C.RESET}    {cfg.source}")
+
+    # 记忆
+    if memory is not None:
+        print(f"  {C.GRAY}记忆{C.RESET}    {len(memory)}/{memory.max_turns} 轮，"
+              f"{memory.total_chars()}/{memory.max_total_chars} 字符")
+    else:
+        print(f"  {C.GRAY}记忆{C.RESET}    无（即时/单条模式）")
+
+    # shell 集成
+    if is_installed():
+        print(f"  {C.GRAY}shell{C.RESET}   {C.GREEN}✓{C.RESET} zsh 集成已安装")
+    else:
+        print(f"  {C.GRAY}shell{C.RESET}   {C.RED}✗{C.RESET} zsh 集成未安装（aish shell-install 可安装）")
+
+
 def repl(cfg: BackendConfig) -> None:
-    print(f"{C.BOLD}aish{C.RESET} {C.GRAY}— 命令直接执行，自然语言交给 AI。exit 退出，/config 换后端，/clear 清空记忆。{C.RESET}")
+    print(f"{C.BOLD}aish{C.RESET} {C.GRAY}— 命令直接执行，自然语言交给 AI。exit 退出，/help 查看命令。{C.RESET}")
     memory = Memory()   # REPL 常驻进程 → 内存态记忆；exit/Ctrl+D 进程退出即销毁
     while True:
         try:
@@ -515,14 +594,22 @@ def repl(cfg: BackendConfig) -> None:
         if s in ("exit", "quit"):
             print(f"{C.GRAY}再见 👋{C.RESET}")
             break
-        if s == "/config":
-            new = choose_backend(force=True)
-            if new:
-                cfg = new
-            continue
-        if s == "/clear":
-            memory.clear()
-            print(f"{C.GRAY}记忆已清空。{C.RESET}")
+        # 元命令（/xxx）：aish 自身控制指令，在此分发，绝不进 handle_input/classify。
+        # 但真实绝对路径（/bin/ls、/etc/hosts）是合法命令，放行到 handle_input 正常执行。
+        if _is_meta_command(s) and not os.path.exists(s.split()[0]):
+            if s == "/config":
+                new = choose_backend(force=True)
+                if new:
+                    cfg = new
+            elif s == "/clear":
+                memory.clear()
+                print(f"{C.GRAY}记忆已清空。{C.RESET}")
+            elif s == "/status":
+                _cmd_status(cfg, memory)
+            elif s == "/help":
+                _print_meta_help()
+            else:
+                _handle_unknown_meta(s)   # 未知 /xxx：提示，不直通 shell
             continue
         handle_input(line, cfg, memory)
 

@@ -176,3 +176,94 @@ def test_diagnose_skipped_by_other_input(cfg_tmp, monkeypatch):
     assert _run_failed_and_answer(c, monkeypatch, "") == []
     assert _run_failed_and_answer(c, monkeypatch, "n") == []
 
+
+# ---- 记忆指代：占位语带实体 + 安装引导进记忆 ----
+
+def test_command_turn_response_carries_entity(cfg_tmp, monkeypatch):
+    """COMMAND 分支的 ai_response 应含命令实体（非空占位），供「这个/刚才」指代。"""
+    _, c = cfg_tmp
+    monkeypatch.setattr(c, "run_captured", lambda cmd: (0, "ok"))
+    mem = Memory()
+    c.handle_input("/etc/hosts", _FakeCfg(), mem)
+    assert mem.turns[0].ai_response == "执行了命令 `/etc/hosts`"
+
+
+def test_offer_install_guidance_recorded_in_memory(cfg_tmp, monkeypatch):
+    """安装引导的交互（建议/取消）应并入 turn.output，供模型看到闭环。"""
+    _, c = cfg_tmp
+    monkeypatch.setattr(c, "run_captured", lambda cmd: (127, "zsh: no such file: foo"))
+    monkeypatch.setattr(c, "missing_command", lambda code, out: "foo")
+    monkeypatch.setattr(c, "_offer_install",
+                        lambda name, rerun: f"命令 `{name}` 未安装；用户取消了安装。")
+    mem = Memory()
+    c.handle_input("/etc/hosts", _FakeCfg(), mem)
+    assert "[安装引导]" in mem.turns[0].output
+    assert "取消" in mem.turns[0].output
+
+
+def test_offer_install_success_guidance(cfg_tmp, monkeypatch):
+    """安装成功的引导也应被记录。"""
+    _, c = cfg_tmp
+    monkeypatch.setattr(c, "install_command", lambda name: f"brew install {name}")
+    monkeypatch.setattr(c, "detect_pkg_manager", lambda: {"name": "brew"})
+    monkeypatch.setattr(c, "_ask", lambda prompt: "y")        # 用户同意安装
+    monkeypatch.setattr(c, "run_command", lambda cmd: 0)      # 安装成功
+    note = c._offer_install("foo", rerun="foo arg")
+    assert "安装成功" in note
+
+
+# ---- 未知 /xxx 拦截（不直通 shell、不进 LLM）----
+
+def test_unknown_meta_not_executed(cfg_tmp, monkeypatch):
+    """未知 /xxx：提示并 return，不触发 _execute_checked、不进 LLM。"""
+    _, c = cfg_tmp
+    executed, interpreted = [], []
+    monkeypatch.setattr(c, "_execute_checked", lambda *a, **k: executed.append(a))
+    monkeypatch.setattr(c, "interpret", lambda *a, **k: interpreted.append(a))
+    c.handle_input("/foo bar", _FakeCfg(), Memory())
+    assert executed == [] and interpreted == []
+
+
+def test_real_absolute_path_not_blocked(cfg_tmp, monkeypatch):
+    """真实绝对路径（/etc/hosts）不被未知 meta 拦截，正常走命令执行。"""
+    _, c = cfg_tmp
+    ran = []
+    monkeypatch.setattr(c, "run_captured", lambda cmd: ran.append(cmd) or (0, ""))
+    c.handle_input("/etc/hosts", _FakeCfg(), Memory())
+    assert ran == ["/etc/hosts"]
+
+
+# ---- /status 面板 ----
+
+class _StatusCfg:
+    provider = "anthropic"; base_url = "https://api.anthropic.com"; source = "env"
+    def display(self): return "Anthropic (env)  ·  claude-haiku-4-5"
+
+
+def test_cmd_status_output(cfg_tmp, capfd):
+    """/status 输出含版本、后端、记忆、shell 集成字段。"""
+    _, c = cfg_tmp
+    c._cmd_status(_StatusCfg(), Memory())
+    out = capfd.readouterr().out
+    assert "aish 状态" in out
+    assert "claude-haiku-4-5" in out
+    assert "记忆" in out and "轮" in out
+    assert "shell" in out
+
+
+def test_cmd_status_command_only_mode(cfg_tmp, capfd):
+    """仅命令模式（provider=none）标注自然语言未启用。"""
+    _, c = cfg_tmp
+    class NoneCfg:
+        provider = "none"
+    c._cmd_status(NoneCfg(), Memory())
+    assert "仅命令模式" in capfd.readouterr().out
+
+
+def test_memory_total_chars_public():
+    """公开访问器 total_chars() 与内部 _total_chars() 一致。"""
+    from aish.memory import Turn
+    mem = Memory()
+    mem.add(Turn(user_text="hi", ai_response="hello", kind="answer"))
+    assert mem.total_chars() == mem._total_chars() == len("hi") + len("hello")
+
