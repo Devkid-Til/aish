@@ -18,6 +18,8 @@ dependencies = [
     # gnureadline 是 GNU readline 绑定，装上即让 input() 按显示宽度正确编辑中文。
     # 仅 macOS 需要；Linux 默认就是 GNU readline，无需此包。
     "gnureadline; sys_platform == 'darwin'",
+    # AI 输出的 Markdown 渲染 + 命令输出的折叠/分页展示。
+    "rich>=13",
 ]
 
 [project.optional-dependencies]

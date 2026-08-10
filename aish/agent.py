@@ -21,6 +21,7 @@ from .executor import (
 from .llm import interpret, LLMError, Interpretation, _EPHEMERAL_CONTEXT
 from .memory import Memory
 from .meta import _dispatch_meta
+from .render import render_markdown, render_output
 from .router import classify, Route
 from .ui import C
 
@@ -232,7 +233,10 @@ def handle_input(user_input: str, cfg: BackendConfig,
             )})
             try:
                 final = interpret(text, cfg, history=history)
-                print(final.text or f"{C.RED}❌ AI 没能给出结论。{C.RESET}")
+                if final.text:
+                    render_markdown(final.text)
+                else:
+                    print(f"{C.RED}❌ AI 没能给出结论。{C.RESET}")
                 if memory is not None and final.text:
                     _record_turn(memory, text, final.text, "answer", looked)
             except (LLMError, KeyboardInterrupt):
@@ -253,7 +257,7 @@ def handle_input(user_input: str, cfg: BackendConfig,
         # C) ANSWER：信息够了，给最终回答，结束本轮
         if result.kind == "answer":
             if result.text:
-                print(result.text)
+                render_markdown(result.text)
                 if memory is not None:
                     _record_turn(memory, text, result.text, "answer", looked)
             else:
@@ -270,7 +274,9 @@ def handle_input(user_input: str, cfg: BackendConfig,
                 looks_used += 1
                 actions_used += 1
                 print(f"{C.GRAY}👀 AI 自动查看:{C.RESET} {C.BOLD}{look_cmd}{C.RESET}")
-                code, out = run_captured(look_cmd)
+                # 折叠展示：AI 看过的几百行不刷屏，收成摘要按需查看（render_output）。
+                # 完整输出仍进 looked/history 回喂 AI——展示与数据分离。
+                code, out = run_captured(look_cmd, display=render_output)
                 looked.append((look_cmd, out))   # 收集进本轮记忆（跨轮可见的关键）
                 # 探查结果回喂 AI（带时间戳），进临时历史，继续 loop
                 fb = f"[查看结果] 命令 `{look_cmd}`，退出码 {code}，执行于 {_now()}。\n输出：\n{out or '（无输出）'}"
@@ -290,7 +296,10 @@ def handle_input(user_input: str, cfg: BackendConfig,
                 except (LLMError, KeyboardInterrupt):
                     print(f"\n{C.GRAY}已取消。{C.RESET}")
                     return
-                print(final.text or f"{C.RED}❌ AI 没能给出结论。{C.RESET}")
+                if final.text:
+                    render_markdown(final.text)
+                else:
+                    print(f"{C.RED}❌ AI 没能给出结论。{C.RESET}")
                 print(f"{C.GRAY}（我已探查 {looks_used} 轮。想让我继续深入，输入「继续」。）{C.RESET}")
                 if memory is not None:
                     _record_turn(memory, text, final.text, "answer", looked)

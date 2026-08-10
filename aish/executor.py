@@ -281,11 +281,15 @@ def run_command(command: str) -> int:
         return 130
 
 
-def run_captured(command: str) -> Tuple[int, str]:
+def run_captured(command: str, display=None) -> Tuple[int, str]:
     """执行命令并捕获 stdout+stderr，返回 (退出码, 合并输出)。
 
-    用于需要检查失败原因（如 command not found）的场景。输出仍会回显到终端，
-    以免用户看不到结果。Ctrl+C 中断返回 (130, 已捕获的部分输出)。
+    用于需要检查失败原因（如 command not found）的场景。Ctrl+C 中断返回 (130, "")。
+
+    display：可选的输出展示回调 display(text)。默认 None → 全量回显到终端
+    （用户自己敲的命令，照旧全显示）。AI 自主探查（LOOK）可传入折叠展示
+    （如 render.render_output），把几百行收成摘要、按需查看，避免刷屏。
+    无论怎么展示，完整输出都会作为返回值供记忆/回喂 AI——展示与数据分离。
     """
     try:
         proc = subprocess.run(
@@ -297,7 +301,10 @@ def run_captured(command: str) -> Tuple[int, str]:
         return 130, ""
     out = proc.stdout or ""
     if out:
-        print(out, end="" if out.endswith("\n") else "\n")
+        if display is None:
+            print(out, end="" if out.endswith("\n") else "\n")
+        else:
+            display(out)
     return proc.returncode, out
 
 

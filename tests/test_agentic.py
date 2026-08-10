@@ -108,7 +108,7 @@ def test_loop_look_then_answer(cfg_tmp, monkeypatch):
         Interpretation("look", "ls"),
         Interpretation("answer", "目录里有 aish 和 tests"),
     ]))
-    monkeypatch.setattr(ag, "run_captured", lambda cmd: (0, "aish\ntests"))
+    monkeypatch.setattr(ag, "run_captured", lambda cmd, display=None: (0, "aish\ntests"))
     # confirm 若被调到就失败（LOOK 不该要确认）
     monkeypatch.setattr(ag, "confirm", lambda *a, **k: (_ for _ in ()).throw(AssertionError("不该确认")))
 
@@ -128,7 +128,7 @@ def test_loop_look_unsafe_degrades_to_confirm(cfg_tmp, monkeypatch):
     ]))
     asked = []
     monkeypatch.setattr(ag, "confirm", lambda cmd, risk: asked.append(cmd) or False)  # 用户取消
-    monkeypatch.setattr(ag, "run_captured", lambda cmd: (0, ""))
+    monkeypatch.setattr(ag, "run_captured", lambda cmd, display=None: (0, ""))
 
     ag.handle_input("清理一下", _FakeCfg(), Memory())
     assert asked == ["find . -delete"]   # 确实走了用户确认
@@ -146,7 +146,7 @@ def test_loop_stops_at_max_looks(cfg_tmp, monkeypatch):
             return Interpretation("look", "ls")
         return Interpretation("answer", "查了这么多，还是没有")
     monkeypatch.setattr(ag, "interpret", interp)
-    monkeypatch.setattr(ag, "run_captured", lambda cmd: (0, "x"))
+    monkeypatch.setattr(ag, "run_captured", lambda cmd, display=None: (0, "x"))
 
     ag.handle_input("找个东西", _FakeCfg(), Memory())
     # interpret 调用次数 = MAX_LOOK_ROUNDS 次 LOOK + 1 次强制收尾
@@ -167,7 +167,7 @@ def test_look_results_persist_across_turns(cfg_tmp, monkeypatch):
         Interpretation("look", "pwd"),
         Interpretation("answer", "请问要备份哪个仓库？"),
     ]))
-    monkeypatch.setattr(ag, "run_captured", lambda cmd: (0, "/Users/x/proj/aish"))
+    monkeypatch.setattr(ag, "run_captured", lambda cmd, display=None: (0, "/Users/x/proj/aish"))
     monkeypatch.setattr(ag, "confirm", lambda *a, **k: True)
 
     mem = Memory()
@@ -188,7 +188,7 @@ def test_look_summary_capped(cfg_tmp, monkeypatch):
         Interpretation("look", "ls"),
         Interpretation("answer", "看完了"),
     ]))
-    monkeypatch.setattr(ag, "run_captured", lambda cmd: (0, big))
+    monkeypatch.setattr(ag, "run_captured", lambda cmd, display=None: (0, big))
 
     mem = Memory()
     ag.handle_input("看看", _FakeCfg(), mem)
@@ -205,7 +205,7 @@ def test_command_turn_carries_prior_looks(cfg_tmp, monkeypatch):
         Interpretation("command", "tar czf /tmp/bak.tgz ."),
         Interpretation("answer", "备份完成"),   # CMD 执行后 loop 会再调一次收尾
     ]))
-    monkeypatch.setattr(ag, "run_captured", lambda cmd: (0, "/Users/x/proj"))
+    monkeypatch.setattr(ag, "run_captured", lambda cmd, display=None: (0, "/Users/x/proj"))
     monkeypatch.setattr(ag, "confirm", lambda *a, **k: True)
     monkeypatch.setattr(ag, "missing_command", lambda code, out: None)
 
@@ -221,7 +221,7 @@ def test_command_turn_carries_prior_looks(cfg_tmp, monkeypatch):
 def _run_failed_and_answer(ag, monkeypatch, answer):
     """跑一条失败命令，模拟用户在诊断提示里输入 answer，返回 _diagnose 收到的命令。"""
     diagnosed = []
-    monkeypatch.setattr(ag, "run_captured", lambda cmd: (1, "boom"))
+    monkeypatch.setattr(ag, "run_captured", lambda cmd, display=None: (1, "boom"))
     monkeypatch.setattr(ag, "missing_command", lambda code, out: None)
     monkeypatch.setattr(ag, "_ask", lambda prompt: answer)
     monkeypatch.setattr(ag, "_diagnose", lambda cmd, out, cfg: diagnosed.append(cmd))
@@ -253,7 +253,7 @@ def test_diagnose_skipped_by_other_input(cfg_tmp, monkeypatch):
 def test_command_turn_response_carries_entity(cfg_tmp, monkeypatch):
     """COMMAND 分支的 ai_response 应含命令实体（非空占位），供「这个/刚才」指代。"""
     _, ag, _, _ = cfg_tmp
-    monkeypatch.setattr(ag, "run_captured", lambda cmd: (0, "ok"))
+    monkeypatch.setattr(ag, "run_captured", lambda cmd, display=None: (0, "ok"))
     mem = Memory()
     ag.handle_input("/etc/hosts", _FakeCfg(), mem)
     assert mem.turns[0].ai_response == "执行了命令 `/etc/hosts`"
@@ -262,7 +262,7 @@ def test_command_turn_response_carries_entity(cfg_tmp, monkeypatch):
 def test_offer_install_guidance_recorded_in_memory(cfg_tmp, monkeypatch):
     """安装引导的交互（建议/取消）应并入 turn.output，供模型看到闭环。"""
     _, ag, _, _ = cfg_tmp
-    monkeypatch.setattr(ag, "run_captured", lambda cmd: (127, "zsh: no such file: foo"))
+    monkeypatch.setattr(ag, "run_captured", lambda cmd, display=None: (127, "zsh: no such file: foo"))
     monkeypatch.setattr(ag, "missing_command", lambda code, out: "foo")
     monkeypatch.setattr(ag, "_offer_install",
                         lambda name, rerun: f"命令 `{name}` 未安装；用户取消了安装。")
@@ -318,7 +318,7 @@ def test_real_absolute_path_not_blocked(cfg_tmp, monkeypatch):
     """真实绝对路径（/etc/hosts）不被未知 meta 拦截，正常走命令执行。"""
     _, ag, _, _ = cfg_tmp
     ran = []
-    monkeypatch.setattr(ag, "run_captured", lambda cmd: ran.append(cmd) or (0, ""))
+    monkeypatch.setattr(ag, "run_captured", lambda cmd, display=None: ran.append(cmd) or (0, ""))
     ag.handle_input("/etc/hosts", _FakeCfg(), Memory())
     assert ran == ["/etc/hosts"]
 
