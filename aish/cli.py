@@ -101,9 +101,10 @@ def _prime_next_input(text: str) -> None:
 def repl(cfg: BackendConfig) -> None:
     print(f"{C.BOLD}aish{C.RESET} {C.GRAY}— 命令直接执行，自然语言交给 AI。exit 退出，/help 查看命令。{C.RESET}")
     memory = Memory()   # REPL 常驻进程 → 内存态记忆；exit/Ctrl+D 进程退出即销毁
+    from .prompt import build_prompt
     while True:
         try:
-            line = input(f"{C.GREEN}aish>{C.RESET} ")
+            line = input(build_prompt())
         except KeyboardInterrupt:
             # Ctrl+C：取消当前行、回到新提示符（不退出 REPL），但把刚才敲到一半的
             # 内容恢复到新提示符上可继续编辑——不像「已取消」那样把输入清空。

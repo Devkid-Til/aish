@@ -82,3 +82,40 @@ def collect() -> str:
         lines.append(f"已安装工具：{tools}")
 
     return "\n".join(lines)
+
+
+# ---- 提示符专用：轻量、每次 REPL 循环都调，必须快 ----
+
+def _git_branch_dirty(cwd: str) -> tuple[str, bool]:
+    """返回 (分支名, 是否有改动)；非 git 仓库或异常返回 ("", False)。带短超时。"""
+    if not shutil.which("git"):
+        return "", False
+    try:
+        branch = subprocess.run(
+            ["git", "-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"],
+            capture_output=True, text=True, timeout=1,
+        )
+        if branch.returncode != 0:
+            return "", False
+        status = subprocess.run(
+            ["git", "-C", cwd, "status", "--porcelain"],
+            capture_output=True, text=True, timeout=1,
+        )
+        return branch.stdout.strip(), bool(status.stdout.strip())
+    except (OSError, subprocess.TimeoutExpired):
+        return "", False
+
+
+def prompt_context() -> dict:
+    """给提示符用的轻量上下文：{dir, branch, dirty}。
+
+    区别于 collect()（给 LLM 的详细版）：这个每次打印提示符都要调，必须快——
+    目录只取末段、git 只取分支+脏标，不探工具、不带超时长的操作。
+    """
+    cwd = os.getcwd()
+    home = str(Path.home())
+    disp = "~" + cwd[len(home):] if cwd.startswith(home) else cwd
+    # 只显示末段目录名（家目录显示 ~），更贴近终端提示符的紧凑感
+    short = "~" if disp == "~" else disp.rstrip("/").split("/")[-1]
+    branch, dirty = _git_branch_dirty(cwd)
+    return {"dir": short, "branch": branch, "dirty": dirty}

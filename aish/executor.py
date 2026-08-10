@@ -281,16 +281,23 @@ def run_command(command: str) -> int:
         return 130
 
 
-def run_captured(command: str, display=None) -> Tuple[int, str]:
+def run_captured(command: str, display=None, use_tty: bool = True) -> Tuple[int, str]:
     """执行命令并捕获 stdout+stderr，返回 (退出码, 合并输出)。
 
     用于需要检查失败原因（如 command not found）的场景。Ctrl+C 中断返回 (130, "")。
 
-    display：可选的输出展示回调 display(text)。默认 None → 全量回显到终端
-    （用户自己敲的命令，照旧全显示）。AI 自主探查（LOOK）可传入折叠展示
-    （如 render.render_output），把几百行收成摘要、按需查看，避免刷屏。
-    无论怎么展示，完整输出都会作为返回值供记忆/回喂 AI——展示与数据分离。
+    use_tty：True（默认）→ 用 pty 执行，命令以为在真终端里因而**带颜色**
+    （ls/git 等检测 TTY 才上色），实时回显所见即所得；pty 不可用（非 Unix）
+    自动回退 subprocess.PIPE。返回的仍是**剥掉 ANSI 的纯文本**（供记忆/回喂）。
+    display：可选输出展示回调 display(text)，仅用于**非 TTY 回退路径**
+    （pty 路径已实时回显，无需再展示）。AI 探查传折叠展示避免刷屏。
     """
+    if use_tty:
+        try:
+            from .prompt import run_captured_tty
+            return run_captured_tty(command)
+        except Exception:
+            pass                                # pty 失败 → 回退 PIPE
     try:
         proc = subprocess.run(
             command, shell=True,
