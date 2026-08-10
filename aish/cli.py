@@ -294,7 +294,8 @@ def _execute_checked(command: str, cfg: BackendConfig | None = None) -> tuple[in
     print(f"{C.GRAY}(退出码 {code}){C.RESET}")
     if cfg is not None:
         ans = _ask(f"{C.GRAY}按 ? 让 AI 分析原因，其它键跳过：{C.RESET}")
-        if ans == "?":
+        # 兼容全角问号：中文输入法下 ? 常打成 ？，不兼容会被当成「其它键」静默跳过
+        if ans in ("?", "？"):
             _diagnose(command, out, cfg)
     return code, out
 

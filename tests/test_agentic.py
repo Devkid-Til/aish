@@ -143,3 +143,36 @@ def test_loop_stops_at_max_looks(cfg_tmp, monkeypatch):
     c.handle_input("找个东西", _FakeCfg(), Memory())
     # interpret 调用次数 = MAX_LOOK_ROUNDS 次 LOOK + 1 次强制收尾
     assert calls["n"] == c.MAX_LOOK_ROUNDS + 1
+
+
+# ---- 失败诊断的 ? 触发（含全角问号兼容）----
+
+def _run_failed_and_answer(c, monkeypatch, answer):
+    """跑一条失败命令，模拟用户在诊断提示里输入 answer，返回 _diagnose 收到的命令。"""
+    diagnosed = []
+    monkeypatch.setattr(c, "run_captured", lambda cmd: (1, "boom"))
+    monkeypatch.setattr(c, "missing_command", lambda code, out: None)
+    monkeypatch.setattr(c, "_ask", lambda prompt: answer)
+    monkeypatch.setattr(c, "_diagnose", lambda cmd, out, cfg: diagnosed.append(cmd))
+    c._execute_checked("false", _FakeCfg())
+    return diagnosed
+
+
+def test_diagnose_triggered_by_halfwidth_question(cfg_tmp, monkeypatch):
+    """半角 ? 触发 AI 诊断。"""
+    _, c = cfg_tmp
+    assert _run_failed_and_answer(c, monkeypatch, "?") == ["false"]
+
+
+def test_diagnose_triggered_by_fullwidth_question(cfg_tmp, monkeypatch):
+    """全角 ？（中文输入法）也应触发诊断，而不是被当「其它键」静默跳过。"""
+    _, c = cfg_tmp
+    assert _run_failed_and_answer(c, monkeypatch, "？") == ["false"]
+
+
+def test_diagnose_skipped_by_other_input(cfg_tmp, monkeypatch):
+    """其它输入（回车/任意字符）不触发诊断。"""
+    _, c = cfg_tmp
+    assert _run_failed_and_answer(c, monkeypatch, "") == []
+    assert _run_failed_and_answer(c, monkeypatch, "n") == []
+
