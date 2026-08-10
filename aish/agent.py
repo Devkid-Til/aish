@@ -21,7 +21,7 @@ from .executor import (
 from .llm import interpret, LLMError, Interpretation, _EPHEMERAL_CONTEXT
 from .memory import Memory
 from .meta import _dispatch_meta
-from .render import render_markdown, render_output
+from .render import render_markdown, render_output, record_last
 from .router import classify, Route
 from .ui import C
 
@@ -97,12 +97,14 @@ def _diagnose(command: str, output: str, cfg: BackendConfig) -> None:
             print(f"{C.GRAY}已取消。{C.RESET}")
 
 
-def _execute_checked(command: str, cfg: BackendConfig | None = None) -> tuple[int, str]:
+def _execute_checked(command: str, cfg: BackendConfig | None = None,
+                     display=None) -> tuple[int, str]:
     """执行命令并处理失败：未安装 → 安装引导；其它失败 → 可按 ? 诊断。
 
-    返回 (退出码, 输出)，供调用方登记进记忆（闭环的最后一步）。
+    display：可选输出展示回调（透传 run_captured）。AI 生成的命令传入折叠展示，
+    用户自己敲的命令默认 None 全量回显。返回 (退出码, 输出) 供登记进记忆。
     """
-    code, out = run_captured(command)
+    code, out = run_captured(command, display=display)
     if code == 0:
         return code, out
     if code == 130:
@@ -274,9 +276,12 @@ def handle_input(user_input: str, cfg: BackendConfig,
                 looks_used += 1
                 actions_used += 1
                 print(f"{C.GRAY}👀 AI 自动查看:{C.RESET} {C.BOLD}{look_cmd}{C.RESET}")
-                # 折叠展示：AI 看过的几百行不刷屏，收成摘要按需查看（render_output）。
+                # 静默摘要 + 完整版进暂存（/o 回看）：AI 看过的几百行不刷屏。
                 # 完整输出仍进 looked/history 回喂 AI——展示与数据分离。
-                code, out = run_captured(look_cmd, display=render_output)
+                code, out = run_captured(
+                    look_cmd,
+                    display=lambda t: render_output(t, look_cmd, 0))
+                record_last(look_cmd, out)
                 looked.append((look_cmd, out))   # 收集进本轮记忆（跨轮可见的关键）
                 # 探查结果回喂 AI（带时间戳），进临时历史，继续 loop
                 fb = f"[查看结果] 命令 `{look_cmd}`，退出码 {code}，执行于 {_now()}。\n输出：\n{out or '（无输出）'}"
@@ -325,7 +330,10 @@ def handle_input(user_input: str, cfg: BackendConfig,
             actions_used += 1
             repeated = command in executed_cmds      # 本轮 loop 是否已执行过同一条
             executed_cmds.add(command)
-            code, out = _execute_checked(command, cfg)
+            code, out = _execute_checked(
+                command, cfg,
+                display=lambda t: render_output(t, command, 0))
+            record_last(command, out)
             if memory is not None:
                 _finalize_command_turn(memory, text, command, code, out, looked)
             # 命令执行完，把结果也回喂临时历史，让 AI 可基于结果再说（连贯性）

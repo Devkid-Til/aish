@@ -25,6 +25,7 @@ def _print_meta_help() -> None:
     print(f"  {C.GREEN}/config{C.RESET}  管理 AI 后端：list / use <名> / add / del <名> / model [模型]")
     print(f"  {C.GREEN}/clear{C.RESET}   清空当前对话记忆")
     print(f"  {C.GREEN}/status{C.RESET}  查看 aish 当前状态（后端 / 记忆 / shell 集成）")
+    print(f"  {C.GREEN}/o{C.RESET}      回看最近一次命令的完整输出（进分页器，q 退出）")
     print(f"  {C.GREEN}/help{C.RESET}    显示本帮助")
     print(f"  {C.GRAY}exit / quit  退出（或 Ctrl+D）{C.RESET}")
 
@@ -54,6 +55,9 @@ def _dispatch_meta(text: str, cfg: BackendConfig,
         return True, _cmd_config(s.split()[1:], cfg)
     if first == "/status":
         _cmd_status(cfg, memory)
+    elif first in ("/o", "/output"):
+        from .render import show_last_output
+        show_last_output()
     elif first == "/clear":
         if memory is not None:
             memory.clear()

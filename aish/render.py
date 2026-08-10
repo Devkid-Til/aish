@@ -18,14 +18,16 @@ Console.pager（其内部用 pydoc.pager，尊重 $PAGER/less），不与 readli
 from __future__ import annotations
 
 import sys
-from typing import Optional
+from typing import Dict, Optional
 
-from .executor import _ask
-
-# 命令输出超过此行数即折叠为摘要（首行 + 统计），想看再进分页器。
+# 命令输出超过此行数即折叠为一行摘要（完整版进暂存，/o 随时回看）。
 COLLAPSE_THRESHOLD = 8
 
 _console = None
+
+# 最近一次「模型执行的命令」的输出暂存（供 /o 回看）。
+# 模块级单例：REPL 是单线程顺序执行，存「最近一次」即可满足「想看刚才那条」。
+_LAST: Dict[str, Optional[str]] = {"command": None, "output": None}
 
 
 def _get_console():
@@ -37,6 +39,13 @@ def _get_console():
     return _console
 
 
+def _is_tty() -> bool:
+    try:
+        return sys.stdout.isatty()
+    except Exception:
+        return False
+
+
 def render_markdown(text: str) -> None:
     """把 AI 的 Markdown 回答渲染到终端。
 
@@ -46,7 +55,7 @@ def render_markdown(text: str) -> None:
     """
     if not text:
         return
-    if not sys.stdout.isatty():
+    if not _is_tty():
         print(text)
         return
     try:
@@ -63,26 +72,48 @@ def _first_line(text: str) -> str:
     return ""
 
 
-def render_output(text: str, threshold: int = COLLAPSE_THRESHOLD) -> None:
-    """展示一段命令输出：短则原样，长则折叠为摘要、按需分页查看全文。
+def record_last(command: str, output: str) -> None:
+    """把最近一次模型执行命令的输出存起来，供 /o 随时回看。"""
+    _LAST["command"] = command
+    _LAST["output"] = output
 
-    摘要形态：<首行>  …（共 N 行，按 ? 查看全文，回车跳过）
-    用户按 ?（含全角 ？）→ 进内置分页器（pydoc.pager / less）全屏翻看，q 退出。
+
+def render_output(text: str, command: str = "", code: int = 0,
+                  threshold: int = COLLAPSE_THRESHOLD) -> None:
+    """展示「模型执行的命令」的结果：静默摘要 + 完整版进暂存（/o 回看）。
+
+    设计（用户选定「静默 + /o 随时回看」）：
+      - 短输出（≤阈值）：原样打印（没必要折）。
+      - 长输出：只打一行摘要 `首行… (N 行, /o 查看)`，不打断、不要回车；
+        完整版存入暂存，用户随时输 /o 进分页器翻看，q 退出回原处。
+      - 非 TTY：原样输出（管道下游要可读，分页交互无意义）。
     """
     if not text or not text.strip():
         return
     lines = text.splitlines()
-    if len(lines) <= threshold or not sys.stdout.isatty():
+    if len(lines) <= threshold or not _is_tty():
         print(text)
         return
 
-    # 折叠摘要
     from .ui import C
-    print(f"{C.GRAY}{_first_line(text)}{C.RESET}")
-    ans = _ask(f"{C.GRAY}…（共 {len(lines)} 行，按 ? 查看全文，回车跳过）：{C.RESET}")
-    if ans in ("?", "？"):
-        try:
-            with _get_console().pager(styles=True):
-                _get_console().print(text)
-        except Exception:
-            print(text)
+    mark = f"{C.GREEN}✓{C.RESET}" if code == 0 else f"{C.RED}✗{C.RESET}"
+    print(f"{C.GRAY}{_first_line(text)}{C.RESET}  {C.GRAY}…{C.RESET} "
+          f"{mark} {C.GRAY}共 {len(lines)} 行，/o 查看{C.RESET}")
+
+
+def show_last_output() -> None:
+    """/o：回看最近一次模型执行命令的完整输出（进分页器，q 退出）。"""
+    from .ui import C
+    cmd, out = _LAST["command"], _LAST["output"]
+    if not out:
+        print(f"{C.GRAY}（还没有可回看的输出——模型执行命令后会在这里留一份。）{C.RESET}")
+        return
+    header = f"{C.BOLD}{cmd}{C.RESET}\n{'─' * max(10, min(60, len(cmd)))}\n"
+    if not _is_tty():
+        print(header + out)
+        return
+    try:
+        with _get_console().pager(styles=True):
+            _get_console().print(header + out)
+    except Exception:
+        print(header + out)
