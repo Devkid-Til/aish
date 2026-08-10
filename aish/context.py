@@ -81,6 +81,16 @@ def collect() -> str:
     if tools:
         lines.append(f"已安装工具：{tools}")
 
+    # 长期事实（跨会话的用户偏好/项目事实）：少量纯文本注入背景。
+    # 加载失败/为空即跳过，不影响主流程。
+    try:
+        from .config import load_facts
+        facts = load_facts()
+        if facts:
+            lines.append("已知事实：" + "；".join(facts))
+    except Exception:
+        pass
+
     return "\n".join(lines)
 
 

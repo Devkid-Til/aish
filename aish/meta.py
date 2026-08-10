@@ -26,6 +26,8 @@ def _print_meta_help() -> None:
     print(f"  {C.GREEN}/clear{C.RESET}   清空当前对话记忆")
     print(f"  {C.GREEN}/status{C.RESET}  查看 aish 当前状态（后端 / 记忆 / shell 集成）")
     print(f"  {C.GREEN}/o{C.RESET}      回看最近一次命令的完整输出（进分页器，q 退出）")
+    print(f"  {C.GREEN}/remember <事实>{C.RESET}  记一条跨会话偏好/事实（注入 AI 背景）")
+    print(f"  {C.GREEN}/facts{C.RESET}   查看持久事实（/facts clear 清空）")
     print(f"  {C.GREEN}/help{C.RESET}    显示本帮助")
     print(f"  {C.GRAY}exit / quit  退出（或 Ctrl+D）{C.RESET}")
 
@@ -58,6 +60,31 @@ def _dispatch_meta(text: str, cfg: BackendConfig,
     elif first in ("/o", "/output"):
         from .render import show_last_output
         show_last_output()
+    elif first == "/remember":
+        from .config import add_fact
+        fact = s[len("/remember"):].strip()
+        if not fact:
+            print(f"{C.YELLOW}用法：/remember <要记住的事实>{C.RESET}")
+            print(f"{C.GRAY}例：/remember 我习惯用 python3 而非 python{C.RESET}")
+        elif add_fact(fact):
+            print(f"{C.GREEN}✓ 已记住：{C.RESET}{fact}")
+        else:
+            print(f"{C.GRAY}这条已经记过了。{C.RESET}")
+    elif first == "/facts":
+        from .config import load_facts, clear_facts
+        arg = s.split(None, 1)[1].strip() if len(s.split(None, 1)) > 1 else ""
+        if arg == "clear":
+            n = clear_facts()
+            print(f"{C.GRAY}已清空 {n} 条持久事实。{C.RESET}")
+        else:
+            facts = load_facts()
+            if not facts:
+                print(f"{C.GRAY}还没有持久事实。/remember <事实> 记一条。{C.RESET}")
+            else:
+                print(f"{C.BOLD}持久事实（跨会话）：{C.RESET}")
+                for i, f in enumerate(facts, 1):
+                    print(f"  {C.GREEN}{i}){C.RESET} {f}")
+                print(f"{C.GRAY}/facts clear 清空{C.RESET}")
     elif first == "/clear":
         if memory is not None:
             memory.clear()

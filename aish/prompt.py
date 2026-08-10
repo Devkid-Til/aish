@@ -36,17 +36,26 @@ _ANSI_RE = re.compile(
 
 
 def build_prompt() -> str:
-    """构建 REPL 提示符：目录 + git 分支/脏标 + ❯，彩色。
+    """构建 REPL 提示符：user@host 目录 (分支✗) ❯，彩色。
 
-    每次循环都调（目录可能因 cd 变了），故必须快：context.prompt_context()
-    已做轻量采集（目录末段 + 分支 + 脏标，git 调用带 1s 超时）。
-    非 TTY 时仍返回带 ANSI 的串无碍——input() 的提示不进 stdout 数据流。
+    复用终端惯例：用户名@主机名 开头（像真 shell），接着当前目录末段、
+    git 分支/脏标。每次循环都调（目录可能因 cd 变），故必须快：
+    context.prompt_context() 已做轻量采集（git 调用带 1s 超时）。
     """
+    import getpass
+    import socket
+    try:
+        user = getpass.getuser()
+    except Exception:
+        user = os.environ.get("USER", "user")
+    host = socket.gethostname().split(".")[0]   # 短主机名（去域名）
+
     ctx = prompt_context()
-    parts = [f"{C.GREEN}{ctx['dir']}{C.RESET}"]
+    parts = [f"{C.GREEN}{user}@{host}{C.RESET}",
+             f"{C.BLUE}{ctx['dir']}{C.RESET}"]
     if ctx["branch"]:
         mark = f"{C.YELLOW}✗{C.RESET}" if ctx["dirty"] else ""
-        parts.append(f"{C.BLUE}({ctx['branch']}){C.RESET}{mark}")
+        parts.append(f"{C.GRAY}({ctx['branch']}){C.RESET}{mark}")
     parts.append(f"{C.BOLD}❯{C.RESET}")
     return " ".join(parts) + " "
 

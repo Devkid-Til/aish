@@ -15,6 +15,7 @@ from typing import Optional
 CONFIG_DIR = Path(os.environ.get("AISH_CONFIG_DIR", Path.home() / ".config" / "aish"))
 CONFIG_FILE = CONFIG_DIR / "config.json"
 READONLY_FILE = CONFIG_DIR / "readonly_commands.json"
+FACTS_FILE = CONFIG_DIR / "facts.json"
 
 
 @dataclass
@@ -256,3 +257,60 @@ def _write_default_readonly() -> None:
         )
     except OSError:
         pass
+
+
+# ---- 长期事实记忆（轻量持久，跨会话）----
+# 设计红线：只存「用户偏好 / 项目事实」这类少量纯文本（如「习惯用 python3 而非
+# python」「本项目用 pytest 跑测试」），**绝不持久化命令流水/输出**——那会把
+# 命令历史持续上传云端，隐私+成本双重风险。条数与长度都封顶，注入 LLM 的是
+# 一段简短背景，而非历史堆叠。
+_MAX_FACTS = 50
+_MAX_FACT_LEN = 200
+
+
+def load_facts() -> List[str]:
+    """加载持久事实列表。文件缺失/损坏 → 空列表（不崩，主流程不受记忆影响）。"""
+    if not FACTS_FILE.exists():
+        return []
+    try:
+        data = json.loads(FACTS_FILE.read_text(encoding="utf-8"))
+        if not isinstance(data, list):
+            raise ValueError("facts 必须是字符串数组")
+        return [str(x).strip() for x in data if str(x).strip()]
+    except (json.JSONDecodeError, ValueError, OSError):
+        return []
+
+
+def _save_facts(facts: List[str]) -> None:
+    try:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        FACTS_FILE.write_text(
+            json.dumps(facts[-_MAX_FACTS:], ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+
+
+def add_fact(fact: str) -> bool:
+    """追加一条事实（去重、截断、封顶）。返回是否真的新增。"""
+    fact = fact.strip()[:_MAX_FACT_LEN]
+    if not fact:
+        return False
+    facts = load_facts()
+    if fact in facts:
+        return False
+    facts.append(fact)
+    _save_facts(facts)
+    return True
+
+
+def clear_facts() -> int:
+    """清空持久事实，返回清掉的条数。"""
+    n = len(load_facts())
+    try:
+        if FACTS_FILE.exists():
+            FACTS_FILE.unlink()
+    except OSError:
+        pass
+    return n

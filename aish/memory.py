@@ -40,6 +40,15 @@ _ERROR_KEYWORDS = (
 )
 
 
+def _first_line(text: str, max_len: int = 60) -> str:
+    """取第一段非空行并截断，用于摘要/提炼。"""
+    for ln in (text or "").splitlines():
+        if ln.strip():
+            s = ln.strip()
+            return s if len(s) <= max_len else s[:max_len] + "…"
+    return ""
+
+
 @dataclass
 class Turn:
     """一轮完整闭环：用户的问 + AI 的答，以及（若执行了命令）执行与结果。
@@ -58,11 +67,36 @@ class Turn:
     output_offloaded: bool = False  # 是否发生了 offload（完整版 > 发给 LLM 版）
     timestamp: str = ""            # 命令执行时间 "YYYY-MM-DD HH:MM:SS"，仅操作轮有
     looks: List[str] = field(default_factory=list)  # 本轮 AI 自主探查结果（跨轮可见）
+    pinned: bool = False           # 高价值标记：滚动时转成一行摘要保留，而非整轮丢弃
 
     @property
     def failed(self) -> bool:
-        """命令执行失败（非零退出）是高价值信号，降级时优先保留。"""
+        """命令执行失败（非零退出）是高价值信号，降级/滚动时优先保留。"""
         return self.exit_code is not None and self.exit_code != 0
+
+    @property
+    def significant(self) -> bool:
+        """该轮是否「高价值」——滚动超阈值时值得留个摘要而非直接丢。
+
+        判定（满足其一）：
+          - pinned：用户/系统显式标记（如用户说「记住这个」、AI 纠错轮）
+          - failed：命令执行失败（用户大概率追问「为什么」，是指代核心）
+        """
+        return self.pinned or self.failed
+
+    def to_summary(self) -> str:
+        """把一轮提炼成一行摘要（高价值轮滚动淘汰时的留存形态）。"""
+        if self.kind == "command":
+            mark = "✗" if self.failed else "✓"
+            gist = _first_line(self.output)
+            base = f"[早前] 你执行 `{self.command}` {mark}"
+            if gist:
+                base += f" → {gist}"
+            return base
+        # answer 轮：留用户问 + AI 答的要点
+        q = _first_line(self.user_text)
+        a = _first_line(self.ai_response)
+        return f"[早前] 你问「{q}」→ {a}"
 
     def char_count(self) -> int:
         """该轮占用的总字符（用于总阈值判断）。"""
@@ -132,6 +166,7 @@ class Memory:
                  max_total_chars: int = MAX_TOTAL_CHARS,
                  max_output_chars: int = MAX_OUTPUT_CHARS):
         self.turns: List[Turn] = []
+        self.summaries: List[str] = []   # 高价值轮滚动淘汰后的一行摘要（指代余迹）
         self.max_turns = max_turns
         self.max_total_chars = max_total_chars
         self.max_output_chars = max_output_chars
@@ -182,13 +217,17 @@ class Memory:
         if self._total_chars() > self.max_total_chars:
             self._degrade_outputs()
 
-        # 2) 仍超限 或 轮数超限：弹最老整轮（整进整出）。
+        # 2) 仍超限 或 轮数超限：处理最老整轮（整进整出）。
         #    但**永远保住最新一轮**：用户正在跟它交互，弹了它等于断掉当下——
         #    宁可让最新一轮自己超限，也不能把记忆清空（主流实践 preserve-last-turn）。
+        #    高价值轮（failed/pinned）不直接丢：转成一行摘要存入 summaries 留存，
+        #    让「刚才那条为什么失败」这类指代在滚动后仍有余迹可寻。
         while len(self.turns) > 1 and (
                 len(self.turns) > self.max_turns
                 or self._total_chars() > self.max_total_chars):
-            self.turns.pop(0)
+            victim = self.turns.pop(0)
+            if victim.significant:
+                self.summaries.append(victim.to_summary())
 
     def _degrade_outputs(self) -> None:
         """程序性降级：把每轮的 output 进一步压成摘要，释放字符。
@@ -217,6 +256,13 @@ class Memory:
         执行结果以 user 角色喂回（标准的 tool-result 回喂），让 AI 看到现实反馈。
         """
         msgs: List[dict] = []
+        # 滚动淘汰的高价值轮摘要：作为一条 user 背景消息放最前（指代余迹），
+        # 让 AI 在整轮被弹后仍知道「早前发生过 X」。只在有内容时注入，且与
+        # 后续首条 user 相邻会被 _merge_adjacent_same_role 合并，不破坏角色交替。
+        if self.summaries:
+            msgs.append({"role": "user", "content":
+                         "【早前摘要】会话较久，这些关键事发生在更早前：\n"
+                         + "\n".join(self.summaries)})
         for t in self.turns:
             if t.user_text:
                 msgs.append({"role": "user", "content": t.user_text})
@@ -240,8 +286,9 @@ class Memory:
     # ---- 维护 ----
 
     def clear(self) -> None:
-        """清空记忆（/clear 或重新开始）。"""
+        """清空记忆（/clear 或重新开始）：整轮与摘要都清。"""
         self.turns.clear()
+        self.summaries.clear()
 
     def __len__(self) -> int:
         return len(self.turns)

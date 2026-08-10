@@ -53,6 +53,13 @@ def _enable_gnu_readline() -> None:
         sys.modules["readline"] = gnureadline
     except ImportError:
         pass
+    # 装好 readline（GNU 或退回）后注册 Tab 补全：命令名（Trie）+ 路径。
+    # libedit 无 completer 接口，install_completion 静默返回 False。
+    try:
+        from .completion import install_completion
+        install_completion()
+    except Exception:
+        pass
 
 
 # 模块导入时即尝试启用 GNU readline：让 REPL 的 input() 与 executor 的 _ask()
