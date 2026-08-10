@@ -410,10 +410,19 @@ def handle_input(user_input: str, cfg: BackendConfig,
             memory.add(t)
         return
 
-    # 首词是没装的命令：跳过 AI，直接给安装引导
+    # 首词是没装的命令：跳过 AI，直接给安装引导。
+    # 同样记进记忆——「建议 brew install X、用户取消/装了」是后续「这个/刚才为什么
+    # 没装上」追问的上下文核心；不记则该轮对 AI 不可见（status 前后记忆轮数不变）。
     if route == Route.NOT_INSTALLED:
         cmd_name = text.split()[0]
-        _offer_install(cmd_name, rerun=text)
+        note = _offer_install(cmd_name, rerun=text)
+        if memory is not None:
+            # 引导结果直接并进 assistant 回应：answer 轮的 output 不会被 to_messages
+            # 渲染（只有 command 轮渲染执行结果），所以放进 ai_response 才能让 AI 看到。
+            resp = f"命令 `{cmd_name}` 未安装。"
+            if note:
+                resp += f"\n{note}"
+            memory.add(Turn(user_text=text, ai_response=resp, kind="answer"))
         return
 
     # 仅命令模式：自然语言功能降级，给出友好提示

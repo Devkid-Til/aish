@@ -212,6 +212,25 @@ def test_offer_install_success_guidance(cfg_tmp, monkeypatch):
     assert "安装成功" in note
 
 
+def test_not_installed_turn_enters_memory(cfg_tmp, monkeypatch):
+    """未安装命令（NOT_INSTALLED）那轮也要进记忆，且引导结果对 AI 可见。
+
+    回归：此前该分支只 _offer_install 就 return，不 memory.add——
+    /status 前后记忆轮数不变，「这个是什么」追问丢失指代。
+    """
+    _, c = cfg_tmp
+    monkeypatch.setattr(c, "classify", lambda t: __import__("aish.router", fromlist=["Route"]).Route.NOT_INSTALLED)
+    monkeypatch.setattr(c, "_offer_install",
+                        lambda name, rerun: f"命令 `{name}` 未安装；建议 `brew install {name}`，用户取消了安装。")
+    mem = Memory()
+    c.handle_input("status", _FakeCfg(), mem)
+    assert len(mem) == 1                          # 轮数确实增加
+    msgs = mem.to_messages()
+    joined = "\n".join(m["content"] for m in msgs)
+    assert "status" in joined                     # 命令实体可见
+    assert "安装" in joined                       # 引导结果可见（供「这个/刚才」指代）
+
+
 # ---- 未知 /xxx 拦截（不直通 shell、不进 LLM）----
 
 def test_unknown_meta_not_executed(cfg_tmp, monkeypatch):
