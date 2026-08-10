@@ -267,3 +267,86 @@ def test_memory_total_chars_public():
     mem.add(Turn(user_text="hi", ai_response="hello", kind="answer"))
     assert mem.total_chars() == mem._total_chars() == len("hi") + len("hello")
 
+
+# ---- /config 子命令 ----
+
+def _seed_two_backends(cfg_mod):
+    from aish.config import BackendConfig
+    cfg_mod.save_backend("deepseek", BackendConfig(
+        "DeepSeek", "openai_compat", "sk-a", "https://api.deepseek.com",
+        "deepseek-chat", "manual"), persist_key=True)
+    cfg_mod.save_backend("claude", BackendConfig(
+        "Anthropic", "anthropic", "sk-b", "https://api.anthropic.com",
+        "claude-haiku-4-5", "manual"), persist_key=True, make_current=False)
+
+
+def test_config_list_highlights_current(cfg_tmp, capfd):
+    m, c = cfg_tmp
+    _seed_two_backends(m)
+    cur = m.load_saved()
+    c._cmd_config(["list"], cur)
+    out = capfd.readouterr().out
+    assert "deepseek" in out and "claude" in out
+
+
+def test_config_use_switches(cfg_tmp, capfd):
+    m, c = cfg_tmp
+    _seed_two_backends(m)
+    cur = m.load_saved()
+    new = c._cmd_config(["use", "claude"], cur)
+    capfd.readouterr()
+    assert new.name == "Anthropic"
+    assert m.current_key() == "claude"
+
+
+def test_config_use_nonexistent_keeps_current(cfg_tmp, capfd):
+    m, c = cfg_tmp
+    _seed_two_backends(m)
+    cur = m.load_saved()
+    new = c._cmd_config(["use", "nonexistent"], cur)
+    assert "没有名为" in capfd.readouterr().out
+    assert new is cur                      # 未切换
+    assert m.current_key() == "deepseek"
+
+
+def test_config_model_update_and_show(cfg_tmp, capfd):
+    m, c = cfg_tmp
+    _seed_two_backends(m)
+    cur = m.load_saved()
+    c._cmd_config(["model", "deepseek-reasoner"], cur)
+    capfd.readouterr()
+    assert cur.model == "deepseek-reasoner"
+    c._cmd_config(["model"], cur)          # 无参：显示
+    assert "deepseek-reasoner" in capfd.readouterr().out
+
+
+def test_config_del_removes(cfg_tmp, capfd):
+    m, c = cfg_tmp
+    _seed_two_backends(m)
+    cur = m.load_saved()
+    c._cmd_config(["del", "claude"], cur)
+    capfd.readouterr()
+    assert "claude" not in m.list_backends()
+
+
+def test_handle_input_known_meta_in_single_shot(cfg_tmp, capfd):
+    """单条模式（handle_input 直调）下已知元命令 /status、/config list 也能用。"""
+    m, c = cfg_tmp
+    _seed_two_backends(m)
+    cur = m.load_saved()
+    c.handle_input("/status", cur, Memory())
+    assert "aish 状态" in capfd.readouterr().out
+    c.handle_input("/config list", cur, Memory())
+    assert "deepseek" in capfd.readouterr().out
+
+
+def test_handle_input_unknown_meta_blocked_in_single_shot(cfg_tmp, capfd, monkeypatch):
+    """单条模式下未知 /foo 仍拦截，不进 LLM、不执行。"""
+    m, c = cfg_tmp
+    cur = m.load_saved()
+    interpreted = []
+    monkeypatch.setattr(c, "interpret", lambda *a, **k: interpreted.append(a))
+    c.handle_input("/foo bar", cur, Memory())
+    assert "未知命令" in capfd.readouterr().out
+    assert interpreted == []
+

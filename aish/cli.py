@@ -234,7 +234,7 @@ def _is_meta_command(text: str) -> bool:
 
 def _print_meta_help() -> None:
     print(f"{C.BOLD}可用命令：{C.RESET}")
-    print(f"  {C.GREEN}/config{C.RESET}  重新选择 / 配置 AI 后端")
+    print(f"  {C.GREEN}/config{C.RESET}  管理 AI 后端：list / use <名> / add / del <名> / model [模型]")
     print(f"  {C.GREEN}/clear{C.RESET}   清空当前对话记忆")
     print(f"  {C.GREEN}/status{C.RESET}  查看 aish 当前状态（后端 / 记忆 / shell 集成）")
     print(f"  {C.GREEN}/help{C.RESET}    显示本帮助")
@@ -378,11 +378,22 @@ def handle_input(user_input: str, cfg: BackendConfig,
     if not text:
         return
 
-    # 未知 /xxx 兜底：单条模式（aish /foo）不经 repl，在此拦截，绝不直通 shell。
-    # 已知元命令（/config 等）已在 repl 分发；到这里的 /xxx 基本都是未知。
-    # 但真实绝对路径（/bin/ls、/etc/hosts）是合法命令，不拦——交由 classify 判。
-    if _is_meta_command(text) and not os.path.exists(text.split()[0]):
-        _handle_unknown_meta(text)
+    # /xxx 元命令：已知者在此处理（覆盖单条模式 aish /config list 等）；未知者拦截，
+    # 绝不直通 shell。真实绝对路径（/bin/ls、/etc/hosts）是合法命令，放行给 classify。
+    first = text.split()[0]
+    if _is_meta_command(text) and not os.path.exists(first):
+        if first == "/config" or text.startswith("/config "):
+            _cmd_config(text.split()[1:], cfg)   # 单条模式下 use 仅落盘，重绑意义有限
+        elif first == "/status":
+            _cmd_status(cfg, memory)
+        elif first == "/clear":
+            if memory is not None:
+                memory.clear()
+            print(f"{C.GRAY}记忆已清空。{C.RESET}")
+        elif first == "/help":
+            _print_meta_help()
+        else:
+            _handle_unknown_meta(text)
         return
 
     route = classify(text)
@@ -576,6 +587,96 @@ def _cmd_status(cfg: BackendConfig, memory: Memory | None = None) -> None:
         print(f"  {C.GRAY}shell{C.RESET}   {C.RED}✗{C.RESET} zsh 集成未安装（aish shell-install 可安装）")
 
 
+def _cmd_config(args: list, cfg: BackendConfig) -> BackendConfig:
+    """`/config` 子命令：list / use <名> / add / del <名> / model [模型]。
+
+    args 是 /config 之后的参数（已 split）。返回（可能重绑的）当前 cfg。
+    无参 → 保持现状：交互式重选后端（choose_backend）。
+    """
+    from . import config as cfg_mod
+
+    # 无参：交互式重选（现状）
+    if not args:
+        new = choose_backend(force=True)
+        return new or cfg
+
+    sub, rest = args[0], args[1:]
+
+    if sub == "list":
+        backends = cfg_mod.list_backends()
+        cur = cfg_mod.current_key()
+        if not backends:
+            print(f"{C.YELLOW}尚无已存配置。/config add 添加一个。{C.RESET}")
+            return cfg
+        print(f"{C.BOLD}已存配置：{C.RESET}")
+        for key, b in backends.items():
+            mark = f"{C.GREEN}*{C.RESET}" if key == cur else " "
+            print(f" {mark} {C.BOLD}{key}{C.RESET}  {b.display()}"
+                  + (f"  {C.GRAY}{b.base_url}{C.RESET}" if b.base_url else ""))
+        return cfg
+
+    if sub == "use":
+        if not rest:
+            print(f"{C.YELLOW}用法：/config use <名字>{C.RESET}")
+            return cfg
+        key = rest[0]
+        if cfg_mod.set_current(key):
+            new = cfg_mod.load_saved()
+            print(f"{C.GREEN}✓ 已切换到 {C.BOLD}{key}{C.RESET}{C.GREEN}：{new.display()}{C.RESET}")
+            return new or cfg
+        print(f"{C.RED}没有名为 {C.BOLD}{key}{C.RESET}{C.RED} 的配置。/config list 查看。{C.RESET}")
+        return cfg
+
+    if sub == "add":
+        new = _interactive_add()
+        if not new:
+            print(f"{C.GRAY}已取消。{C.RESET}")
+            return cfg
+        key = _ask("给这个配置起个名字（用于 /config use）: ")
+        if not key:
+            print(f"{C.GRAY}未命名，已取消保存。{C.RESET}")
+            return cfg
+        # 手动录入的 key 落盘（0600），切换零重输
+        cfg_mod.save_backend(key, new, persist_key=bool(new.api_key), make_current=True)
+        print(f"{C.GREEN}✓ 已保存并启用 {C.BOLD}{key}{C.RESET}{C.GREEN}：{new.display()}{C.RESET}")
+        return new
+
+    if sub == "del":
+        if not rest:
+            print(f"{C.YELLOW}用法：/config del <名字>{C.RESET}")
+            return cfg
+        key = rest[0]
+        was_current = cfg_mod.current_key() == key
+        if cfg_mod.delete_backend(key):
+            print(f"{C.GREEN}✓ 已删除 {C.BOLD}{key}{C.RESET}")
+            if was_current:
+                print(f"{C.YELLOW}删除的是当前配置。请 /config use <名> 切换，或下次启动重选。{C.RESET}")
+        else:
+            print(f"{C.RED}没有名为 {C.BOLD}{key}{C.RESET}{C.RED} 的配置。{C.RESET}")
+        return cfg
+
+    if sub == "model":
+        cur = cfg_mod.current_key()
+        if not rest:
+            # 无参：显示当前 model
+            if cfg.provider == "none":
+                print(f"{C.GRAY}仅命令模式，无模型。{C.RESET}")
+            else:
+                print(f"{C.GRAY}当前模型：{C.RESET}{cfg.model or '(默认)'}")
+            return cfg
+        model = rest[0]
+        if cur and cfg_mod.update_model(cur, model):
+            cfg.model = model
+            print(f"{C.GREEN}✓ 当前配置模型已改为 {C.BOLD}{model}{C.RESET}")
+        else:
+            print(f"{C.RED}无当前配置可改。/config add 先添加。{C.RESET}")
+        return cfg
+
+    print(f"{C.YELLOW}未知子命令 {C.BOLD}{sub}{C.RESET}{C.YELLOW}。{C.RESET}"
+          f"{C.GRAY}可用：list / use / add / del / model{C.RESET}")
+    return cfg
+
+
 def repl(cfg: BackendConfig) -> None:
     print(f"{C.BOLD}aish{C.RESET} {C.GRAY}— 命令直接执行，自然语言交给 AI。exit 退出，/help 查看命令。{C.RESET}")
     memory = Memory()   # REPL 常驻进程 → 内存态记忆；exit/Ctrl+D 进程退出即销毁
@@ -597,10 +698,8 @@ def repl(cfg: BackendConfig) -> None:
         # 元命令（/xxx）：aish 自身控制指令，在此分发，绝不进 handle_input/classify。
         # 但真实绝对路径（/bin/ls、/etc/hosts）是合法命令，放行到 handle_input 正常执行。
         if _is_meta_command(s) and not os.path.exists(s.split()[0]):
-            if s == "/config":
-                new = choose_backend(force=True)
-                if new:
-                    cfg = new
+            if s == "/config" or s.startswith("/config "):
+                cfg = _cmd_config(s.split()[1:], cfg)
             elif s == "/clear":
                 memory.clear()
                 print(f"{C.GRAY}记忆已清空。{C.RESET}")

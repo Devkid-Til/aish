@@ -32,49 +32,171 @@ class BackendConfig:
         return f"{self.name}  ·  {model}"
 
 
-def load_saved() -> Optional[BackendConfig]:
-    """读取用户上次保存的选中后端。没有或损坏则返回 None。"""
-    if not CONFIG_FILE.exists():
-        return None
-    try:
-        data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
-        sel = data.get("selected")
-        if not sel:
-            return None
-        cfg = BackendConfig(**sel)
-        # env 引用的敏感/可变字段不落盘，加载时从环境变量实时回填，
-        # 保证 cc-switch 等代理切换 base_url / 端口后仍能跟上。
-        if cfg.source == "env":
-            if cfg.provider == "anthropic":
-                cfg.api_key = os.environ.get("ANTHROPIC_API_KEY", cfg.api_key)
-                cfg.base_url = os.environ.get("ANTHROPIC_BASE_URL", cfg.base_url)
-            elif cfg.provider == "openai_compat" and not cfg.api_key:
-                cfg.api_key = os.environ.get("OPENAI_API_KEY", cfg.api_key)
-        return cfg
-    except (json.JSONDecodeError, TypeError, OSError):
-        return None
-
-
-def save_selected(cfg: BackendConfig, persist_key: bool) -> Path:
-    """保存选中的后端。
-
-    persist_key=False 时（如 key 来自环境变量），不写 api_key 字段，
-    避免把敏感信息落盘；加载时再按 provider 从环境变量回填。
-    """
+def _write_store(store: dict) -> Path:
+    """把整个多配置 store 落盘（0600）。store 形如 {current, backends:{...}}。"""
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    to_store = asdict(cfg)
-    if not persist_key:
-        to_store["api_key"] = ""
     CONFIG_FILE.write_text(
-        json.dumps({"selected": to_store}, ensure_ascii=False, indent=2),
+        json.dumps(store, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
-    # 尽量收紧权限
     try:
         os.chmod(CONFIG_FILE, 0o600)
     except OSError:
         pass
     return CONFIG_FILE
+
+
+def _read_store() -> Optional[dict]:
+    """读原始 store；损坏返回 None。旧格式（只有 selected）返回 {"_legacy": cfg_dict} 标记。"""
+    if not CONFIG_FILE.exists():
+        return None
+    try:
+        data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    if "backends" in data:
+        return data
+    if "selected" in data and data["selected"]:
+        return {"_legacy": data["selected"]}   # 旧格式标记，由调用方迁移
+    return None
+
+
+def _cfg_to_store_dict(cfg: BackendConfig, persist_key: bool) -> dict:
+    """序列化一个配置；persist_key=False 时 api_key 落盘为空（env 来源语义）。"""
+    d = asdict(cfg)
+    if not persist_key:
+        d["api_key"] = ""
+    return d
+
+
+def _refill_from_env(cfg: BackendConfig) -> BackendConfig:
+    """env 引用的敏感/可变字段从环境变量实时回填（cc-switch 切换 base_url/端口后能跟上）。"""
+    if cfg.source == "env":
+        if cfg.provider == "anthropic":
+            cfg.api_key = os.environ.get("ANTHROPIC_API_KEY", cfg.api_key)
+            cfg.base_url = os.environ.get("ANTHROPIC_BASE_URL", cfg.base_url)
+        elif cfg.provider == "openai_compat" and not cfg.api_key:
+            cfg.api_key = os.environ.get("OPENAI_API_KEY", cfg.api_key)
+    return cfg
+
+
+def load_saved() -> Optional[BackendConfig]:
+    """读取当前（current）后端配置。旧格式自动迁移为多配置；损坏返回 None。"""
+    store = _read_store()
+    if not store:
+        return None
+    if "_legacy" in store:
+        # 旧格式迁移：selected → backends["default"] + current="default"
+        cfg_dict = store["_legacy"]
+        new_store = {"current": "default", "backends": {"default": cfg_dict}}
+        try:
+            _write_store(new_store)
+        except OSError:
+            pass
+        try:
+            return _refill_from_env(BackendConfig(**cfg_dict))
+        except TypeError:
+            return None
+    current = store.get("current")
+    cfg_dict = store.get("backends", {}).get(current)
+    if not cfg_dict:
+        return None
+    try:
+        return _refill_from_env(BackendConfig(**cfg_dict))
+    except TypeError:
+        return None
+
+
+def list_backends() -> dict:
+    """返回 {名字: BackendConfig}（不含 current 指针；旧格式自动迁移）。"""
+    store = _read_store()
+    if not store:
+        return {}
+    if "_legacy" in store:
+        load_saved()  # 触发迁移
+        store = _read_store() or {}
+    out = {}
+    for key, d in store.get("backends", {}).items():
+        try:
+            out[key] = BackendConfig(**d)
+        except TypeError:
+            continue
+    return out
+
+
+def current_key() -> Optional[str]:
+    """当前配置的名字（current 指针）。无则 None。"""
+    store = _read_store()
+    if not store or "_legacy" in store:
+        return None
+    return store.get("current")
+
+
+def save_backend(key: str, cfg: BackendConfig, persist_key: bool, make_current: bool = True) -> Path:
+    """新增/覆盖一个命名配置。make_current=True 时同时设为当前。key 0600 落盘。"""
+    store = _read_store()
+    if not store or "_legacy" in store:
+        store = {"current": None, "backends": {}}
+    store.setdefault("backends", {})[key] = _cfg_to_store_dict(cfg, persist_key)
+    if make_current:
+        store["current"] = key
+    elif store.get("current") is None:
+        store["current"] = key
+    return _write_store(store)
+
+
+def set_current(key: str) -> bool:
+    """把某个已存配置设为当前。名字不存在返回 False。"""
+    store = _read_store()
+    if not store or "_legacy" in store or key not in store.get("backends", {}):
+        return False
+    store["current"] = key
+    _write_store(store)
+    return True
+
+
+def delete_backend(key: str) -> bool:
+    """删除一个命名配置。不存在返回 False。删的是当前项时 current 置空（下次启动重选）。"""
+    store = _read_store()
+    if not store or "_legacy" in store or key not in store.get("backends", {}):
+        return False
+    del store["backends"][key]
+    if store.get("current") == key:
+        store["current"] = None
+    _write_store(store)
+    return True
+
+
+def update_model(key: str, model: str) -> bool:
+    """修改某个配置的 model 字段并落盘。不存在返回 False。"""
+    store = _read_store()
+    if not store or "_legacy" in store or key not in store.get("backends", {}):
+        return False
+    store["backends"][key]["model"] = model
+    _write_store(store)
+    return True
+
+
+# ---- 兼容旧 API：choose_backend 等仍调 save_selected ----
+
+def save_selected(cfg: BackendConfig, persist_key: bool) -> Path:
+    """保存选中后端（兼容旧调用）。以名字 key 存入多配置并设为当前。"""
+    key = _slugify_key(cfg)
+    return save_backend(key, cfg, persist_key, make_current=True)
+
+
+def _slugify_key(cfg: BackendConfig) -> str:
+    """为旧 save_selected 调用生成一个配置名：provider 名，重名加序号。"""
+    base = cfg.provider or "backend"
+    existing = list_backends()
+    if base not in existing:
+        return base
+    i = 2
+    while f"{base}-{i}" in existing:
+        i += 1
+    return f"{base}-{i}"
 
 
 def clear_saved() -> None:
