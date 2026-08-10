@@ -60,6 +60,44 @@ def _enable_gnu_readline() -> None:
 _enable_gnu_readline()
 
 
+def _capture_line_buffer() -> str:
+    """读取当前 readline 输入行内容（Ctrl+C 时还剩什么）。读不到（libedit/无 readline）返回 ""。"""
+    try:
+        import readline
+        return readline.get_line_buffer() or ""
+    except Exception:
+        return ""
+
+
+def _prime_next_input(text: str) -> None:
+    """让下一次 input() 预填 text：借 readline 的 pre_input_hook 一次性插入文本并重绘。
+
+    钩子只生效一次（用后即摘），不污染后续输入。仅在 GNU readline 下有效
+    （libedit 无 pre_input_hook/insert_text，静默跳过）。失败不报错，退化为不恢复。
+    """
+    if not text:
+        return
+    try:
+        import readline
+    except ImportError:
+        return
+    def _hook() -> None:
+        try:
+            readline.insert_text(text)
+            readline.redisplay()
+        except Exception:
+            pass
+        finally:
+            try:
+                readline.set_pre_input_hook(None)   # 一次性：用后即摘
+            except Exception:
+                pass
+    try:
+        readline.set_pre_input_hook(_hook)
+    except Exception:
+        pass
+
+
 def repl(cfg: BackendConfig) -> None:
     print(f"{C.BOLD}aish{C.RESET} {C.GRAY}— 命令直接执行，自然语言交给 AI。exit 退出，/help 查看命令。{C.RESET}")
     memory = Memory()   # REPL 常驻进程 → 内存态记忆；exit/Ctrl+D 进程退出即销毁
@@ -67,8 +105,12 @@ def repl(cfg: BackendConfig) -> None:
         try:
             line = input(f"{C.GREEN}aish>{C.RESET} ")
         except KeyboardInterrupt:
-            # Ctrl+C：清掉当前行，回到新提示符（像 shell 一样），不退出 REPL
+            # Ctrl+C：取消当前行、回到新提示符（不退出 REPL），但把刚才敲到一半的
+            # 内容恢复到新提示符上可继续编辑——不像「已取消」那样把输入清空。
+            partial = _capture_line_buffer()
             print()
+            if partial.strip():
+                _prime_next_input(partial)
             continue
         except EOFError:
             # Ctrl+D：退出
