@@ -227,10 +227,16 @@ class Interpretation:
 def parse_interpretation(raw: str) -> Interpretation:
     """解析 AI 返回的 LOOK:/CMD:/ANSWER: 前缀。纯函数，便于测试。
 
-    容错：模型没按格式输出时——首词是可执行命令则当命令，否则当回答。
+    容错：模型常在动作前加一两句解释再换行给 LOOK:/CMD:（如「让我看看…\nLOOK: cat x」）。
+    只在开头认前缀会把这种整段误判成 answer 打印出来、loop 断掉。因此：
+      1) 开头即前缀 → 直接解析（最快路径）；
+      2) 否则逐行扫描，取第一行以 LOOK:/CMD: 开头的作为动作（其前的解释行丢弃）；
+      3) ANSWER: 只认开头——回答本就是要保留全文的，不逐行找；
+      4) 都没有 → 首词是可执行命令则当命令，否则当回答。
     """
     text = (raw or "").strip()
-    # 标准前缀（LOOK/CMD 是命令要清理；ANSWER 是自然语言保持原文）
+
+    # 1) 开头即标准前缀
     for prefix, kind in (("LOOK:", "look"), ("CMD:", "command"), ("ANSWER:", "answer")):
         if text.upper().startswith(prefix):
             body = text[len(prefix):].strip()
@@ -238,7 +244,16 @@ def parse_interpretation(raw: str) -> Interpretation:
                 body = _clean_command(body)
             return Interpretation(kind, body)
 
-    # 无前缀的兜底：清理后首词是真实命令 → 命令；否则 → 回答
+    # 2) 解释在前、动作在后：逐行找 LOOK:/CMD:（ANSWER: 不在此列，见 docstring）
+    for line in text.splitlines():
+        s = line.strip()
+        for prefix, kind in (("LOOK:", "look"), ("CMD:", "command")):
+            if s.upper().startswith(prefix):
+                body = _clean_command(s[len(prefix):].strip())
+                if body:                    # 空动作行跳过，继续找
+                    return Interpretation(kind, body)
+
+    # 3) 兜底：清理后首词是真实命令 → 命令；否则 → 回答
     cleaned = _clean_command(text)
     first = cleaned.split()[0] if cleaned.split() else ""
     if first and shutil.which(first):
