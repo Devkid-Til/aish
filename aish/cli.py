@@ -248,6 +248,35 @@ def _handle_unknown_meta(text: str) -> None:
     print(f"{C.GRAY}输入 /help 查看可用命令；若你想执行的是 shell 命令，请不要以 / 开头。{C.RESET}")
 
 
+def _dispatch_meta(text: str, cfg: BackendConfig,
+                   memory: Memory | None = None) -> tuple[bool, BackendConfig]:
+    """统一的元命令分发器（repl 与 handle_input 共用，行为一致）。
+
+    返回 (是否已处理, 处理后的 cfg)：
+      - 不是元命令 / 是真实绝对路径 → (False, cfg)，调用方继续走正常流程。
+      - 已知元命令（/config /status /clear /help）→ 处理后 (True, 可能重绑的 cfg)。
+      - 未知 /xxx → 提示后 (True, cfg)，绝不直通 shell。
+    keymap 等将来的「输入改写」应挂在本函数之前的查表替换，一处接入、两处生效。
+    """
+    s = text.strip()
+    first = s.split()[0] if s else ""
+    if not _is_meta_command(s) or os.path.exists(first):
+        return False, cfg                      # 非元命令 / 真实路径：放行
+    if first == "/config" or s.startswith("/config "):
+        return True, _cmd_config(s.split()[1:], cfg)
+    if first == "/status":
+        _cmd_status(cfg, memory)
+    elif first == "/clear":
+        if memory is not None:
+            memory.clear()
+        print(f"{C.GRAY}记忆已清空。{C.RESET}")
+    elif first == "/help":
+        _print_meta_help()
+    else:
+        _handle_unknown_meta(s)
+    return True, cfg
+
+
 # ---------- 核心处理 ----------
 
 def _offer_install(cmd_name: str, rerun: str) -> str:
@@ -378,22 +407,9 @@ def handle_input(user_input: str, cfg: BackendConfig,
     if not text:
         return
 
-    # /xxx 元命令：已知者在此处理（覆盖单条模式 aish /config list 等）；未知者拦截，
-    # 绝不直通 shell。真实绝对路径（/bin/ls、/etc/hosts）是合法命令，放行给 classify。
-    first = text.split()[0]
-    if _is_meta_command(text) and not os.path.exists(first):
-        if first == "/config" or text.startswith("/config "):
-            _cmd_config(text.split()[1:], cfg)   # 单条模式下 use 仅落盘，重绑意义有限
-        elif first == "/status":
-            _cmd_status(cfg, memory)
-        elif first == "/clear":
-            if memory is not None:
-                memory.clear()
-            print(f"{C.GRAY}记忆已清空。{C.RESET}")
-        elif first == "/help":
-            _print_meta_help()
-        else:
-            _handle_unknown_meta(text)
+    # 元命令统一分发（与 repl 同一套）：已处理则收尾，否则继续走正常路由。
+    handled, _ = _dispatch_meta(text, cfg, memory)
+    if handled:
         return
 
     route = classify(text)
@@ -704,20 +720,9 @@ def repl(cfg: BackendConfig) -> None:
         if s in ("exit", "quit"):
             print(f"{C.GRAY}再见 👋{C.RESET}")
             break
-        # 元命令（/xxx）：aish 自身控制指令，在此分发，绝不进 handle_input/classify。
-        # 但真实绝对路径（/bin/ls、/etc/hosts）是合法命令，放行到 handle_input 正常执行。
-        if _is_meta_command(s) and not os.path.exists(s.split()[0]):
-            if s == "/config" or s.startswith("/config "):
-                cfg = _cmd_config(s.split()[1:], cfg)
-            elif s == "/clear":
-                memory.clear()
-                print(f"{C.GRAY}记忆已清空。{C.RESET}")
-            elif s == "/status":
-                _cmd_status(cfg, memory)
-            elif s == "/help":
-                _print_meta_help()
-            else:
-                _handle_unknown_meta(s)   # 未知 /xxx：提示，不直通 shell
+        # 元命令统一分发（与 handle_input 同一套）：已处理则 continue 并取用可能重绑的 cfg。
+        handled, cfg = _dispatch_meta(s, cfg, memory)
+        if handled:
             continue
         handle_input(line, cfg, memory)
 
