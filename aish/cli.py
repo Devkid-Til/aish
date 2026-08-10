@@ -25,6 +25,29 @@ from .executor import (
 )
 
 
+def _enable_gnu_readline() -> None:
+    """优先启用 GNU readline（gnureadline 包），修复中文/宽字符的退格删除。
+
+    背景：input() 的行编辑能力取决于底层 readline 库。macOS 上 Python 默认链
+    libedit，它按字节而非显示宽度处理字符——中文（占 2 列）退格时删不干净、
+    光标错位、残留半个字。GNU readline 按显示宽度正确处理。
+
+    注意：光 `import gnureadline` 不会生效——它不会自动替换内置 readline，
+    input() 仍走 libedit。必须把它注入 sys.modules['readline']，内置 input()
+    才会改用它。没装 gnureadline 则退回 libedit 现状（不报错）。
+    """
+    try:
+        import gnureadline
+        sys.modules["readline"] = gnureadline
+    except ImportError:
+        pass
+
+
+# 模块导入时即尝试启用 GNU readline：让 REPL 的 input() 与 executor 的 _ask()
+# 都能正确编辑中文/宽字符（libedit 按字节算宽度，中文退格删不干净）。
+_enable_gnu_readline()
+
+
 class C:
     BLUE = "\033[94m"; GREEN = "\033[92m"; YELLOW = "\033[93m"
     RED = "\033[91m"; GRAY = "\033[90m"; BOLD = "\033[1m"; RESET = "\033[0m"

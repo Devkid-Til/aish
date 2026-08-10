@@ -13,7 +13,12 @@ authors = [{ name = "herrshi" }]
 keywords = ["ai", "shell", "terminal", "llm", "natural-language", "cli"]
 
 # MVP 零第三方依赖：LLM 调用用标准库 urllib，后续可加 openai/rich 等
-dependencies = []
+dependencies = [
+    # macOS 上 Python 默认链 libedit，中文/宽字符退格删不干净（按字节算宽度）。
+    # gnureadline 是 GNU readline 绑定，装上即让 input() 按显示宽度正确编辑中文。
+    # 仅 macOS 需要；Linux 默认就是 GNU readline，无需此包。
+    "gnureadline; sys_platform == 'darwin'",
+]
 
 [project.optional-dependencies]
 # 开发/测试依赖：pipx install -e ".[dev]"
