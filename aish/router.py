@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 from enum import Enum
@@ -23,13 +24,16 @@ class Route(Enum):
     NOT_INSTALLED = "not_installed"  # 首词是合法命令形状但未安装 → 安装引导
 
 
-# 常见 shell 内建/符号开头，基本可断定是命令
+# 常见 shell 内建/符号开头，基本可断定是命令。
+# 注意：不含裸 "/"——它会把 /status、/foo 这类「aish 元命令形状」误判成绝对路径
+# 直通执行（brew install /status 之荒谬）。真实绝对路径 /usr/bin/ls 由规则 0 的
+# shutil.which 独立直通（见 classify），不依赖此前缀。保留 "./"（相对路径）与 "~"。
 _COMMAND_PREFIXES = (
     "cd ", "ls", "pwd", "echo ", "cat ", "grep ", "find ", "rm ", "cp ",
     "mv ", "mkdir ", "touch ", "chmod ", "chown ", "sudo ", "git ", "npm ",
     "pip ", "python", "curl ", "wget ", "tar ", "zip ", "unzip ", "ps ",
     "kill ", "top", "df ", "du ", "head ", "tail ", "awk ", "sed ", "export ",
-    "source ", ".", "./", "/", "~", "|", ">", "<", "$(",
+    "source ", ".", "./", "~", "|", ">", "<", "$(",
 )
 
 # 纯赋值 / 变量引用，是命令
@@ -96,6 +100,14 @@ def classify(text: str) -> Route:
     elif first_token in _SHELL_BUILTINS:            # shell 内建（which 查不到）
         if not _is_question_about(rest):
             return Route.COMMAND
+    elif first_token.startswith("/"):
+        # 绝对路径：仅当首 token 真实存在（是个可执行/文件路径）才算命令直通。
+        # 不能凭「以 / 开头」就直通——/status、/foo 这类 aish 元命令形状会被误判成
+        # 路径执行（brew install /status 之荒谬）。用 os.path.exists 而非 which：
+        # which 对含斜杠路径要求可执行且受沙箱限制，真路径也查不到。
+        if os.path.exists(first_token) and not _is_question_about(rest):
+            return Route.COMMAND
+        # 不存在的 /xxx（元命令/未知）：不直通，落到后面（最终 UNKNOWN 交上层处理）
     elif stripped.startswith(_COMMAND_PREFIXES):
         return Route.COMMAND                        # 内建/路径/符号开头
 

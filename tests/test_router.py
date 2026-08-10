@@ -132,3 +132,23 @@ def test_not_installed_requires_commandish_shape(monkeypatch):
     # 即便 is_installable 为 True，多词英文句子也不应被判为未安装命令
     monkeypatch.setattr("aish.executor.is_installable", lambda name: True)
     assert classify("show me large files") == Route.UNKNOWN
+
+
+# ---- 绝对路径 / 元命令形状 ----
+
+def test_real_absolute_path_is_command():
+    # 真实存在的绝对路径（/etc/hosts 在 macOS/Linux 都有）→ 命令直通
+    assert classify("/etc/hosts") == Route.COMMAND
+    assert classify("/etc/hosts extra") == Route.COMMAND
+
+
+def test_meta_command_shape_not_command():
+    # /status、/foo 这类「aish 元命令形状」（不存在的 /xxx）→ 不再误判 COMMAND
+    assert classify("/status") != Route.COMMAND
+    assert classify("/foo") != Route.COMMAND
+    assert classify("/nonexistent-xyz-123") != Route.COMMAND
+
+
+def test_nonexistent_absolute_path_not_command():
+    # 不存在的绝对路径也不直通（已知代价：落 UNKNOWN 交上层）
+    assert classify("/path/to/nonexistent-xyz-123.sh") != Route.COMMAND
