@@ -10,7 +10,7 @@ _execute_checked / _offer_install 等）来替换外部交互，无需联网、�
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import List, Optional
 
 from .config import BackendConfig, load_readonly_whitelist
 from .executor import (
@@ -19,7 +19,7 @@ from .executor import (
     _ask,
 )
 from .llm import interpret, LLMError, Interpretation, _EPHEMERAL_CONTEXT
-from .memory import Memory, Turn
+from .memory import Memory
 from .meta import _dispatch_meta
 from .router import classify, Route
 from .ui import C
@@ -153,12 +153,25 @@ def _is_safe_look(command: str) -> bool:
     return assess_risk(cmd) == Risk.SAFE
 
 
+# ---- 记忆落点：统一走 recorder（语义化动词），细节（Turn/looks/offload）封装在那 ----
+# 兼容旧路径：aish.agent._record_turn / _finalize_command_turn / _LOOK_SUMMARY_MAX
+# 仍可用（测试与外部脚本可能按旧名引用），只是转发到 recorder。
+from . import recorder as _rec
+
+
+def _record_turn(memory: Optional[Memory], user_text: str, ai_response: str,
+                 kind: str, looked: List[tuple]) -> None:
+    """统一的一轮落记忆入口（兼容包装）。kind 仅 answer 用；command 请走 _finalize。"""
+    _rec.record_answer(memory, user_text, ai_response, looked)
+
+
 def _finalize_command_turn(memory: Memory, user_text: str, command: str,
-                           code: int, out: str) -> None:
-    """把一次「命令执行」闭环记进记忆（供 agentic loop 的 LOOK/CMD 共用）。"""
-    t = Turn(user_text=user_text, ai_response=f"CMD: {command}", kind="command")
-    memory.record_execution(t, command, code, out)
-    memory.add(t)
+                           code: int, out: str, looked: Optional[List[tuple]] = None) -> None:
+    """把一次「命令执行」闭环记进记忆（兼容包装，转发 recorder.record_command）。"""
+    _rec.record_command(memory, user_text, command, code, out, looked)
+
+
+_LOOK_SUMMARY_MAX = _rec.LOOK_SUMMARY_MAX
 
 
 def handle_input(user_input: str, cfg: BackendConfig,
@@ -177,13 +190,7 @@ def handle_input(user_input: str, cfg: BackendConfig,
     if route == Route.COMMAND:
         # 用户自己敲的命令直接执行；同时记进记忆（系统状态变了，AI 后续该知道）
         code, out = _execute_checked(text, cfg)
-        if memory is not None:
-            # ai_response 带上命令实体（而非空占位「（执行用户命令）」）：保证
-            # user/assistant 角色交替的同时，让 assistant 环节出现该命令实体，
-            # 供后续「这个/刚才那条」指代回它。空占位会切断因果、丢失指代。
-            t = Turn(user_text=text, ai_response=f"执行了命令 `{text}`", kind="command")
-            memory.record_execution(t, text, code, out)
-            memory.add(t)
+        _rec.record_user_command(memory, text, code, out)
         return
 
     # 首词是没装的命令：跳过 AI，直接给安装引导。
@@ -192,13 +199,7 @@ def handle_input(user_input: str, cfg: BackendConfig,
     if route == Route.NOT_INSTALLED:
         cmd_name = text.split()[0]
         note = _offer_install(cmd_name, rerun=text)
-        if memory is not None:
-            # 引导结果直接并进 assistant 回应：answer 轮的 output 不会被 to_messages
-            # 渲染（只有 command 轮渲染执行结果），所以放进 ai_response 才能让 AI 看到。
-            resp = f"命令 `{cmd_name}` 未安装。"
-            if note:
-                resp += f"\n{note}"
-            memory.add(Turn(user_text=text, ai_response=resp, kind="answer"))
+        _rec.record_not_installed(memory, text, cmd_name, note)
         return
 
     # 仅命令模式：自然语言功能降级，给出友好提示
@@ -218,6 +219,7 @@ def handle_input(user_input: str, cfg: BackendConfig,
     looks_used = 0                   # 已自主执行的只读命令数
     actions_used = 0                 # 自主动作总数（LOOK+CMD 合计），防失控死循环
     executed_cmds = set()            # 本轮 loop 已执行过的命令，用于防空转提示
+    looked: List[tuple] = []         # 本轮 AI 自主探查结果 [(cmd, out), ...]，落记忆用
 
     while True:
         # 失控刹车：自主动作总数到顶 → 强制收尾，不再给 AI 继续执行的机会。
@@ -232,7 +234,7 @@ def handle_input(user_input: str, cfg: BackendConfig,
                 final = interpret(text, cfg, history=history)
                 print(final.text or f"{C.RED}❌ AI 没能给出结论。{C.RESET}")
                 if memory is not None and final.text:
-                    memory.add(Turn(user_text=text, ai_response=final.text, kind="answer"))
+                    _record_turn(memory, text, final.text, "answer", looked)
             except (LLMError, KeyboardInterrupt):
                 print(f"\n{C.GRAY}已达动作上限，停止。{C.RESET}")
             print(f"{C.GRAY}（已自主执行 {actions_used} 个动作。想继续，输入「继续」。）{C.RESET}")
@@ -253,7 +255,7 @@ def handle_input(user_input: str, cfg: BackendConfig,
             if result.text:
                 print(result.text)
                 if memory is not None:
-                    memory.add(Turn(user_text=text, ai_response=result.text, kind="answer"))
+                    _record_turn(memory, text, result.text, "answer", looked)
             else:
                 print(f"{C.RED}❌ AI 没有给出回应，换个说法试试。{C.RESET}")
             return
@@ -269,6 +271,7 @@ def handle_input(user_input: str, cfg: BackendConfig,
                 actions_used += 1
                 print(f"{C.GRAY}👀 AI 自动查看:{C.RESET} {C.BOLD}{look_cmd}{C.RESET}")
                 code, out = run_captured(look_cmd)
+                looked.append((look_cmd, out))   # 收集进本轮记忆（跨轮可见的关键）
                 # 探查结果回喂 AI（带时间戳），进临时历史，继续 loop
                 fb = f"[查看结果] 命令 `{look_cmd}`，退出码 {code}，执行于 {_now()}。\n输出：\n{out or '（无输出）'}"
                 history.append({"role": "assistant", "content": f"LOOK: {look_cmd}"})
@@ -290,7 +293,7 @@ def handle_input(user_input: str, cfg: BackendConfig,
                 print(final.text or f"{C.RED}❌ AI 没能给出结论。{C.RESET}")
                 print(f"{C.GRAY}（我已探查 {looks_used} 轮。想让我继续深入，输入「继续」。）{C.RESET}")
                 if memory is not None:
-                    memory.add(Turn(user_text=text, ai_response=final.text, kind="answer"))
+                    _record_turn(memory, text, final.text, "answer", looked)
                 return
             # 不在白名单/非 SAFE：降级为 CMD，走下面的确认流程
             result = Interpretation("command", look_cmd)
@@ -315,7 +318,7 @@ def handle_input(user_input: str, cfg: BackendConfig,
             executed_cmds.add(command)
             code, out = _execute_checked(command, cfg)
             if memory is not None:
-                _finalize_command_turn(memory, text, command, code, out)
+                _finalize_command_turn(memory, text, command, code, out, looked)
             # 命令执行完，把结果也回喂临时历史，让 AI 可基于结果再说（连贯性）
             history.append({"role": "assistant", "content": f"CMD: {command}"})
             note = ""
@@ -335,7 +338,6 @@ def handle_input(user_input: str, cfg: BackendConfig,
         else:
             print(f"{C.GRAY}已取消。{C.RESET}")
             if memory is not None:
-                memory.add(Turn(user_text=text,
-                                ai_response=f"CMD: {command}（用户取消未执行）",
-                                kind="answer"))
+                _record_turn(memory, text, f"CMD: {command}（用户取消未执行）",
+                             "answer", looked)
             return

@@ -57,6 +57,7 @@ class Turn:
     full_output: str = ""          # 本地完整版（offload 用）；≤上限时与 output 相同
     output_offloaded: bool = False  # 是否发生了 offload（完整版 > 发给 LLM 版）
     timestamp: str = ""            # 命令执行时间 "YYYY-MM-DD HH:MM:SS"，仅操作轮有
+    looks: List[str] = field(default_factory=list)  # 本轮 AI 自主探查结果（跨轮可见）
 
     @property
     def failed(self) -> bool:
@@ -68,6 +69,7 @@ class Turn:
         return (
             len(self.user_text) + len(self.ai_response)
             + len(self.command) + len(self.output)
+            + sum(len(x) for x in self.looks)
         )
 
 
@@ -220,6 +222,10 @@ class Memory:
                 msgs.append({"role": "user", "content": t.user_text})
             if t.ai_response:
                 msgs.append({"role": "assistant", "content": t.ai_response})
+            # 本轮 AI 自主探查（LOOK）的结果：以 assistant 角色回放，跨轮可见——
+            # 否则纯探查轮（只看不操作）查到的路径/状态不落记忆，下一轮指代就断。
+            if t.looks:
+                msgs.append({"role": "assistant", "content": "\n".join(t.looks)})
             if t.kind == "command" and t.command:
                 result = f"[执行结果] 命令 `{t.command}`，退出码 {t.exit_code}。"
                 if t.timestamp:

@@ -153,6 +153,69 @@ def test_loop_stops_at_max_looks(cfg_tmp, monkeypatch):
     assert calls["n"] == ag.MAX_LOOK_ROUNDS + 1
 
 
+# ---- 跨轮 LOOK 可见性：纯探查轮的结果必须落记忆，否则下一轮指代断裂 ----
+
+def test_look_results_persist_across_turns(cfg_tmp, monkeypatch):
+    """轮1 LOOK pwd 后 ANSWER 反问 → pwd 结果应进 memory，下一轮 history 能看到。
+
+    回归：此前 LOOK 结果只进当轮临时 history、不落 memory。轮2 重建 history 时
+    查无 pwd 结果，AI 把自己刚查过的路径忘光、重复反问「哪个仓库」。
+    """
+    _, ag, _, _ = cfg_tmp
+    from aish.llm import Interpretation
+    monkeypatch.setattr(ag, "interpret", _mk_interp([
+        Interpretation("look", "pwd"),
+        Interpretation("answer", "请问要备份哪个仓库？"),
+    ]))
+    monkeypatch.setattr(ag, "run_captured", lambda cmd: (0, "/Users/x/proj/aish"))
+    monkeypatch.setattr(ag, "confirm", lambda *a, **k: True)
+
+    mem = Memory()
+    ag.handle_input("帮我备份当前的项目", _FakeCfg(), mem)
+
+    # 轮1 那轮应带 looks（pwd 结果）
+    assert mem.turns[-1].looks, "纯探查轮的 LOOK 结果没落记忆"
+    joined = "\n".join(m["content"] for m in mem.to_messages())
+    assert "pwd" in joined and "/Users/x/proj/aish" in joined
+
+
+def test_look_summary_capped(cfg_tmp, monkeypatch):
+    """超大 LOOK 输出落记忆时按上限截断，防记忆/账单膨胀。"""
+    _, ag, _, _ = cfg_tmp
+    from aish.llm import Interpretation
+    big = "x" * 5000
+    monkeypatch.setattr(ag, "interpret", _mk_interp([
+        Interpretation("look", "ls"),
+        Interpretation("answer", "看完了"),
+    ]))
+    monkeypatch.setattr(ag, "run_captured", lambda cmd: (0, big))
+
+    mem = Memory()
+    ag.handle_input("看看", _FakeCfg(), mem)
+    looks = mem.turns[-1].looks
+    assert looks and len(looks[0]) <= ag._LOOK_SUMMARY_MAX + 40  # 前缀 + 截断上限
+
+
+def test_command_turn_carries_prior_looks(cfg_tmp, monkeypatch):
+    """先 LOOK 再 CMD 的一轮：执行轮的记忆里也应带此前的探查结果（完整因果）。"""
+    _, ag, _, _ = cfg_tmp
+    from aish.llm import Interpretation
+    monkeypatch.setattr(ag, "interpret", _mk_interp([
+        Interpretation("look", "pwd"),
+        Interpretation("command", "tar czf /tmp/bak.tgz ."),
+        Interpretation("answer", "备份完成"),   # CMD 执行后 loop 会再调一次收尾
+    ]))
+    monkeypatch.setattr(ag, "run_captured", lambda cmd: (0, "/Users/x/proj"))
+    monkeypatch.setattr(ag, "confirm", lambda *a, **k: True)
+    monkeypatch.setattr(ag, "missing_command", lambda code, out: None)
+
+    mem = Memory()
+    ag.handle_input("备份这个目录", _FakeCfg(), mem)
+    cmd_turn = [t for t in mem.turns if t.kind == "command"][-1]
+    assert cmd_turn.looks and "pwd" in cmd_turn.looks[0]
+
+
+
 # ---- 失败诊断的 ? 触发（含全角问号兼容）----
 
 def _run_failed_and_answer(ag, monkeypatch, answer):
