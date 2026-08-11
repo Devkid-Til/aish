@@ -105,3 +105,24 @@ def test_path_completions_dir_slash_file_space(tmp_path, monkeypatch):
     comps = comp._path_completions("some")
     assert any(c == "somedir/" for c in comps)
     assert any(c == "somefile.txt " for c in comps)
+
+
+def test_path_completions_root_no_double_slash():
+    """根路径补全不应出现 //：/u 补出 /usr 而非 //usr（dirname 是 / 时不重复加分隔符）。
+
+    回归：disp_dir 原为 dirname + os.sep，dirname="/" 时拼成 "//"，导致 //usr。
+    """
+    comps = comp._path_completions("/us")
+    assert comps, "应能补出 /usr 等"
+    assert all(not c.startswith("//") for c in comps)
+    assert any(c.startswith("/us") for c in comps)
+
+
+def test_path_completions_trailing_slash_dir(tmp_path, monkeypatch):
+    """已带尾斜杠的目录前缀（如 sub/）：不重复加 /，补出其内条目。"""
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "inner.txt").write_text("x")
+    monkeypatch.chdir(tmp_path)
+    comps = comp._path_completions("sub/in")
+    assert any(c == "sub/inner.txt " for c in comps)
+    assert all("//" not in c for c in comps)

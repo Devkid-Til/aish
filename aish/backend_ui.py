@@ -31,7 +31,7 @@ def _interactive_add_inner() -> Optional[BackendConfig]:
     print("  2) OpenAI 兼容     （自定义 base_url）")
     print("  3) Anthropic")
     print("  4) Ollama 本地     （离线、无需 Key）")
-    choice = input("选择类型 [1-4]: ").strip()
+    choice = _ask("选择类型 [1-4]: ") or ""
 
     if choice == "1":
         key = getpass.getpass("DeepSeek API Key (sk-...): ").strip()
@@ -40,8 +40,8 @@ def _interactive_add_inner() -> Optional[BackendConfig]:
         return BackendConfig("DeepSeek", "openai_compat", key,
                              "https://api.deepseek.com", "deepseek-chat", "manual")
     if choice == "2":
-        base = input("base_url (如 https://api.openai.com): ").strip()
-        model = input("model (如 gpt-4o-mini): ").strip()
+        base = _ask("base_url (如 https://api.openai.com): ") or ""
+        model = _ask("model (如 gpt-4o-mini): ") or ""
         key = getpass.getpass("API Key: ").strip()
         if not (base and key):
             return None
@@ -54,8 +54,8 @@ def _interactive_add_inner() -> Optional[BackendConfig]:
         return BackendConfig("Anthropic", "anthropic", key,
                              "https://api.anthropic.com", "claude-haiku-4-5-20251001", "manual")
     if choice == "4":
-        base = input("Ollama 地址 [http://localhost:11434]: ").strip() or "http://localhost:11434"
-        model = input("模型名 [qwen2.5:3b]: ").strip() or "qwen2.5:3b"
+        base = _ask("Ollama 地址 [http://localhost:11434]: ") or "http://localhost:11434"
+        model = _ask("模型名 [qwen2.5:3b]: ") or "qwen2.5:3b"
         return BackendConfig("Ollama 本地", "ollama", "", base, model, "manual")
 
     print(f"{C.RED}无效选择。{C.RESET}")

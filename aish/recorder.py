@@ -55,15 +55,19 @@ def record_command(memory: Optional[Memory], user_text: str, command: str,
 
 
 def record_user_command(memory: Optional[Memory], user_text: str,
-                        exit_code: int, output: str) -> None:
+                        exit_code: int, output: str,
+                        fullscreen: bool = False) -> None:
     """记一轮「用户自己敲的命令直通执行」。
 
     ai_response 带上命令实体（而非空占位）：保证 user/assistant 角色交替的同时，
     让 assistant 环节出现该命令实体，供后续「这个/刚才那条」指代回它。
+    fullscreen=True 表示全屏/交互直通执行——输出画在终端上无文本可捕获，
+    to_messages 据此说「全屏交互执行」而非误导性的「无输出」。
     """
     if memory is None:
         return
-    t = Turn(user_text=user_text, ai_response=f"执行了命令 `{user_text}`", kind="command")
+    t = Turn(user_text=user_text, ai_response=f"执行了命令 `{user_text}`", kind="command",
+             fullscreen=fullscreen)
     memory.record_execution(t, user_text, exit_code, output)
     memory.add(t)
 

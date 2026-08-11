@@ -239,7 +239,9 @@ def handle_input(user_input: str, cfg: BackendConfig,
     if route == Route.COMMAND:
         # 用户自己敲的命令直接执行；同时记进记忆（系统状态变了，AI 后续该知道）
         code, out = _execute_checked(text, cfg)
-        _rec.record_user_command(memory, text, code, out)
+        from .executor import is_fullscreen_command
+        _rec.record_user_command(memory, text, code, out,
+                                 fullscreen=is_fullscreen_command(text))
         return
 
     # 首词是没装的命令：跳过 AI，直接给安装引导。

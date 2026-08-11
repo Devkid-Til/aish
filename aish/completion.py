@@ -1,18 +1,17 @@
-"""Tab 补全模块：让 aish 的输入行像真 shell 一样可补全。
+"""Tab 补全的纯逻辑：命令名 Trie + 路径补全 + 频次排序（与行编辑库无关）。
 
 两类补全：
   1. 行首（命令位）：补**命令名**——来自 $PATH 里的可执行文件 + shell 内建命令。
      数据结构用**前缀树（Trie）**：补全每次按键都触发，Trie 的前缀查找是 O(L)
      （L=已输前缀长度），与命令总数无关——这是命令补全的最优结构（用户点名）。
-  2. 非行首（参数位）：补**文件/目录路径**——文件名首词 + readline 默认文件名补全，
-     目录结尾补 /，文件结尾补空格。
+  2. 非行首（参数位）：补**文件/目录路径**——目录结尾补 /，文件结尾补空格。
 
 性能考量：$PATH 命令列表（Trie）构建一次后**缓存**（模块级），不每次按键重扫
-磁盘；路径补全只列当前目录一层（os.listdir），不递归。后台首次构建放懒触发——
-第一次按 Tab 才扫 PATH，避免拖慢 REPL 启动。
+磁盘；路径补全只列当前目录一层（os.listdir），不递归。首次按 Tab 懒触发构建。
 
-接入方式：cli 在启用 readline 后调 install_completion()，注册自定义 completer。
-只在使用 GNU readline 时生效（libedit 补全接口不同，静默跳过）。
+接入方式：本模块只做「怎么算候选」的纯逻辑，不碰行编辑库。由 input 模块的
+AishCompleter（prompt_toolkit）包装这些函数注册成补全器。频次数据源是
+input 模块的 prompt_toolkit 历史（InMemoryHistory），不再是 readline。
 """
 
 from __future__ import annotations
@@ -63,6 +62,50 @@ class _Trie:
 
 
 _trie: Optional[_Trie] = None          # 命令名 Trie（懒构建 + 缓存）
+_freq_cache: Optional[Dict[str, int]] = None   # 命令频次（懒统计 + 缓存）
+
+
+def _command_frequencies() -> Dict[str, int]:
+    """统计本进程命令历史里各「命令名」的执行频次（用于补全高频优先）。
+
+    来源：input 模块的 prompt_toolkit in-memory 历史（REPL 里已执行过的命令）。
+    只取每条的首词（命令名），忽略参数。懒统计 + 缓存；每轮输入后由 bump_freq
+    增量更新，避免每次补全重扫历史。
+    """
+    global _freq_cache
+    if _freq_cache is not None:
+        return _freq_cache
+    freq: Dict[str, int] = {}
+    try:
+        from .input import history_strings
+        for item in history_strings():
+            item = (item or "").strip()
+            first = item.split(None, 1)[0] if item else ""
+            if first:
+                freq[first] = freq.get(first, 0) + 1
+    except Exception:
+        pass
+    _freq_cache = freq
+    return freq
+
+
+def bump_freq(command: str) -> None:
+    """一条命令执行后，手动累加其频次（避免每次补全都重扫历史）。
+
+    由 repl 在命令执行后调用。_freq_cache 为 None（尚未统计）时跳过——
+    下次 _command_frequencies 全量统计会覆盖。
+    """
+    if _freq_cache is None:
+        return
+    first = command.strip().split(None, 1)[0] if command.strip() else ""
+    if first:
+        _freq_cache[first] = _freq_cache.get(first, 0) + 1
+
+
+def _sort_by_freq(names: List[str]) -> List[str]:
+    """按执行频次降序排序候选（频次相同保持字典序稳定）。高频命令排前。"""
+    freq = _command_frequencies()
+    return sorted(names, key=lambda n: (-freq.get(n, 0), n))
 
 
 def _build_trie() -> _Trie:
@@ -97,7 +140,14 @@ def _path_completions(prefix: str) -> List[str]:
     expanded = os.path.expanduser(prefix)
     dirname, partial = os.path.split(expanded)
     search_dir = dirname or "."
-    disp_dir = (dirname + os.sep) if dirname else ""
+    # 展示用目录前缀：dirname 已是 "/"（根）或 ".../"（带尾斜杠）时不再追加 os.sep，
+    # 否则拼成 "//usr" 或 "dir//file"。只在 dirname 非空且不以 / 结尾时补一个 /。
+    if not dirname:
+        disp_dir = ""
+    elif dirname.endswith(os.sep):
+        disp_dir = dirname                      # 根 "/" 或已带尾斜杠：直接用
+    else:
+        disp_dir = dirname + os.sep
     out = []
     try:
         for name in os.listdir(search_dir or "."):
@@ -109,49 +159,3 @@ def _path_completions(prefix: str) -> List[str]:
     except OSError:
         pass
     return sorted(out)
-
-
-def _complete(text: str, state: int) -> Optional[str]:
-    """readline 补全回调：返回第 state 个候选（None 表示没有更多）。
-
-    用 readline 的行缓冲判断光标处是命令位还是参数位，决定补命令还是补路径。
-    """
-    import readline
-    line = readline.get_line_buffer()
-    beg = readline.get_begidx()
-
-    if state == 0:
-        # 计算候选列表并缓存到函数属性（readline 会对同一前缀连调多次 state=0,1,2...）
-        stripped = line[:beg].strip()
-        if " " not in stripped and beg == 0 or (beg > 0 and " " not in line[:beg]):
-            # 命令位：补命令名（Trie）
-            _complete.matches = _build_trie().completions(text)
-            _complete.matches = [m + " " for m in _complete.matches]
-        else:
-            # 参数位：补路径
-            _complete.matches = _path_completions(text)
-    try:
-        return _complete.matches[state]
-    except (IndexError, AttributeError):
-        return None
-
-
-_complete.matches: List[str] = []
-
-
-def install_completion() -> bool:
-    """注册 readline 补全。仅 GNU readline 下有效；成功返回 True。"""
-    try:
-        import readline
-    except ImportError:
-        return False
-    if not hasattr(readline, "set_completer"):
-        return False
-    try:
-        readline.set_completer(_complete)
-        # Tab 触发补全；补全定界符去掉 / 和 ~ 让路径能作为整体被补
-        readline.parse_and_bind("tab: complete")
-        readline.set_completer_delims(" \t\n\"'@$><=;|&{(")
-        return True
-    except Exception:
-        return False

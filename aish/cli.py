@@ -37,88 +37,30 @@ from .meta import (  # noqa: F401
 from .backend_ui import choose_backend, _interactive_add, _command_only_backend  # noqa: F401
 
 
-def _enable_gnu_readline() -> None:
-    """优先启用 GNU readline（gnureadline 包），修复中文/宽字符的退格删除。
-
-    背景：input() 的行编辑能力取决于底层 readline 库。macOS 上 Python 默认链
-    libedit，它按字节而非显示宽度处理字符——中文（占 2 列）退格时删不干净、
-    光标错位、残留半个字。GNU readline 按显示宽度正确处理。
-
-    注意：光 `import gnureadline` 不会生效——它不会自动替换内置 readline，
-    input() 仍走 libedit。必须把它注入 sys.modules['readline']，内置 input()
-    才会改用它。没装 gnureadline 则退回 libedit 现状（不报错）。
-    """
-    try:
-        import gnureadline
-        sys.modules["readline"] = gnureadline
-    except ImportError:
-        pass
-    # 装好 readline（GNU 或退回）后注册 Tab 补全：命令名（Trie）+ 路径。
-    # libedit 无 completer 接口，install_completion 静默返回 False。
-    try:
-        from .completion import install_completion
-        install_completion()
-    except Exception:
-        pass
-
-
-# 模块导入时即尝试启用 GNU readline：让 REPL 的 input() 与 executor 的 _ask()
-# 都能正确编辑中文/宽字符（libedit 按字节算宽度，中文退格删不干净）。
-_enable_gnu_readline()
-
-
-def _capture_line_buffer() -> str:
-    """读取当前 readline 输入行内容（Ctrl+C 时还剩什么）。读不到（libedit/无 readline）返回 ""。"""
-    try:
-        import readline
-        return readline.get_line_buffer() or ""
-    except Exception:
-        return ""
-
-
-def _prime_next_input(text: str) -> None:
-    """让下一次 input() 预填 text：借 readline 的 pre_input_hook 一次性插入文本并重绘。
-
-    钩子只生效一次（用后即摘），不污染后续输入。仅在 GNU readline 下有效
-    （libedit 无 pre_input_hook/insert_text，静默跳过）。失败不报错，退化为不恢复。
-    """
-    if not text:
-        return
-    try:
-        import readline
-    except ImportError:
-        return
-    def _hook() -> None:
-        try:
-            readline.insert_text(text)
-            readline.redisplay()
-        except Exception:
-            pass
-        finally:
-            try:
-                readline.set_pre_input_hook(None)   # 一次性：用后即摘
-            except Exception:
-                pass
-    try:
-        readline.set_pre_input_hook(_hook)
-    except Exception:
-        pass
-
-
 def repl(cfg: BackendConfig) -> None:
     print(f"{C.BOLD}aish{C.RESET} {C.GRAY}— 命令直接执行，自然语言交给 AI。exit 退出，/help 查看命令。{C.RESET}")
     memory = Memory()   # REPL 常驻进程 → 内存态记忆；exit/Ctrl+D 进程退出即销毁
     from .prompt import build_prompt
+    from .input import read_line, read_line_prefill, _get_session
+    prefill = ""        # Ctrl+C 后待恢复的半截输入
     while True:
         try:
-            line = input(build_prompt())
+            if prefill:
+                line = read_line_prefill(build_prompt(), prefill)
+                prefill = ""
+            else:
+                line = read_line(build_prompt())
         except KeyboardInterrupt:
-            # Ctrl+C：取消当前行、回到新提示符（不退出 REPL），但把刚才敲到一半的
-            # 内容恢复到新提示符上可继续编辑——不像「已取消」那样把输入清空。
-            partial = _capture_line_buffer()
+            # Ctrl+C：取消当前行、回到新提示符（不退出 REPL），把刚才敲到一半的
+            # 内容恢复到新提示符上可继续编辑。prompt_toolkit 中断后不 reset
+            # default_buffer，其 .text 仍是中断时的行内容——取出预填到下一轮。
             print()
+            try:
+                partial = _get_session().default_buffer.text
+            except Exception:
+                partial = ""
             if partial.strip():
-                _prime_next_input(partial)
+                prefill = partial
             continue
         except EOFError:
             # Ctrl+D：退出
@@ -128,6 +70,10 @@ def repl(cfg: BackendConfig) -> None:
         if s in ("exit", "quit"):
             print(f"{C.GRAY}再见 👋{C.RESET}")
             break
+        # 命令执行后累加频次（供 Tab 补全高频优先）；元命令/空输入跳过。
+        # prompt_toolkit 历史已自动记录，这里只更新频次缓存避免下次补全重扫。
+        from .completion import bump_freq
+        bump_freq(s)
         # 元命令统一分发（与 handle_input 同一套）：已处理则 continue 并取用可能重绑的 cfg。
         handled, cfg = _dispatch_meta(s, cfg, memory)
         if handled:

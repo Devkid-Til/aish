@@ -57,3 +57,18 @@ def test_prompt_context_returns_shape(tmp_path, monkeypatch):
     assert set(ctx) == {"dir", "branch", "dirty"}
     assert ctx["dir"] == tmp_path.name
     assert ctx["branch"] == "" and ctx["dirty"] is False
+
+
+def test_build_prompt_contains_ansi_colors(monkeypatch):
+    """提示符含 ANSI 颜色码（user@host 绿、目录蓝、❯ 粗体）。
+
+    prompt_toolkit 自算显示宽度，无需 readline 那套 \x01\x02 不可见标记——
+    提示符直接返回带 ANSI 的裸字符串，由 input 模块用 ANSI() 包装渲染。
+    """
+    monkeypatch.setattr(P, "prompt_context",
+                        lambda: {"dir": "aish", "branch": "main", "dirty": False})
+    p = P.build_prompt()
+    assert "\x1b[" in p                       # 有 ANSI 颜色码
+    assert "aish" in p and "main" in p and "❯" in p
+    # 剥掉 ANSI 后是干净的纯文本提示符
+    assert P._strip_ansi(p).endswith("❯ ")

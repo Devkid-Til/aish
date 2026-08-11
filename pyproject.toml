@@ -14,10 +14,9 @@ keywords = ["ai", "shell", "terminal", "llm", "natural-language", "cli"]
 
 # MVP 零第三方依赖：LLM 调用用标准库 urllib，后续可加 openai/rich 等
 dependencies = [
-    # macOS 上 Python 默认链 libedit，中文/宽字符退格删不干净（按字节算宽度）。
-    # gnureadline 是 GNU readline 绑定，装上即让 input() 按显示宽度正确编辑中文。
-    # 仅 macOS 需要；Linux 默认就是 GNU readline，无需此包。
-    "gnureadline; sys_platform == 'darwin'",
+    # 输入层：行编辑/补全/历史/幽灵建议。取代 readline——原生支持幽灵文本、
+    # 按显示宽度处理 CJK（中文退格/光标天然正确，无需 gnureadline）、ANSI 宽度自算。
+    "prompt_toolkit>=3.0",
     # AI 输出的 Markdown 渲染 + 命令输出的折叠/分页展示。
     "rich>=13",
 ]

@@ -66,6 +66,7 @@ class Turn:
     full_output: str = ""          # 本地完整版（offload 用）；≤上限时与 output 相同
     output_offloaded: bool = False  # 是否发生了 offload（完整版 > 发给 LLM 版）
     timestamp: str = ""            # 命令执行时间 "YYYY-MM-DD HH:MM:SS"，仅操作轮有
+    fullscreen: bool = False       # 全屏/交互直通执行（无文本输出可捕获，区别于真空输出）
     looks: List[str] = field(default_factory=list)  # 本轮 AI 自主探查结果（跨轮可见）
     pinned: bool = False           # 高价值标记：滚动时转成一行摘要保留，而非整轮丢弃
 
@@ -278,6 +279,8 @@ class Memory:
                     result += f"执行于 {t.timestamp}。"
                 if t.output:
                     result += f"\n输出：\n{t.output}"
+                elif t.fullscreen:
+                    result += "（全屏交互执行，输出画在终端上，无文本可捕获）"
                 else:
                     result += "（无输出）"
                 msgs.append({"role": "user", "content": result})

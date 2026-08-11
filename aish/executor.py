@@ -20,12 +20,10 @@ def _ask(prompt: str) -> Optional[str]:
 
     返回 None 表示用户中断（取消）；否则返回输入文本（已 strip）。
     中断时不抛栈，只换行，由调用方决定如何收尾。
+    走 input 模块的 ask（prompt_toolkit），不带幽灵建议/补全，干净确认。
     """
-    try:
-        return input(prompt).strip()
-    except (EOFError, KeyboardInterrupt):
-        print()  # 换行，避免提示符粘在输入行
-        return None
+    from .input import ask
+    return ask(prompt)
 
 
 class Risk(Enum):
@@ -58,8 +56,8 @@ _SAFE_COMMANDS = {
 }
 
 # 命令包装器：首词是个"运行别的命令"的壳。对其分级必须剥掉壳、取真实命令重新判。
-# 否则 `env sh`、`xargs rm` 会因壳被判只读而漏过。
-_WRAPPERS = {"env", "xargs", "nice", "stdbuf", "timeout", "nohup", "watch", "time", "command", "exec"}
+# 否则 `env sh`、`xargs rm` 会因壳被判只读而漏过。sudo 同理：sudo vim 的真身是 vim。
+_WRAPPERS = {"env", "xargs", "nice", "stdbuf", "timeout", "nohup", "watch", "time", "command", "exec", "sudo", "doas"}
 
 # 即便首词是只读命令，出现这些元字符/写标志也意味着可能有副作用，
 # 此时绝不能判 SAFE（否则 LOOK 会把 "find . -delete"、"cat x > y"、
@@ -281,6 +279,37 @@ def run_command(command: str) -> int:
         return 130
 
 
+# 全屏/交互式命令：它们接管整个终端（光标定位/清屏/逐键交互），aish 的行式
+# REPL 与捕获管道承载不了——走 pty 会留控制序列残局，Ctrl+C 也难干净退出。
+# 命中即在主进程拦截，提示用户去自己的 shell 跑。
+_FULLSCREEN_COMMANDS = {
+    "top", "htop", "btop", "atop", "glances",       # 进程监控（全屏刷新）
+    "vi", "vim", "nvim", "nano", "emacs", "pico",   # 编辑器
+    "less", "more", "most",                          # 分页器（aish 自己有 /o 分页）
+    "man", "info",                                   # 文档查看（默认走分页器）
+    "ssh", "telnet", "mosh", "sftp", "ftp",          # 交互式远程会话
+    "screen", "tmux",                                # 终端复用器
+    "watch",                                         # 周期性全屏刷新
+    "python", "python3", "node", "irb", "lua",       # 无参时是交互 REPL
+    "mysql", "psql", "sqlite3", "redis-cli", "mongo",  # 数据库交互客户端
+}
+
+
+def is_fullscreen_command(command: str) -> bool:
+    """判断命令是否是全屏/交互式（aish 无法承载，应直通让出终端）。
+
+    剥掉 sudo 等包装器取真实命令再判（sudo vim 的真身是 vim）；python/node 仅
+    无参时算交互 REPL（带脚本参数是一次性跑，不直通）。
+    """
+    tokens = _unwrap(command.strip().split())
+    if not tokens:
+        return False
+    first = tokens[0]
+    if first in ("python", "python3", "node", "irb", "lua"):
+        return len(tokens) == 1                 # 仅无参才是交互 REPL
+    return first in _FULLSCREEN_COMMANDS
+
+
 def run_captured(command: str, display=None, use_tty: bool = True) -> Tuple[int, str]:
     """执行命令并捕获 stdout+stderr，返回 (退出码, 合并输出)。
 
@@ -292,6 +321,13 @@ def run_captured(command: str, display=None, use_tty: bool = True) -> Tuple[int,
     display：可选输出展示回调 display(text)，仅用于**非 TTY 回退路径**
     （pty 路径已实时回显，无需再展示）。AI 探查传折叠展示避免刷屏。
     """
+    # 全屏/交互命令（top/htop/vim/less/ssh…）：走直通，让它像原生 shell 一样独占
+    # 终端运行（接管键盘、全屏重绘），而不是被捕获管道拦下。输出画在屏幕上无可捕获
+    # 文本 → 返回 (退出码, "")，to_messages 自然省略输出段。
+    if use_tty and is_fullscreen_command(command):
+        from .prompt import run_passthrough
+        code = run_passthrough(command)     # 继承真终端，父进程让出控制权
+        return code, ""
     if use_tty:
         try:
             from .prompt import run_captured_tty

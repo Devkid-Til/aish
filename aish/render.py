@@ -10,9 +10,9 @@
 为什么折叠只能这样：终端是字符流，AI 看过的几百行一旦打出就没法「收回折叠」
 （那是网页 DOM 的能力）。能做到的是「先摘要、按需查看全文」——这正是本模块做的。
 
-readline 共存：rich 的分页器/prompt 与 readline 的 input() 各管一摊。进分页器前
+与输入层共存：rich 的分页器/prompt 与输入层（prompt_toolkit）各管一摊。进分页器前
 必须先把终端交还正常模式，否则全屏翻看后 REPL 提示符会花。这里用 rich 的
-Console.pager（其内部用 pydoc.pager，尊重 $PAGER/less），不与 readline 抢控制。
+Console.pager（其内部用 pydoc.pager，尊重 $PAGER/less），不与输入层抢控制。
 """
 
 from __future__ import annotations
