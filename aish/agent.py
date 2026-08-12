@@ -228,6 +228,8 @@ def handle_input(user_input: str, cfg: BackendConfig,
     looks_used = 0                   # 已自主执行的只读命令数
     actions_used = 0                 # 自主动作总数（LOOK+CMD 合计），防失控死循环
     executed_cmds = set()            # 本轮 loop 已执行过的命令，用于防空转提示
+    code_success_seen = False        # 本轮是否已有命令成功执行（退出码 0）——成功后模型
+                                     # 再重复同一条即触发硬刹车收尾
     looked: List[tuple] = []         # 本轮 AI 自主探查结果 [(cmd, out), ...]，落记忆用
 
     while True:
@@ -333,30 +335,44 @@ def handle_input(user_input: str, cfg: BackendConfig,
         print(f"{C.BLUE}💡 建议命令{C.RESET} {tag} {C.BOLD}{command}{C.RESET}")
 
         if confirm(command, risk):
-            actions_used += 1
             repeated = command in executed_cmds      # 本轮 loop 是否已执行过同一条
+            if repeated and code_success_seen:
+                # 硬刹车（兜底，防模型不理 prompt 规则 6/7）：已成功执行过且模型又要
+                # 重复同一条 → 不再问用户、直接代它收尾。这是「ls→ls -l→ls -la 空转」
+                # 的熔断器：模型没收尾欲时，代码强制收尾。
+                print(f"{C.GRAY}（已完成，不再重复执行 `{command}`。）{C.RESET}")
+                if memory is not None:
+                    _record_turn(memory, text, f"CMD: {command}（已完成，自动收尾）",
+                                 "answer", looked)
+                return
+            actions_used += 1
             executed_cmds.add(command)
             code, out = _execute_checked(
                 command, cfg,
                 display=lambda t: render_output(t, command, 0))
             record_last(command, out)
+            if code == 0:
+                code_success_seen = True             # 已有成功执行：再重复同一条将触发硬刹车
             if memory is not None:
                 _finalize_command_turn(memory, text, command, code, out, looked)
-            # 命令执行完，把结果也回喂临时历史，让 AI 可基于结果再说（连贯性）
+            # 命令执行完，把结果回喂临时历史。**默认让它收尾**：成功即要求 ANSWER，
+            # 不再发「继续 LOOK/CMD」的开放式邀请——那是模型原地空转的诱因。
             history.append({"role": "assistant", "content": f"CMD: {command}"})
-            note = ""
-            if repeated:
-                # 防空转：同一条命令重复执行得不到新信息，明确提示 AI 换思路，
-                # 否则它会原地打转反复建议同一条（直到撞动作上限）。
-                note = ("\n注意：这条命令本轮已执行过，重复执行不会得到新信息。"
-                        "请不要再次建议它——换个命令（LOOK/CMD），或直接用 ANSWER: 回答。")
-            history.append({"role": "user", "content": (
-                f"[执行结果] 命令 `{command}`，退出码 {code}，执行于 {_now()}。"
-                f"\n输出：\n{out or '（无输出）'}"
-                "\n请基于该结果继续：若已完成用户意图，用 ANSWER: 总结；"
-                "若还需查看/操作，继续 LOOK:/CMD:。" + note
-            )})
-            # 命令已执行，继续 loop 让 AI 收尾（可能再给一句确认/补充）
+            if code == 0:
+                followup = (
+                    f"[执行结果] 命令 `{command}`，退出码 0（成功），执行于 {_now()}。"
+                    f"\n输出：\n{out or '（无输出）'}"
+                    "\n命令已成功、用户要的东西已显示。**直接 ANSWER: 一句话确认完成即可**——"
+                    "不要再执行任何命令，也不要换成它的变体（除非上面输出明显没满足用户）。"
+                )
+            else:
+                followup = (
+                    f"[执行结果] 命令 `{command}`，退出码 {code}（失败），执行于 {_now()}。"
+                    f"\n输出：\n{out or '（无输出）'}"
+                    "\n命令失败了。分析原因：若能换一条命令解决则 CMD:（只换一条），"
+                    "否则 ANSWER: 说明失败原因与建议。"
+                )
+            history.append({"role": "user", "content": followup})
             continue
         else:
             print(f"{C.GRAY}已取消。{C.RESET}")
