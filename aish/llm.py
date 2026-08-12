@@ -89,12 +89,17 @@ _EPHEMERAL_CONTEXT = """【当前情境】你正运行在 shell 即时模式：�
 
 
 def _build_system_prompt() -> str:
-    """把当前运行环境上下文拼进 system prompt，让命令更贴合实际。"""
+    """把当前运行环境 + 当前时刻拼进 system prompt，让命令更贴合实际、时间敏感回答更稳。
+
+    「当前时间」每次构建时动态取（system prompt 每次请求都重建），AI 任何时候都知道
+    「现在是几点」——配合记忆里的逐轮时间戳，对「今天/刚刚/5分钟前」等时间指代更准。
+    """
     from .context import collect  # 延迟导入
+    from datetime import datetime
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     ctx = collect()
-    if not ctx:
-        return _SYSTEM_PROMPT
-    return _SYSTEM_PROMPT + "\n运行环境：\n" + ctx + "\n"
+    env = f"当前时间：{now}\n" + (ctx or "")
+    return _SYSTEM_PROMPT + "\n运行环境：\n" + env + "\n"
 
 
 def _post(url: str, payload: dict, headers: dict, timeout: int = 30) -> dict:
@@ -321,10 +326,13 @@ _DIAGNOSE_PROMPT = """你是一个终端命令诊断助手。用户执行了一�
 def diagnose_failure(command: str, output: str, cfg: BackendConfig) -> str:
     """分析失败命令，返回「原因 + 可选修复命令」的文本。"""
     from .context import collect
+    from datetime import datetime
     ctx = collect()
     user_msg = f"失败的命令：{command}\n\n错误输出：\n{output.strip()[:1500]}"
+    env = f"当前时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
     if ctx:
-        user_msg += f"\n\n运行环境：\n{ctx}"
+        env += "\n" + ctx
+    user_msg += f"\n\n运行环境：\n{env}"
     return _chat(user_msg, cfg, system=_DIAGNOSE_PROMPT).strip()
 
 
