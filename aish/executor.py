@@ -296,10 +296,12 @@ _FULLSCREEN_COMMANDS = {
 
 
 def is_fullscreen_command(command: str) -> bool:
-    """判断命令是否是全屏/交互式（aish 无法承载，应直通让出终端）。
+    """判断命令是否是全屏/交互式（vim/top/ssh…）。
 
-    剥掉 sudo 等包装器取真实命令再判（sudo vim 的真身是 vim）；python/node 仅
-    无参时算交互 REPL（带脚本参数是一次性跑，不直通）。
+    这类命令在常驻 shell 里跑（本就是真 pty），本判断改作执行开关：全屏 →
+    capture=False（丢弃 alt-screen 涂鸦，无可捕获文本）+ interactive_stdin=True
+    （把按键转发进 pty 作全屏程序输入）。剥掉 sudo 等包装器取真实命令再判；
+    python/node 仅无参时算交互 REPL（带脚本参数是一次性跑，照常捕获）。
     """
     tokens = _unwrap(command.strip().split())
     if not tokens:
@@ -315,20 +317,34 @@ def run_captured(command: str, display=None, use_tty: bool = True) -> Tuple[int,
 
     用于需要检查失败原因（如 command not found）的场景。Ctrl+C 中断返回 (130, "")。
 
-    use_tty：True（默认）→ 用 pty 执行，命令以为在真终端里因而**带颜色**
-    （ls/git 等检测 TTY 才上色），实时回显所见即所得；pty 不可用（非 Unix）
-    自动回退 subprocess.PIPE。返回的仍是**剥掉 ANSI 的纯文本**（供记忆/回喂）。
-    display：可选输出展示回调 display(text)，仅用于**非 TTY 回退路径**
-    （pty 路径已实时回显，无需再展示）。AI 探查传折叠展示避免刷屏。
+    use_tty：True（默认）→ 优先走**常驻真 shell 后端**（OSC 133 分帧）：cd/history/
+    alias 等内建状态跨命令持久，命令以为在真终端里因而**带颜色**，实时回显所见即所得。
+    后端注入失败/被禁用（AISH_NO_PERSISTENT_SHELL=1）自动回落独立 pty（旧行为）；
+    pty 不可用（非 Unix）回退 subprocess.PIPE。返回的仍是**剥掉 ANSI 的纯文本**
+    （供记忆/回喂）。display：可选输出展示回调 display(text)；传入时改为不实时回显、
+    把剥净的输出交给 display（AI 探查据此折叠展示，避免刷屏）。
     """
-    # 全屏/交互命令（top/htop/vim/less/ssh…）：走直通，让它像原生 shell 一样独占
-    # 终端运行（接管键盘、全屏重绘），而不是被捕获管道拦下。输出画在屏幕上无可捕获
-    # 文本 → 返回 (退出码, "")，to_messages 自然省略输出段。
-    if use_tty and is_fullscreen_command(command):
-        from .prompt import run_passthrough
-        code = run_passthrough(command)     # 继承真终端，父进程让出控制权
-        return code, ""
     if use_tty:
+        # 优先：常驻真 shell 后端（OSC 133 分帧）。全屏命令（vim/top/ssh…）也在这里跑
+        # ——本就是真 pty，is_fullscreen_command 改作「不捕获 + 转发 stdin」的开关：
+        # capture=False 丢弃 alt-screen 涂鸦，interactive_stdin=True 把按键转发进 pty
+        # （vim 的 hjkl/:wq 来源）。display 非空 → echo=False 走 display 折叠。
+        import os as _os
+        if not _os.environ.get("AISH_NO_PERSISTENT_SHELL"):
+            try:
+                from .shell_backend import run_persistent
+                fullscreen = is_fullscreen_command(command)
+                code, out = run_persistent(
+                    command,
+                    capture=not fullscreen,
+                    interactive_stdin=fullscreen,
+                    echo=(display is None),
+                )
+                if display is not None and out:
+                    display(out)
+                return code, out
+            except Exception:
+                pass                            # 后端异常 → 回落独立 pty
         try:
             from .prompt import run_captured_tty
             return run_captured_tty(command)

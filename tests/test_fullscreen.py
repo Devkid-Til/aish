@@ -1,7 +1,8 @@
-"""全屏命令拦截 + Ctrl+C 进程组清理测试。
+"""全屏命令识别 + 全屏走常驻 shell（capture/stdin 开关）测试。
 
-全屏命令（top/vim/less…）不该走 aish 捕获管道——识别后提示用户去自己的 shell 跑。
-Ctrl+C 的进程组清理依赖真实 pty/fork，单测覆盖判定逻辑，行为由 pty 冒烟兜底。
+阶段 4 后全屏命令不再走 run_passthrough 直通——在常驻真 shell 里跑（本就是真 pty）。
+is_fullscreen_command 改作执行开关：capture=False（丢 alt-screen 涂鸦）+
+interactive_stdin=True（按键转发进 pty）。行为由 pty 冒烟兜底，这里断言接线。
 """
 
 from __future__ import annotations
@@ -41,7 +42,7 @@ def test_fullscreen_detected(mods):
 
 
 def test_fullscreen_python_only_when_bare(mods):
-    """python/node 仅无参时是交互 REPL；带脚本参数是一次性执行，不拦。"""
+    """python/node 仅无参时是交互 REPL；带脚本参数是一次性执行，照常捕获。"""
     ex, _ = mods
     assert ex.is_fullscreen_command("python3") is True
     assert ex.is_fullscreen_command("python") is True
@@ -55,90 +56,83 @@ def test_normal_commands_not_fullscreen(mods):
         assert ex.is_fullscreen_command(cmd) is False, cmd
 
 
-def test_run_captured_intercepts_fullscreen(mods, capsys):
-    """run_captured 命中全屏命令：走直通 run_passthrough，返回 (code, "")，不捕获。"""
+def test_run_captured_fullscreen_via_persistent_shell(mods):
+    """全屏命令走常驻 shell：capture=False（丢涂鸦）+ stdin 转发，返回 (code, "")。"""
+    ex, _ = mods
+    seen = {}
+    import aish.shell_backend as sb
+    orig = sb.run_persistent
+    def fake(command, capture=True, interactive_stdin=False, echo=True):
+        seen.update(command=command, capture=capture,
+                    interactive_stdin=interactive_stdin, echo=echo)
+        return 0, ""
+    sb.run_persistent = fake
+    try:
+        code, out = ex.run_captured("vim a.py")
+    finally:
+        sb.run_persistent = orig
+    assert seen == {"command": "vim a.py", "capture": False,
+                    "interactive_stdin": True, "echo": True}
+    assert code == 0 and out == ""               # 画在屏幕上，无可捕获文本
+
+
+def test_run_captured_normal_captures_no_stdin(mods):
+    """普通命令：capture=True、不转发 stdin。"""
+    ex, _ = mods
+    seen = {}
+    import aish.shell_backend as sb
+    orig = sb.run_persistent
+    def fake(command, capture=True, interactive_stdin=False, echo=True):
+        seen.update(capture=capture, interactive_stdin=interactive_stdin, echo=echo)
+        return 0, "out"
+    sb.run_persistent = fake
+    try:
+        code, out = ex.run_captured("ls")
+    finally:
+        sb.run_persistent = orig
+    assert seen == {"capture": True, "interactive_stdin": False, "echo": True}
+    assert code == 0 and out == "out"
+
+
+def test_run_captured_normal_uses_persistent_shell(mods):
+    """普通命令走常驻 shell 后端（阶段 2）：run_persistent 被调用并返回其结果。"""
     ex, _ = mods
     called = []
-    import aish.prompt as P
-    orig = P.run_passthrough
-    P.run_passthrough = lambda c: called.append(c) or 0
+    import aish.shell_backend as sb
+    orig = sb.run_persistent
+    sb.run_persistent = lambda c, capture=True, interactive_stdin=False, echo=True: called.append((c, echo)) or (0, "ok")
     try:
-        code, out = ex.run_captured("top")
+        code, out = ex.run_captured("ls")
     finally:
-        P.run_passthrough = orig
-    assert called == ["top"]                    # 走了直通
-    assert code == 0 and out == ""              # 无文本输出（画在屏幕上）
+        sb.run_persistent = orig
+    assert called == [("ls", True)]             # 用户命令 echo=True 实时回显
+    assert code == 0 and out == "ok"
 
 
-def test_passthrough_keyboard_interrupt_returns_130(mods, capsys):
-    """直通中 Ctrl+C（主 wait 抛 KeyboardInterrupt），子进程随即自行退出 → 130。"""
-    import aish.prompt as P
-    class _Proc:
-        def __init__(self): self._n = 0
-        def wait(self, timeout=None):
-            self._n += 1
-            if self._n == 1:
-                raise KeyboardInterrupt          # 主 wait 被 Ctrl+C 打断
-            return 130                           # 给它机会后自行退出（正常全屏程序）
-    orig_popen = P.subprocess.Popen
-    P.subprocess.Popen = lambda *a, **k: _Proc()
-    orig_net = P._terminal_safety_net
-    P._terminal_safety_net = lambda: None        # 单测不碰真终端
-    try:
-        code = P.run_passthrough("top")
-    finally:
-        P.subprocess.Popen = orig_popen
-        P._terminal_safety_net = orig_net
-    assert code == 130
-
-
-def test_passthrough_calls_safety_net(mods):
-    """直通返回后必调终端兜底（幂等）。"""
-    import aish.prompt as P
-    class _FakeProc:
-        def wait(self, timeout=None): return 0     # 立即成功退出
-    orig_popen = P.subprocess.Popen
-    P.subprocess.Popen = lambda *a, **k: _FakeProc()
-    net = []
-    orig_net = P._terminal_safety_net
-    P._terminal_safety_net = lambda: net.append(1)
-    try:
-        code = P.run_passthrough("vim x")
-    finally:
-        P.subprocess.Popen = orig_popen
-        P._terminal_safety_net = orig_net
-    assert code == 0 and net == [1]
-
-
-def test_passthrough_kills_sigint_ignoring_child(mods):
-    """Ctrl+C 后子进程不理会 SIGINT（wait 超时）→ 补杀兜底被调，返回 130。"""
-    import aish.prompt as P
-    import subprocess
-    class _StubbornProc:
-        pid = 99999
-        def wait(self, timeout=None):
-            if timeout is None:
-                raise KeyboardInterrupt          # 主 wait 被 Ctrl+C 打断
-            raise subprocess.TimeoutExpired("cmd", timeout)   # 给机会也不退
-    orig_popen = P.subprocess.Popen
-    P.subprocess.Popen = lambda *a, **k: _StubbornProc()
-    killed = []
-    orig_kill = P._kill_process_tree
-    P._kill_process_tree = lambda proc: killed.append(proc.pid)
-    orig_net = P._terminal_safety_net
-    P._terminal_safety_net = lambda: None
-    try:
-        code = P.run_passthrough("top")
-    finally:
-        P.subprocess.Popen = orig_popen
-        P._kill_process_tree = orig_kill
-        P._terminal_safety_net = orig_net
-    assert code == 130 and killed == [99999]     # 补杀被触发
-
-
-def test_run_captured_normal_unaffected(mods, capsys):
-    """普通命令不受全屏分支影响（pty 路径被 stub，验证仍被调用）。"""
+def test_run_captured_display_disables_echo(mods):
+    """传 display（AI LOOK 折叠展示）→ 后端 echo=False，剥净输出交给 display。"""
     ex, _ = mods
+    seen = {}
+    import aish.shell_backend as sb
+    orig = sb.run_persistent
+    def fake(c, capture=True, interactive_stdin=False, echo=True):
+        seen["echo"] = echo
+        return 0, "file1\nfile2"
+    sb.run_persistent = fake
+    shown = []
+    try:
+        code, out = ex.run_captured("ls", display=lambda t: shown.append(t))
+    finally:
+        sb.run_persistent = orig
+    assert seen["echo"] is False                # LOOK 不实时回显
+    assert shown == ["file1\nfile2"]            # 输出交给 display 折叠
+    assert code == 0 and out == "file1\nfile2"
+
+
+def test_run_captured_persistent_disabled_falls_back(mods, monkeypatch):
+    """AISH_NO_PERSISTENT_SHELL=1 → 跳过新后端，回落独立 pty（run_captured_tty）。"""
+    ex, _ = mods
+    monkeypatch.setenv("AISH_NO_PERSISTENT_SHELL", "1")
     called = []
     import aish.prompt as P
     orig_tty = P.run_captured_tty

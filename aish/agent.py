@@ -132,45 +132,6 @@ def _execute_checked(command: str, cfg: BackendConfig | None = None,
     return code, out
 
 
-def _is_cd(text: str) -> bool:
-    """是否为 cd 命令（首词是 cd）。只处理「纯 cd」——cd 与别的命令用 &&/; 串联
-    时不拦截（那是子进程内的一次性 cd，不影响主进程，照常子进程跑）。"""
-    parts = text.strip().split()
-    return bool(parts) and parts[0] == "cd" and not any(
-        op in text for op in ("&&", ";", "|", "||"))
-
-
-def _do_cd(text: str, memory: Memory | None) -> None:
-    """在主进程执行 cd：os.chdir 改自身工作目录，让 cd 跨命令持续。
-
-    支持：cd（无参→家目录）、cd ~、cd -（回上次目录）、相对/绝对路径。
-    目标不存在或不是目录时像 shell 一样报错（不退 REPL）。结果记进记忆。
-    """
-    import os
-    parts = text.strip().split(None, 1)
-    arg = parts[1].strip() if len(parts) > 1 else ""
-
-    prev = os.getcwd()
-    if not arg or arg == "~":
-        target = os.path.expanduser("~")
-    elif arg == "-":
-        target = os.environ.get("OLDPWD") or prev
-    else:
-        target = os.path.expanduser(arg)
-        if not os.path.isabs(target):
-            target = os.path.normpath(os.path.join(prev, target))
-
-    if os.path.isdir(target):
-        os.environ["OLDPWD"] = prev
-        os.chdir(target)
-        code, out = 0, os.getcwd() + "\n"
-        print(f"{C.GRAY}{os.getcwd()}{C.RESET}")
-    else:
-        code, out = 1, f"cd: 没有那个目录：{arg}\n"
-        print(f"{C.RED}cd: 没有那个目录：{C.BOLD}{arg}{C.RESET}")
-    _rec.record_user_command(memory, text, code, out)
-
-
 def _is_safe_look(command: str) -> bool:
     """判断一条 LOOK 命令是否「真只读」，可自动执行（AI 的眼睛，不打扰用户）。
 
@@ -229,12 +190,9 @@ def handle_input(user_input: str, cfg: BackendConfig,
 
     route = classify(text)
 
-    # cd 是 shell 内建命令，改的是 shell 自己的工作目录。若交给子进程跑，目录
-    # 改动随子进程退出即失效（aish 主进程目录不变，下条 pwd 还在原地）。故在
-    # 主进程拦截：os.chdir 改自己的目录，子进程继承，cd 才能持续、提示符跟着变。
-    if route == Route.COMMAND and _is_cd(text):
-        _do_cd(text, memory)
-        return
+    # cd / history 等内建命令不再主进程拦截——常驻真 shell 后端天然持久处理
+    # （cd 改 shell 自己的工作目录经 OSC 7 读回同步提示符；history 是 shell 真实历史）。
+    # 直接走 COMMAND 直通进常驻 shell 即可。
 
     if route == Route.COMMAND:
         # 用户自己敲的命令直接执行；同时记进记忆（系统状态变了，AI 后续该知道）

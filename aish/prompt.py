@@ -100,63 +100,6 @@ def _terminal_safety_net() -> None:
     _restore_tty()
 
 
-def run_passthrough(command: str) -> int:
-    """全屏/交互命令直通执行：继承真终端，父进程让出控制权，返回退出码。
-
-    与 run_captured_tty 正交：那里 pty 捕获（行式命令要颜色+存输出）；
-    这里直通不捕获——全屏命令（top/vim/less/ssh）要独占终端、接管键盘、全屏重绘，
-    捕获其输出（一屏控制序列涂鸦）毫无意义。
-
-    子进程 subprocess.run(shell=True) 不指定 std*，stdin/stdout/stderr 全部继承
-    aish 主进程的真终端，与 aish 同处一个前台进程组：
-      - 终端 termios / alternate screen 由命令自己管理（进入设 raw、退出恢复）。
-      - Ctrl+C 的 SIGINT 广播给整个前台进程组——top/vim 自己处理（退出/取消），
-        aish 主进程也收到，Python 抛 KeyboardInterrupt，这里吞掉当正常中断（130）。
-      - 输入层无需特殊暂停：prompt_toolkit 的 prompt() 返回后已脱离终端，终端本就干净。
-    """
-    # 用 Popen 而非 subprocess.run：拿到 proc 句柄，Ctrl+C 后能补杀不理会 SIGINT 的进程，
-    # 否则全屏程序卡死时用户狂按 Ctrl+C、aish 退回但那进程还钉在前台占屏（对称
-    # run_captured_tty 的「等一会→不理会就 SIGKILL」兜底）。
-    proc = subprocess.Popen(command, shell=True)
-    try:
-        code = proc.wait()
-    except KeyboardInterrupt:
-        print()                              # 换行，提示符不粘在中断现场
-        # 先等它自己退（SIGINT 已广播给整组，多数全屏程序会自行退出）；
-        # 个别忽略 SIGINT 的（卡死的 top/htop）补 SIGTERM→SIGKILL，不残留占屏。
-        try:
-            proc.wait(timeout=0.5)
-        except subprocess.TimeoutExpired:
-            _kill_process_tree(proc)
-        code = 130
-    finally:
-        _terminal_safety_net()               # 幂等兜底（须在子进程退出后）
-    return code
-
-
-def _kill_process_tree(proc: "subprocess.Popen") -> None:
-    """补杀不理会 SIGINT 的直通子进程：先 SIGTERM 给个体面退出机会，再 SIGKILL。
-
-    proc 是 shell（shell=True 起的 sh），其子命令同进程组。killpg 整组终结，
-    防子孙残留。失败静默——补杀是尽力而为，主流程已返回 130。
-    """
-    import signal as _sig
-    import time as _t
-    for sig in (_sig.SIGTERM, _sig.SIGKILL):
-        try:
-            os.killpg(os.getpgid(proc.pid), sig)
-        except (OSError, ProcessLookupError):
-            try:
-                proc.send_signal(sig)
-            except OSError:
-                pass
-        try:
-            proc.wait(timeout=0.5)
-            return                          # 已退出
-        except subprocess.TimeoutExpired:
-            continue                        # 还没死 → 升级 SIGKILL
-
-
 def run_captured_tty(command: str) -> Tuple[int, str]:
     """用 pty 执行命令并捕获输出，返回 (退出码, 纯文本输出)。
 
@@ -184,6 +127,7 @@ def run_captured_tty(command: str) -> Tuple[int, str]:
             os._exit(127)
 
     buf = bytearray()
+    reaped_status = None                       # 循环内已 waitpid 拿到的退出态（避免二次 waitpid 竞态）
     try:
         while True:
             r, _, _ = select.select([master], [], [], 0.1)
@@ -198,8 +142,11 @@ def run_captured_tty(command: str) -> Tuple[int, str]:
                 # 实时回显：保留 ANSI 颜色，用户看到的和真终端一致
                 os.write(1, chunk)
             # 子进程已退出且 master 读尽 → 收工
-            done, status = os.waitpid(pid, os.WNOHANG)
-            if done == pid and not r:
+            if reaped_status is None:
+                done, status = os.waitpid(pid, os.WNOHANG)
+                if done == pid:
+                    reaped_status = status     # 存下退出态；本次可能还有残留字节没读尽
+            if reaped_status is not None and not r:
                 break
     except KeyboardInterrupt:
         print()
@@ -233,10 +180,12 @@ def run_captured_tty(command: str) -> Tuple[int, str]:
         except OSError:
             pass
 
-    # 取退出码（若上面循环未等到，这里阻塞等）
-    try:
-        _, status = os.waitpid(pid, 0)
-    except OSError:
-        status = 0
-    code = os.waitstatus_to_exitcode(status) if hasattr(os, "waitstatus_to_exitcode") else (status >> 8)
+    # 取退出码：循环内已 waitpid 到就用它；否则这里阻塞等（只等一次，不重复 reap——
+    # 子进程已被收掉时再 waitpid 会 ChildProcessError，那样会把真退出码错当 0）。
+    if reaped_status is None:
+        try:
+            _, reaped_status = os.waitpid(pid, 0)
+        except OSError:
+            reaped_status = 0
+    code = os.waitstatus_to_exitcode(reaped_status) if hasattr(os, "waitstatus_to_exitcode") else (reaped_status >> 8)
     return code, _strip_ansi(buf.decode("utf-8", "replace"))

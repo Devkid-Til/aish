@@ -65,8 +65,8 @@ def collect() -> str:
     shell = os.environ.get("SHELL", "").split("/")[-1] or "sh"
     lines.append(f"操作系统：{os_desc}；shell：{shell}")
 
-    # 当前目录（用 ~ 缩短家目录）
-    cwd = os.getcwd()
+    # 当前目录（用 ~ 缩短家目录）；优先常驻 shell 的 cwd（cd 跟随）
+    cwd = _aish_cwd()
     home = str(Path.home())
     display_cwd = "~" + cwd[len(home):] if cwd.startswith(home) else cwd
     lines.append(f"当前目录：{display_cwd}")
@@ -116,13 +116,27 @@ def _git_branch_dirty(cwd: str) -> tuple[str, bool]:
         return "", False
 
 
+def _aish_cwd() -> str:
+    """当前工作目录：优先取常驻 shell 后端的 cwd（cd 在 shell 里执行，经 OSC 7 读回），
+    后端不可用/未启动时回落 os.getcwd()。读取是后端内存属性，不往返问 shell，够快。"""
+    try:
+        from .shell_backend import ShellBackend
+        b = ShellBackend._instance
+        if b is not None and b.available:
+            return b.cwd
+    except Exception:
+        pass
+    return os.getcwd()
+
+
 def prompt_context() -> dict:
     """给提示符用的轻量上下文：{dir, branch, dirty}。
 
     区别于 collect()（给 LLM 的详细版）：这个每次打印提示符都要调，必须快——
     目录只取末段、git 只取分支+脏标，不探工具、不带超时长的操作。
+    目录来自常驻 shell 的 cwd（cd 跟随），git 用同一目录探测。
     """
-    cwd = os.getcwd()
+    cwd = _aish_cwd()
     home = str(Path.home())
     disp = "~" + cwd[len(home):] if cwd.startswith(home) else cwd
     # 只显示末段目录名（家目录显示 ~），更贴近终端提示符的紧凑感

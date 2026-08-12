@@ -1,0 +1,686 @@
+"""常驻真 shell 执行后端：pty 里跑一个真 zsh/bash + OSC 133 标记分帧。
+
+为什么换这个骨架：aish 原来每条命令 `sh -c` 起新子进程，跑完即焚——cd/history/alias
+等内建状态留不住，只能靠主进程逐个拦截打补丁（发散、不像真 shell）。本模块在 pty 里
+常驻一个**真 shell**，注入 OSC 133 shell integration 标记，按标记把字节流切成帧，
+精确拿到每条命令的干净输出 + 退出码 + 当前目录。cd/history/alias/全屏命令全真，
+颜色天然保留（命令 stdout 是 pty 从端）。Warp/iTerm2/VS Code 都是这个模式。
+
+OSC 133 帧结构（shell 在每条命令边界 printf 这些标记）：
+  OSC 133;A  prompt 开始     OSC 133;B  命令输入开始
+  OSC 133;C  输出开始        OSC 133;D;<code>  命令结束(带退出码)
+  OSC 7;file://host<cwd>     每条命令后报当前目录
+
+本文件分两层：
+  - OscParser：增量解析器（纯逻辑，不起 shell），把 pty 字节流按 OSC 标记切成帧段。
+    设计要点是**跨 read 边界**——pty 一次 read 不保证给到一条完整的 OSC 序列，
+    状态与缓冲驻留在实例上，下次 feed 继续。
+  - ShellBackend：常驻 shell 生命周期（pty.fork + 注入 + 握手），用 OscParser 切帧执行
+    命令。注入失败（shell 太老/非交互/fish）自动降级为「每条 sh -c 独立 pty」的旧行为。
+"""
+
+from __future__ import annotations
+
+import os
+import pty as _pty
+import select
+import signal as _signal
+import threading
+import time
+from typing import List, Optional, Tuple
+
+# OSC 序列边界：以 ESC ] 开始，以 BEL(\x07) 或 ESC \ 终止。
+_ESC = "\x1b"
+_OSC_START = "\x1b]"
+_BEL = "\x07"
+_ST = "\x1b\\"
+
+# 帧段（第二层状态机的状态）：
+IDLE = "idle"            # 帧外（命令刚结束/尚未开始）
+IN_PROMPT = "prompt"     # A→B：shell 自己的提示符段——不回显不捕获（否则与 aish 提示符重复）
+IN_CMD = "cmd"           # B→C：命令回显/行编辑控制序列——回显但不进干净输出
+IN_OUTPUT = "output"     # C→D：干净输出——回显 + 捕获
+
+
+class OscParser:
+    """OSC 133/OSC 7 增量解析器：feed(字节串) → 切出帧段与事件。
+
+    用法：循环里 select 读 pty master，把 chunk 喂给 feed()；它返回本 chunk 里
+    「可见输出段（按帧过滤）」与「发生的事件列表」（退出码/cwd/帧结束）。
+
+    两层状态机：
+      第一层(字节拆分)：GROUND 遇 ESC]→收集 OSC，直到 BEL 或 ESC\\ 得完整 payload。
+      第二层(帧语义)：对完整 OSC payload 分类，驱动 IDLE/IN_PROMPT/IN_CMD/IN_OUTPUT 迁移，
+                     并据此决定每段可见字节「回显吗、捕获吗」。
+    """
+
+    def __init__(self) -> None:
+        # 第一层：OSC 收集态
+        self._in_osc = False          # 是否正在收集一条 OSC 序列
+        self._osc_buf = ""            # 已收集的 OSC 内容（不含起始 ESC]）
+        self._osc_esc_pending = False # OSC 收集中段尾遇到孤立 ESC（可能是 ST 前半）
+        self._esc_pending = False     # GROUND 态刚收到一个 ESC，等下一字节判断是不是 OSC/转义
+        # 第二层：帧语义态
+        self.state = IDLE
+        self.exit_code: Optional[int] = None   # 最近一帧 D;<code> 的退出码
+        self.cwd: Optional[str] = None         # 最近 OSC 7 报的工作目录（已剥 host）
+        self.frame_done = False                # 收到合法 D（带 aid）置真
+
+    def begin_command(self) -> None:
+        """发起一条命令前调用：清上一帧结果。帧边界由带 aid 的 A/C/D 标记驱动，
+        解析器无需记期望 aid（逐命令重置下，命令边界本身即足够）。"""
+        self.exit_code = None
+        self.frame_done = False
+
+    # ---- 主入口 ----
+
+    def feed(self, data: str) -> Tuple[str, List[Tuple[str, object]]]:
+        """喂一段字节流，返回 (本段应回显的可见文本, 事件列表)。
+
+        事件：(kind, value)，kind ∈ {"exit", "cwd", "frame_done", "output"}。
+        "output" 事件的 value 是捕获进干净输出的文本段（IN_OUTPUT 段）。
+        """
+        echo_parts: List[str] = []
+        events: List[Tuple[str, object]] = []
+        i = 0
+        n = len(data)
+        while i < n:
+            ch = data[i]
+            if self._in_osc:
+                # 段首：上一段 OSC 收集到一半以孤立 ESC 结尾（疑似 ST 前半被拆）
+                if self._osc_esc_pending:
+                    self._osc_esc_pending = False
+                    if ch == "\\":
+                        # 确认是 ST：收尾这条 OSC
+                        self._handle_osc(self._osc_buf, echo_parts, events)
+                        self._in_osc = False
+                        self._osc_buf = ""
+                        i += 1
+                        continue
+                    # 不是 \：那条 OSC 非法作废；当前 ch 按 OSC 收集态重新判
+                # OSC 收集态：直到 BEL 或 ESC\ 收尾
+                if ch == _BEL:
+                    self._handle_osc(self._osc_buf, echo_parts, events)
+                    self._in_osc = False
+                    self._osc_buf = ""
+                elif ch == _ESC:
+                    if i + 1 < n and data[i + 1] == "\\":
+                        # 完整 ST（ESC\）收尾
+                        self._handle_osc(self._osc_buf, echo_parts, events)
+                        self._in_osc = False
+                        self._osc_buf = ""
+                        i += 1                  # 连同 \ 一起消费
+                    elif i + 1 >= n:
+                        # ESC 是段尾：可能是被拆到下次 read 的 ST 前半——先不累积，
+                        # 标记待决，下次 feed 若是 \ 则收尾，否则这条 OSC 作废。
+                        self._osc_esc_pending = True
+                    else:
+                        # ESC 后不是 \：非法 OSC 内容，作废本条，重回 GROUND 重新判
+                        self._in_osc = False
+                        self._osc_buf = ""
+                        continue                # 不消费 ch，按 GROUND 重处理这个 ESC
+                else:
+                    self._osc_buf += ch
+                i += 1
+                continue
+            # GROUND 态
+            if self._esc_pending:
+                # 上一段尾是个孤立 ESC：现在看这段首字节是不是 ]
+                if ch == "]":
+                    self._in_osc = True
+                    self._osc_buf = ""
+                else:
+                    # 不是 OSC：那 ESC 是别的转义序列开头（CSI 等），原样当可见输出
+                    self._emit_visible(_ESC, echo_parts, events)
+                    # 当前 ch 仍需按 GROUND 重新处理
+                    self._esc_pending = False
+                    continue
+                self._esc_pending = False
+                i += 1
+                continue
+            if ch == _ESC:
+                if i + 1 < n:
+                    if data[i + 1] == "]":
+                        self._in_osc = True
+                        self._osc_buf = ""
+                        i += 2
+                        continue
+                    # 其它转义（CSI/字符集等）：ESC 与后续都当可见输出
+                    self._emit_visible(ch, echo_parts, events)
+                    i += 1
+                    continue
+                # ESC 是本段最后一字节：记下，等下段判断（跨 read 边界的 OSC 头）
+                self._esc_pending = True
+                i += 1
+                continue
+            # 普通可见字节
+            self._emit_visible(ch, echo_parts, events)
+            i += 1
+        return "".join(echo_parts), events
+
+    # ---- 内部 ----
+
+    def _emit_visible(self, text: str, echo_parts: List[str],
+                      events: List[Tuple[str, object]]) -> None:
+        """按当前帧段决定这段可见字节：回显吗？捕获进干净输出吗？"""
+        if self.state == IN_PROMPT:
+            return                                # shell 自己的提示符：不回显不捕获
+        echo_parts.append(text)                   # IN_CMD / IN_OUTPUT / IDLE：回显
+        if self.state == IN_OUTPUT:
+            events.append(("output", text))       # 只有干净输出段进捕获
+
+    def _handle_osc(self, payload: str, echo_parts: List[str],
+                    events: List[Tuple[str, object]]) -> None:
+        """处理一条完整 OSC payload（已去掉 ESC] 与终止符）。OSC 序列本身永不回显。"""
+        if payload.startswith("133;"):
+            self._handle_133(payload[4:], events)
+        elif payload.startswith("7;"):
+            self._handle_osc7(payload[2:], events)
+        # 其它 OSC（设标题等）：不影响帧状态，也不回显（控制序列不是给人看的）
+
+    def _handle_133(self, body: str, events: List[Tuple[str, object]]) -> None:
+        """解析 133;<X>[;params]，驱动帧迁移。params 里可能带 aid=<seq>。
+
+        设计：aish 驱动 shell 时 PS1 为空、无 readline 输入——命令不回显、无 B 段，
+        真实帧是 C(输出开始)→D(结束)。B/A 仅作状态记录，退出码唯一权威是 D。
+        只认**带 aid 的标记**（aish 注入的都带 aid=<seq>）；命令输出里伪造/回放的
+        无 aid 133 序列（cat 日志、终端录屏）一律忽略，不驱动帧——既不丢退出码，
+        也不会把帧提前关掉截断输出。
+        """
+        parts = body.split(";")
+        mark = parts[0]
+        params = {}
+        for p in parts[1:]:
+            if "=" in p:
+                k, v = p.split("=", 1)
+                params[k] = v
+        aid = params.get("aid")
+        # 帧切换只看「带 aid 的标记」（aish 注入的标记都带 aid=<seq>）。不带 aid 的
+        # 133 序列一律视为命令输出里的伪造/杂音（cat 日志、终端回放等），忽略不驱动帧。
+        # 因 aish 驱动时 PS1 为空、无 readline，每个 OscParser 只服务一条命令、重置后
+        # 就处在「等 C」的状态——帧边界本身（A/C/D）已足够切换，无需也不做 aid 自学习
+        # （自学习是跨命令复用解析器时的陈旧防护；逐命令重置下它反而会被上一条命令
+        #  残留的 A;aid=<prev> 带偏——那才是真正的失同步挂死根源）。
+        if aid is None:
+            return
+        if mark == "A":
+            self.state = IN_PROMPT
+        elif mark == "B":
+            self.state = IN_CMD
+        elif mark == "C":
+            self.state = IN_OUTPUT
+        elif mark == "D":
+            # D 的第一个分号参数是退出码（可能是空/非数字——兜底 0）
+            try:
+                self.exit_code = int(parts[1]) if len(parts) > 1 else 0
+            except ValueError:
+                self.exit_code = 0
+            self.state = IDLE
+            self.frame_done = True
+            events.append(("exit", self.exit_code))
+            events.append(("frame_done", True))
+
+    def _handle_osc7(self, body: str, events: List[Tuple[str, object]]) -> None:
+        """解析 7;file://host/path，只取 path（剥掉 file://host）。"""
+        # body 形如 file://hostname/path/to/dir
+        if body.startswith("file://"):
+            rest = body[len("file://"):]
+            # 第一个 / 之后是 path（host 可空）
+            slash = rest.find("/")
+            path = rest[slash:] if slash >= 0 else ""
+        else:
+            path = body
+        if path:
+            self.cwd = path
+            events.append(("cwd", path))
+
+
+# ============================================================================
+# 常驻 shell 后端
+# ============================================================================
+
+# zsh 注入脚本（主路径）。precmd 发 D;退出码+OSC7 cwd+A；preexec 发 C（seq 自增）。
+# 用 print -n 输出标记（无换行）。标记带 aid=<seq> 供解析器校验防伪造/陈旧。
+_ZSH_INJECT = r'''
+export PAGER=cat GIT_PAGER=cat SYSTEMD_PAGER=cat
+export PS1=''
+export PROMPT_EOL_MARK=''
+unsetopt zle 2>/dev/null
+unsetopt prompt_cr prompt_sp 2>/dev/null
+stty -echo 2>/dev/null
+# 隐私硬约束：aish 绝不把命令历史落盘。zsh 交互默认写 $HISTFILE——显式禁掉，
+# 历史只活在内存（INC_APPEND_HISTORY 等一律不开），进程退出即销毁。
+unset HISTFILE
+SAVEHIST=0
+HISTSIZE=1000
+setopt NO_INC_APPEND_HISTORY NO_SHARE_HISTORY 2>/dev/null
+__aish_seq=0
+__aish_precmd() {
+  local st=$?
+  print -n '\e]133;D;'$st';aid='$__aish_seq'\a'
+  print -n '\e]7;file://'$(hostname -s 2>/dev/null || hostname)$PWD'\a'
+  print -n '\e]133;A;aid='$__aish_seq'\a'
+}
+__aish_preexec() { __aish_seq=$((__aish_seq+1)); print -n '\e]133;C;aid='$__aish_seq'\a' }
+precmd_functions+=(__aish_precmd)
+preexec_functions+=(__aish_preexec)
+'''
+
+# bash 注入脚本（兜底，3.2 兼容）。3.2 无 PS0，C 用 DEBUG trap 兜底；COMP_LINE 守卫
+# 防 readline 补全误触发 DEBUG trap。
+_BASH_INJECT = r'''
+export PAGER=cat GIT_PAGER=cat SYSTEMD_PAGER=cat
+export PS1=''
+stty -echo 2>/dev/null
+# 隐私硬约束：命令历史不落盘（bash 默认写 ~/.bash_history——显式禁掉，只留内存）。
+unset HISTFILE
+HISTSIZE=1000
+HISTFILESIZE=0
+__aish_seq=0
+__aish_osc7() { printf '\033]7;file://%s%s\a' "$(hostname -s 2>/dev/null || hostname)" "$PWD"; }
+__aish_preexec() {
+  [ -n "$COMP_LINE" ] && return
+  __aish_seq=$((__aish_seq+1))
+  printf '\033]133;C;aid=%s\a' "$__aish_seq"
+}
+trap '__aish_preexec' DEBUG
+__aish_prompt() {
+  local st=$?
+  printf '\033]133;D;%s;aid=%s\a' "$st" "$__aish_seq"
+  __aish_osc7
+  printf '\033]133;A;aid=%s\a' "$__aish_seq"
+}
+PROMPT_COMMAND='__aish_prompt'
+'''
+
+# 握手探针：起 shell 后送这条命令，期待 2s 内见 C→输出→D;0 三者齐全 → 注入成功。
+_PROBE = "__AISH_PROBE_OK__"
+_HANDSHAKE_TIMEOUT = 3.0
+
+
+def _detect_shell() -> Optional[str]:
+    """选后端 shell：跟随用户 $SHELL（zsh 优先），bash 兜底，不支持的返回 None。"""
+    sh = os.environ.get("SHELL", "")
+    for cand in (sh, "/bin/zsh", "/bin/bash", "/bin/sh"):
+        if not cand:
+            continue
+        name = os.path.basename(cand)
+        if name == "zsh" and os.path.exists(cand):
+            return "zsh"
+        if name in ("bash", "sh") and os.path.exists(cand):
+            return "bash"
+    return None
+
+
+class ShellBackend:
+    """常驻 pty 真 shell + OSC 133 分帧执行后端。模块级单例，懒启动。
+
+    生命周期：get() 取/建单例 → 起 shell + 注入 + 握手探针 → available。
+    注入失败 → available=False，run() 自动切 run_fallback（每条 sh -c 独立 pty，旧行为）。
+    """
+
+    _instance: Optional["ShellBackend"] = None
+
+    def __init__(self) -> None:
+        self._shell_kind = _detect_shell()
+        self._pid: Optional[int] = None
+        self._fd: Optional[int] = None
+        self._parser = OscParser()
+        self._available = False
+        self._cwd: Optional[str] = None       # 后端持有的 shell cwd（OSC7 更新，跨命令存活）
+        self._seq = 0
+        self._booted = False
+        self._tmp_paths: List[str] = []        # spawn 产生的临时 rc 路径，close 时清理
+
+    @classmethod
+    def get(cls) -> "ShellBackend":
+        if cls._instance is None:
+            import atexit
+            cls._instance = cls()
+            atexit.register(cls._instance.close)   # REPL/进程退出时回收常驻 shell
+        return cls._instance
+
+    @property
+    def available(self) -> bool:
+        return self._available
+
+    @property
+    def cwd(self) -> str:
+        return self._cwd or os.getcwd()
+
+    # ---- 生命周期 ----
+
+    def _spawn(self) -> None:
+        """起常驻 shell：pty.fork + exec zsh/bash，注入脚本写入临时 rc。"""
+        if self._booted:
+            return
+        self._booted = True
+        if self._shell_kind is None:
+            return
+        # 父进程先建好注入 rc（fork 前），这样临时路径留在父进程、close 时能清理。
+        import tempfile
+        inject = _ZSH_INJECT if self._shell_kind == "zsh" else _BASH_INJECT
+        if self._shell_kind == "zsh":
+            # zsh 读 $ZDOTDIR/.zshrc：建临时目录，注入写为其中的 .zshrc
+            zdir = tempfile.mkdtemp(prefix="aish-zdot-")
+            with open(os.path.join(zdir, ".zshrc"), "w") as f:
+                f.write(inject)
+            self._tmp_paths.append(zdir)
+            argv_env = ("zsh", ["zsh", "-i"], {"ZDOTDIR": zdir})
+        else:
+            rc = tempfile.NamedTemporaryFile("w", suffix=".bashrc", delete=False)
+            rc.write(inject)
+            rc.close()
+            self._tmp_paths.append(rc.name)
+            argv_env = ("bash", ["bash", "--rcfile", rc.name, "-i"], {})
+
+        pid, fd = _pty.fork()
+        if pid == 0:
+            # 子进程：exec 真 shell（交互式），套上注入环境
+            os.environ["TERM"] = os.environ.get("TERM", "xterm-256color")
+            try:
+                prog, args, extra_env = argv_env
+                os.environ.update(extra_env)
+                os.execvp(prog, args)
+            except Exception:
+                os._exit(127)
+        self._pid = pid
+        self._fd = fd
+        self._drain_startup()
+        self._available = self._handshake()
+        # 握手成功后，pty 里仍残留探针命令帧尾的 OSC7 + A 标记——排掉，否则
+        # 第一条真命令会先读到这个残留 A、aid 自学习学错（aid=1），把真命令的
+        # C/D(aid=2)全忽略而卡死。
+        if self._available:
+            self._drain_startup(quiet=0.2)
+        self._parser = OscParser()             # 从干净状态进入服务
+
+    def _drain_startup(self, quiet: float = 0.4) -> None:
+        """排空 shell 启动残留输出（zsh 的部分行 % 标记、banner 等），直到静默。
+
+        启动残留里可能含注入脚本首次触发的旧标记（aid=0 的 D），会污染解析器的
+        aid 自学习。排空到「quiet 秒内无新字节」为止，再重置解析器，从干净状态握手。
+        """
+        if self._fd is None:
+            return
+        while True:
+            r, _, _ = select.select([self._fd], [], [], quiet)
+            if self._fd not in r:
+                break                          # 静默 → 启动输出已尽
+            try:
+                if not os.read(self._fd, 65536):
+                    break
+            except OSError:
+                break
+        self._parser = OscParser()             # 重置，丢弃启动残留的帧/aid 状态
+
+    def _handshake(self, attempts: int = 3) -> bool:
+        """握手探针：发一条命令，期待看到 C 标记 + 探针输出 + D;0 → 注入成功。
+
+        重试若干次：启动残留/时序可能让某次探针的标记没干净闭环，重发一条通常即成。
+        """
+        if self._fd is None:
+            return False
+        for _ in range(attempts):
+            if self._probe_once():
+                return True
+            self._drain_startup(quiet=0.2)     # 清掉这次没对齐的残留再试
+        return False
+
+    def _probe_once(self) -> bool:
+        if self._fd is None:
+            return False
+        self._parser = OscParser()
+        self._parser.begin_command()   # 干净起一帧
+        try:
+            os.write(self._fd, f"echo {_PROBE}\n".encode())
+        except OSError:
+            return False
+        deadline = time.time() + _HANDSHAKE_TIMEOUT
+        captured = ""
+        while time.time() < deadline:
+            r, _, _ = select.select([self._fd], [], [], 0.2)
+            if self._fd in r:
+                try:
+                    chunk = os.read(self._fd, 65536)
+                except OSError:
+                    return False
+                if not chunk:
+                    return False
+                _, events = self._parser.feed(chunk.decode("utf-8", "replace"))
+                for kind, val in events:
+                    if kind == "output":
+                        captured += str(val)
+                if self._parser.frame_done:
+                    return _PROBE in captured
+        return False
+
+    # ---- 执行 ----
+
+    def run(self, command: str, capture: bool = True,
+            interactive_stdin: bool = False, echo: bool = True,
+            output_tap=None) -> Tuple[int, str]:
+        """在常驻 shell 里跑一条命令，返回 (退出码, 剥 ANSI 的干净输出)。
+
+        capture=False（全屏）：丢弃捕获、out 返回 ""，但仍实时回显。
+        echo=False（AI LOOK）：不实时回显（外层 display 折叠处理）。
+        注入不可用时回落 run_fallback。
+
+        output_tap：可选回调 fn(chunk:str)，主读循环每读到一段**原始 pty 字节**就调它。
+        用于「全屏程序就绪检测」这类需要在命令运行中观察输出的场景（测试/冒烟据
+        prompt marker 判断何时喂输入）——它复用主循环已读的字节流，**不要**另起线程
+        去读 self._fd（两个 reader 抢同一个 master 会互相吞字节、死锁）。
+        """
+        self._spawn()
+        if not self._available or self._fd is None:
+            return self.run_fallback(command, echo=echo)
+        return self._run_persistent(command, capture, interactive_stdin, echo,
+                                    output_tap=output_tap)
+
+    def _run_persistent(self, command: str, capture: bool,
+                        interactive_stdin: bool, echo: bool,
+                        output_tap=None) -> Tuple[int, str]:
+        """常驻 shell 执行：写命令→按 OSC 133 切帧→收退出码。带卡死兜底。
+
+        interactive_stdin=True（全屏命令 vim/top）：起后台线程把 aish 的 stdin 转发
+        进 pty（用户按键成为全屏程序输入），同时把主进程终端设为 raw——全屏程序自己
+        管 echo/行编辑，主进程 terminal 必须配合否则按键被 canonical 缓冲进不去。
+        """
+        assert self._fd is not None
+        # 每命令重置解析器，清上一命令的帧/aid 状态（aid 从本命令首个标记重新自学习）
+        self._parser = OscParser()
+        self._parser.begin_command()
+        captured: List[str] = []
+
+        # 全屏：主进程终端 raw + stdin 转发线程
+        stop_fwd = threading.Event()
+        fwd_thread = None
+        old_termios = None
+        if interactive_stdin:
+            old_termios = self._enter_raw_stdin()
+            fwd_thread = threading.Thread(
+                target=self._forward_stdin, args=(stop_fwd,), daemon=True)
+            fwd_thread.start()
+
+        try:
+            os.write(self._fd, command.encode() + b"\n")
+        except OSError:
+            self._teardown_fullscreen(stop_fwd, fwd_thread, old_termios)
+            return self.run_fallback(command, echo=echo)
+
+        deadline = time.time() + 3600          # 长命令兜底上限；正常命令远早于此
+        try:
+            while True:
+                r, _, _ = select.select([self._fd], [], [], 0.1)
+                if self._fd in r:
+                    try:
+                        chunk = os.read(self._fd, 65536)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    visible, events = self._parser.feed(chunk.decode("utf-8", "replace"))
+                    if output_tap is not None:
+                        output_tap(chunk)   # 就绪检测等观察用；复用主循环字节流
+                    if echo and visible:
+                        os.write(1, visible.encode("utf-8", "replace"))
+                    for kind, val in events:
+                        if kind == "cwd":
+                            self._cwd = str(val)          # OSC7 读回 shell 当前目录
+                        elif kind == "output" and capture:
+                            captured.append(str(val))
+                    if self._parser.frame_done:
+                        break
+                if time.time() > deadline:
+                    self.interrupt()
+                    break
+            self._drain_trailing_a()           # 吃掉帧尾残留的 A 标记，留给下条命令干净 IDLE
+        except KeyboardInterrupt:
+            # 终端直接把 SIGINT 给了 aish（边角）：转发进 pty 前台组
+            self.interrupt()
+        finally:
+            self._teardown_fullscreen(stop_fwd, fwd_thread, old_termios)
+        code = self._parser.exit_code if self._parser.exit_code is not None else 0
+        from .prompt import _strip_ansi
+        return code, _strip_ansi("".join(captured)) if capture else ""
+
+    # ---- 全屏：stdin 转发 + 主进程终端 raw ----
+
+    def _enter_raw_stdin(self):
+        """把主进程终端(fd 0)设为 raw，返回原 termios 供恢复。非 TTY 返回 None。"""
+        try:
+            import termios, tty
+            if not os.isatty(0):
+                return None
+            old = termios.tcgetattr(0)
+            tty.setraw(0)
+            return old
+        except Exception:
+            return None
+
+    def _forward_stdin(self, stop: "threading.Event") -> None:
+        """后台线程：把 aish stdin(fd 0)的字节转发进常驻 shell 的 pty master。
+
+        全屏程序（vim/top）的按键来源。命令结束（stop 置位）即退出——select 带超时
+        轮询 stop，不长期占住 fd 0，否则会吃掉下一条命令的输入。
+        """
+        if self._fd is None:
+            return
+        while not stop.is_set():
+            try:
+                r, _, _ = select.select([0], [], [], 0.1)
+                if 0 in r:
+                    data = os.read(0, 1024)
+                    if not data:
+                        break
+                    os.write(self._fd, data)
+            except OSError:
+                break
+
+    def _teardown_fullscreen(self, stop, thread, old_termios) -> None:
+        """全屏命令结束：停转发线程、恢复主进程终端、幂等兜底。"""
+        if thread is not None:
+            stop.set()
+            thread.join(timeout=0.5)
+        if old_termios is not None:
+            try:
+                import termios
+                termios.tcsetattr(0, termios.TCSADRAIN, old_termios)
+            except Exception:
+                pass
+        if thread is not None:
+            from .prompt import _terminal_safety_net
+            _terminal_safety_net()             # 幂等兜底：防全屏程序留 alt-screen 残局
+
+    def _drain_trailing_a(self, window: float = 0.15) -> None:
+        """命令帧 D 收齐后，pty 里还跟着一个 A 标记（下一 prompt 开始）。把它也读掉，
+        否则下条命令会先读到这个残留 A、aid 自学习学错，把真命令的 C/D 全忽略而卡死。
+        短窗口内读尽残留字节即可（A 紧跟 D，几乎立即到）。"""
+        if self._fd is None:
+            return
+        end = time.time() + window
+        while time.time() < end:
+            r, _, _ = select.select([self._fd], [], [], 0.05)
+            if self._fd in r:
+                try:
+                    if not os.read(self._fd, 65536):
+                        break
+                except OSError:
+                    break
+            else:
+                break
+
+    def run_fallback(self, command: str, echo: bool = True) -> Tuple[int, str]:
+        """降级模式：每条命令 sh -c 独立 pty（=旧行为，无状态）。复用 prompt 的实现。"""
+        from .prompt import run_captured_tty
+        return run_captured_tty(command)
+
+    def interrupt(self) -> None:
+        """向常驻 shell 的前台进程组发 SIGINT（卡死/中断兜底）。"""
+        if self._pid is None:
+            return
+        try:
+            os.killpg(os.getpgid(self._pid), _signal.SIGINT)
+        except (OSError, ProcessLookupError):
+            try:
+                os.kill(self._pid, _signal.SIGINT)
+            except OSError:
+                pass
+
+    def close(self) -> None:
+        """关 pty、回收 shell。先发 exit 让它体面退；不退则补 SIGHUP，再 waitpid 收尸，
+        避免残留 zsh -i 僵尸进程（测试反复 new/close 时尤其明显）。"""
+        if self._fd is not None:
+            try:
+                os.write(self._fd, b"exit\n")
+            except OSError:
+                pass
+        if self._pid is not None:
+            # 给 shell 一点时间处理 exit；还没退就 SIGHUP（pty 挂断信号）补一刀
+            deadline = time.time() + 0.5
+            while time.time() < deadline:
+                try:
+                    done, _ = os.waitpid(self._pid, os.WNOHANG)
+                except OSError:
+                    break
+                if done:
+                    break
+                time.sleep(0.02)
+            else:
+                try:
+                    os.kill(self._pid, _signal.SIGHUP)
+                except OSError:
+                    pass
+            try:
+                os.waitpid(self._pid, 0)
+            except OSError:
+                pass
+            self._pid = None
+        if self._fd is not None:
+            try:
+                os.close(self._fd)
+            except OSError:
+                pass
+            self._fd = None
+        # 清掉 spawn 产生的临时 rc（zsh 的 ZDOTDIR 目录 / bash 的 .bashrc 文件）
+        for p in self._tmp_paths:
+            try:
+                if os.path.isdir(p):
+                    import shutil
+                    shutil.rmtree(p, ignore_errors=True)
+                elif os.path.exists(p):
+                    os.unlink(p)
+            except OSError:
+                pass
+        self._tmp_paths.clear()
+
+
+# ---- 模块级便捷接口（供 executor 调，测试可 patch）----
+
+def run_persistent(command: str, capture: bool = True,
+                   interactive_stdin: bool = False, echo: bool = True) -> Tuple[int, str]:
+    return ShellBackend.get().run(command, capture, interactive_stdin, echo)
+
+
+def backend_cwd() -> str:
+    return ShellBackend.get().cwd

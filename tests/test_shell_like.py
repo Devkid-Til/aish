@@ -26,56 +26,64 @@ def ag_tmp(monkeypatch, tmp_path):
     yield agent_mod
 
 
-# ---- cd 持久化 ----
+# ---- cd（走常驻 shell，cwd 经 OSC7 读回）----
 
-def test_is_cd_detects_plain_cd(ag_tmp):
+def _fake_backend(monkeypatch, cwd_after):
+    """桩一个常驻 shell 后端：cd 后 cwd 变为 cwd_after，模拟 OSC7 已读回。"""
+    import aish.shell_backend as sb
+    class _B:
+        available = True
+        _cwd = cwd_after
+        @property
+        def cwd(self): return self._cwd
+    b = _B()
+    monkeypatch.setattr(sb.ShellBackend, "_instance", b)
+    monkeypatch.setattr(sb, "run_persistent",
+                        lambda c, echo=True: (0, ""))
+    return b
+
+
+def test_cd_goes_to_persistent_shell(ag_tmp, tmp_path, monkeypatch):
+    """cd 不再主进程拦截，而是直通常驻 shell；命令被执行（run_persistent 收到 cd）。"""
+    import aish.shell_backend as sb
+    target = tmp_path / "sub"; target.mkdir()
+    sent = []
+    class _B:
+        available = True
+        _cwd = str(target)
+        @property
+        def cwd(self): return self._cwd
+    monkeypatch.setattr(sb.ShellBackend, "_instance", _B())
+    monkeypatch.setattr(sb, "run_persistent",
+                        lambda c, capture=True, interactive_stdin=False, echo=True: sent.append(c) or (0, ""))
     ag = ag_tmp
-    assert ag._is_cd("cd /usr") is True
-    assert ag._is_cd("cd") is True
-    assert ag._is_cd("cd ..") is True
-    assert ag._is_cd("ls") is False
-    assert ag._is_cd("cd /usr && ls") is False   # 串联的不拦截（子进程一次性 cd）
+    ag.handle_input(f"cd {target}", None, Memory())
+    assert sent == [f"cd {target}"]            # cd 真发给了常驻 shell
 
 
-def test_cd_changes_main_process_dir(ag_tmp, tmp_path, monkeypatch):
-    """cd 后主进程 cwd 真的变了（不再随子进程退出失效）。"""
-    import os
-    ag = ag_tmp
-    target = tmp_path / "sub"
-    target.mkdir()
-    start = os.getcwd()
-    try:
-        ag.handle_input(f"cd {target}", None, Memory())
-        assert os.getcwd() == str(target)         # 主进程目录已变
-    finally:
-        os.chdir(start)
+def test_prompt_dir_follows_shell_cwd(ag_tmp, tmp_path, monkeypatch):
+    """提示符目录跟随常驻 shell 的 cwd（cd 后经 OSC7 读回），而非主进程 os.getcwd()。"""
+    import aish.context as ctx
+    target = tmp_path / "mydir"; target.mkdir()
+    _fake_backend(monkeypatch, str(target))
+    pc = ctx.prompt_context()
+    assert pc["dir"] == "mydir"                # 显示 shell 的当前目录
 
 
-def test_cd_bad_dir_reports_error(ag_tmp, capsys):
-    """cd 到不存在的目录：报错（不退 REPL），退出码非 0 进记忆。"""
+def test_cd_error_output_from_shell(ag_tmp, monkeypatch):
+    """cd 到不存在目录：常驻 shell 返回非 0 与错误文本，进记忆。"""
+    import aish.shell_backend as sb
+    class _B:
+        available = True
+        @property
+        def cwd(self): return "/"
+    monkeypatch.setattr(sb.ShellBackend, "_instance", _B())
+    monkeypatch.setattr(sb, "run_persistent",
+                        lambda c, capture=True, interactive_stdin=False, echo=True: (1, "cd: no such file or directory: /no/such\n"))
     ag = ag_tmp
     mem = Memory()
-    ag.handle_input("cd /no/such/dir/xyz", None, mem)
-    out = capsys.readouterr().out
-    assert "没有那个目录" in out
+    ag.handle_input("cd /no/such", None, mem)
     assert mem.turns[-1].exit_code == 1
-
-
-def test_cd_dash_returns_to_previous(ag_tmp, tmp_path, monkeypatch):
-    """cd - 回到上一个目录（OLDPWD）。"""
-    import os
-    ag = ag_tmp
-    a = tmp_path / "a"; a.mkdir()
-    b = tmp_path / "b"; b.mkdir()
-    start = os.getcwd()
-    try:
-        os.chdir(a)
-        ag.handle_input(f"cd {b}", None, Memory())
-        assert os.getcwd() == str(b)
-        ag.handle_input("cd -", None, Memory())
-        assert os.getcwd() == str(a)
-    finally:
-        os.chdir(start)
 
 
 # ---- Tab 补全 ----

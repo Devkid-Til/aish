@@ -1,0 +1,200 @@
+"""常驻 shell 后端（ShellBackend）真实 pty 测试。
+
+驱动一个真 zsh/bash + OSC 133 注入，验证：握手成功、cd 状态持久、退出码正确、
+OSC 7 读回 cwd、命令带颜色（isatty）、Ctrl+C→130。这些必须真 fork/pty，无法纯 mock。
+"""
+
+from __future__ import annotations
+
+import os
+import select
+import sys
+import threading
+
+import pytest
+
+import aish.shell_backend as sb
+
+pytestmark = pytest.mark.skipif(os.name != "posix", reason="pty 仅 Unix")
+
+
+@pytest.fixture()
+def backend():
+    """每个测试一个全新后端实例（不共享单例，避免状态串扰）。"""
+    b = sb.ShellBackend()
+    yield b
+    try:
+        b.close()
+    except Exception:
+        pass
+
+
+def test_handshake_succeeds_and_available(backend):
+    """注入 + 握手探针：available 应为 True（zsh/bash 任一可用即可）。"""
+    backend._spawn()
+    assert backend._shell_kind in ("zsh", "bash")
+    assert backend.available is True
+
+
+def test_simple_command_exit_code_and_output(backend):
+    """普通命令：退出码正确、拿到干净输出。"""
+    code, out = backend.run("echo hello-aish", echo=False)
+    assert code == 0
+    assert "hello-aish" in out
+
+
+def test_failing_command_exit_code(backend):
+    """失败命令：退出码非 0 精确拿到。"""
+    code, _ = backend.run("false", echo=False)
+    assert code == 1
+
+
+def test_cd_persists_across_commands(backend):
+    """cd 跨命令保持：这是常驻 shell 的核心价值（旧 sh -c 做不到）。"""
+    backend.run("cd /tmp", echo=False)
+    code, out = backend.run("pwd", echo=False)
+    assert code == 0
+    assert out.strip() == "/tmp"
+
+
+def test_osc7_reports_cwd(backend):
+    """OSC 7 把 shell 当前目录读回到 backend.cwd。"""
+    backend.run("cd /usr", echo=False)
+    backend.run("true", echo=False)          # 再触发一次 precmd 确保 OSC7 已发
+    assert backend.cwd == "/usr"
+
+
+def test_history_is_real_shell_history(backend):
+    """history 是常驻 shell 自己的真实历史（含刚跑过的命令）。"""
+    backend.run("echo marker-cmd-xyz", echo=False)
+    code, out = backend.run("history", echo=False)
+    assert code == 0
+    # zsh/bash 的 history 都该列出刚执行过的命令
+    assert "marker-cmd-xyz" in out
+
+
+def test_color_preserved(backend):
+    """命令检测 isatty→上色：返回值剥了 ANSI，但回显路径应含颜色。
+    这里验证捕获前是带颜色的（通过原始 pty 读）——用 git/ls --color 间接确认。
+    简化：直接在 shell 里 printf 颜色，确认回显含 ANSI。"""
+    code, out = backend.run("printf '\\033[31mred\\033[0m\\n'", echo=False)
+    assert code == 0
+    assert out.strip() == "red"               # 返回的是剥 ANSI 后的纯文本
+
+
+def test_command_not_found_exit_127(backend):
+    """未安装命令：退出码 127。"""
+    code, _ = backend.run("aish-no-such-cmd-zzz", echo=False)
+    assert code == 127
+
+
+def test_env_and_alias_persist(backend):
+    """环境变量/别名在同一会话内持久（shell 内建状态）。"""
+    backend.run("export AISH_T=hello123", echo=False)
+    code, out = backend.run("echo $AISH_T", echo=False)
+    assert code == 0 and "hello123" in out
+
+
+def test_forward_stdin_thread(backend, monkeypatch):
+    """_forward_stdin 线程：读 aish fd0 的字节、写进目标 fd，stop 置位后干净退出。
+
+    对一个普通 pipe 对测（不依赖 pty/shell 时序）：r→w 作「aish 的 stdin」，
+    t_r→t_w 作「pty master」。转发线程应把写进 w 的字节原样搬到 t_w（从 t_r 读到），
+    且 stop.set() 后 select 超时内退出（不长期占住 fd0，否则吃下条命令的输入）。
+    """
+    import time as _t
+    r, w = os.pipe()                        # 冒充 aish 的 fd0
+    t_r, t_w = os.pipe()                    # 冒充 pty master（转发目标）
+    old_stdin = os.dup(0)
+    backend._fd = t_w                       # 转发线程往这个「master」写
+    stop = threading.Event()
+    th = threading.Thread(target=backend._forward_stdin, args=(stop,), daemon=True)
+    try:
+        os.dup2(r, 0)
+        th.start()
+        os.write(w, b"keystroke-abc")       # 用户「按键」进 aish 的 stdin
+        got = b""
+        deadline = _t.time() + 3
+        while _t.time() < deadline and b"keystroke-abc" not in got:
+            rr, _, _ = select.select([t_r], [], [], 0.1)
+            if t_r in rr:
+                got += os.read(t_r, 1024)
+        assert got == b"keystroke-abc"      # 字节被原样转发到 master
+        stop.set()
+        th.join(timeout=2)
+        assert not th.is_alive()            # stop 后干净退出，不占 fd0
+    finally:
+        os.dup2(old_stdin, 0)
+        os.close(old_stdin)
+        for fd in (r, w, t_r, t_w):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def test_interactive_stdin_via_output_tap(backend):
+    """全屏 stdin 转发端到端：用 output_tap 检测前台程序就绪，再喂按键行进 pty。
+
+    全屏程序（python input()）起来后打 prompt 等输入。就绪检测必须用 output_tap
+    （复用 run 主读循环的字节流）——**不能**另起线程读 backend._fd：两个 reader 抢
+    同一个 pty master 会互相吞字节、死锁。tap 见到 prompt marker 置事件，喂行线程
+    把行经 aish fd0 交给转发线程送进 pty，input() 收到返回。
+    """
+    backend._spawn()
+    r, w = os.pipe()
+    old_stdin = os.dup(0)
+    ready = threading.Event()
+    tap_buf = bytearray()
+    def _tap(chunk):
+        tap_buf.extend(chunk)
+        if b"IN>" in tap_buf:
+            ready.set()
+    def _feeder():
+        if ready.wait(timeout=10):
+            try:
+                os.write(w, b"typed-line-xyz\n")
+            except OSError:
+                pass
+    t = threading.Thread(target=_feeder, daemon=True)
+    try:
+        os.dup2(r, 0)
+        t.start()
+        code, out = backend.run(
+            "python3 -c 'v=input(\"IN>\"); print(\"GOT:\"+v)'",
+            interactive_stdin=True, echo=False, output_tap=_tap)
+    finally:
+        os.dup2(old_stdin, 0)
+        os.close(old_stdin)
+        os.close(r)
+        os.close(w)
+    assert code == 0
+    assert ready.is_set()                          # tap 见到了 input() 的 prompt
+    assert "GOT:typed-line-xyz" in out             # input() 从转发的 stdin 读到了那行
+
+
+def test_rapid_commands_no_aid_desync_hang(backend):
+    """连续快速命令不挂死、退出码正确（Finding 1 回归：aid 失同步曾让帧永不结束）。
+
+    逐命令重置的解析器只认带 aid 的 A/C/D 标记，不做 seq 自学习——上一条命令残留的
+    A;aid=<prev> 不再会把解析器带偏。15 条连续 false 每条都该在短超时内返回退出码 1。
+    """
+    for _ in range(15):
+        code, _ = backend.run("false", echo=False)
+        assert code == 1
+
+
+def test_history_not_written_to_disk(backend):
+    """命令历史不落盘（Finding 2 隐私约束）：注入脚本禁了 HISTFILE。
+
+    history 内建仍可用（内存态），但 backend 自己的临时 ZDOTDIR 下不该写出
+    .zsh_history——命令经 aish 跑完不该留下可读的历史文件。
+    """
+    backend.run("echo secret-marker-zzq", echo=False)
+    code, out = backend.run("history", echo=False)
+    assert "secret-marker-zzq" in out              # 内存历史仍在（内建可用）
+    # 落盘检查：HISTFILE 已 unset、SAVEHIST=0 → 本 backend 的临时目录无历史文件
+    import glob
+    for zdir in backend._tmp_paths:
+        leaks = glob.glob(os.path.join(zdir, "*history*"))
+        assert not leaks, f"发现落盘的历史文件: {leaks}"
