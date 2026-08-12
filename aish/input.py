@@ -23,8 +23,10 @@ from prompt_toolkit import PromptSession
 from prompt_toolkit.auto_suggest import AutoSuggestFromHistory
 from prompt_toolkit.completion import Completer, Completion
 from prompt_toolkit.document import Document
+from prompt_toolkit.filters import Condition
 from prompt_toolkit.formatted_text import ANSI
 from prompt_toolkit.history import InMemoryHistory
+from prompt_toolkit.key_binding import KeyBindings
 
 from . import completion as _comp
 
@@ -64,6 +66,35 @@ class AishCompleter(Completer):
 _history = InMemoryHistory()
 
 
+def _make_key_bindings() -> KeyBindings:
+    """Tab 智能分派：有幽灵建议时优先采纳它，否则走常规补全。
+
+    默认下 prompt_toolkit 把 Tab 绑给补全器；而 AutoSuggestFromHistory 的灰色幽灵
+    建议只能用 →/End/Ctrl+F 采纳——于是「幽灵建议可见时按 Tab」会去开补全菜单
+    （光标后没文本时菜单还是空的），幽灵建议永远吃不掉（用户反馈「只能看不能用」）。
+    这里给 Tab 加条件：有幽灵建议 → 采纳幽灵建议；没有 → 正常补全。
+    """
+    kb = KeyBindings()
+
+    @Condition
+    def _suggestion_available() -> bool:
+        from prompt_toolkit.application import get_app
+        buf = get_app().current_buffer
+        return (buf.suggestion is not None
+                and len(buf.suggestion.text) > 0
+                and buf.document.is_cursor_at_the_end)
+
+    @kb.add("tab", filter=_suggestion_available)
+    def _accept_suggestion(event) -> None:
+        # 与官方 fish 式采纳一致：把幽灵建议文本插进 buffer（Buffer 无公开 accept 方法）
+        buf = event.current_buffer
+        suggestion = buf.suggestion
+        if suggestion:
+            buf.insert_text(suggestion.text)
+
+    return kb
+
+
 def _make_session() -> PromptSession:
     """构建主 REPL 会话：历史 + 补全 + 幽灵建议。"""
     return PromptSession(
@@ -71,6 +102,7 @@ def _make_session() -> PromptSession:
         completer=AishCompleter(),
         auto_suggest=AutoSuggestFromHistory(),
         complete_while_typing=False,   # 仅 Tab 触发补全（幽灵建议已给即时反馈，不弹窗打扰）
+        key_bindings=_make_key_bindings(),
     )
 
 
