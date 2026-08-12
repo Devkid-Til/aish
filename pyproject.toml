@@ -19,6 +19,10 @@ dependencies = [
     "prompt_toolkit>=3.0",
     # AI 输出的 Markdown 渲染 + 命令输出的折叠/分页展示。
     "rich>=13",
+    # 全屏程序的内存屏幕仿真：全屏命令（vim/top/less）的字节不直泼真终端，而是喂给
+    # pyte 的 Screen 维护一块 cols×lines 内存屏（光标/alt-screen/颜色全在内存里），
+    # aish 把这块屏作为唯一真相源差量渲染到真终端——光标永远精确，不再有残屏。
+    "pyte>=0.8",
 ]
 
 [project.optional-dependencies]

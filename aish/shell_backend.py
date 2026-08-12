@@ -25,6 +25,7 @@ import os
 import pty as _pty
 import select
 import signal as _signal
+import struct
 import threading
 import time
 from typing import List, Optional, Tuple
@@ -40,6 +41,35 @@ IDLE = "idle"            # 帧外（命令刚结束/尚未开始）
 IN_PROMPT = "prompt"     # A→B：shell 自己的提示符段——不回显不捕获（否则与 aish 提示符重复）
 IN_CMD = "cmd"           # B→C：命令回显/行编辑控制序列——回显但不进干净输出
 IN_OUTPUT = "output"     # C→D：干净输出——回显 + 捕获
+
+
+def _real_tty_size() -> Tuple[int, int]:
+    """读真终端 (rows, cols)。非 TTY 时给一个合理兜底（80×24），绝不返回 0×0。
+
+    全屏程序（vim/top）拿 0×0 会按 80×24 兜底、不换行——aish 的 pty 必须与真终端
+    尺寸一致，pyte 内存屏也用同一尺寸，三者对齐渲染才不错位。
+    """
+    try:
+        sz = os.get_terminal_size(1)         # 以 stdout 为准（aish 输出到它）
+        if sz.columns > 0 and sz.lines > 0:
+            return sz.lines, sz.columns
+    except OSError:
+        pass
+    return 24, 80
+
+
+def _set_winsize(fd: int, rows: int, cols: int) -> None:
+    """把 pty master 的窗口尺寸设为 rows×cols（TIOCSWINSZ）。
+
+    winsize 结构是 unsigned short 四元组 (rows, cols, xpixel, ypixel)。
+    失败静默——尺寸同步是增强，不能因此中断执行。
+    """
+    try:
+        import fcntl
+        import termios
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+    except Exception:
+        pass
 
 
 class OscParser:
@@ -386,6 +416,10 @@ class ShellBackend:
                 os._exit(127)
         self._pid = pid
         self._fd = fd
+        # 同步 pty 尺寸到真终端：全屏程序（vim/top）据 winsize 布局，0×0 会按 80×24
+        # 兜底且不跟随终端宽度。在 spawn 时设一次，全屏命令前再刷新（终端可能已 resize）。
+        rows, cols = _real_tty_size()
+        _set_winsize(self._fd, rows, cols)
         self._drain_startup()
         self._available = self._handshake()
         # 握手成功后，pty 里仍残留探针命令帧尾的 OSC7 + A 标记——排掉，否则
@@ -492,6 +526,21 @@ class ShellBackend:
         self._parser.begin_command()
         captured: List[str] = []
 
+        # 全屏命令：改走「内存屏渲染」通路——pty 字节不直泼真终端，而是喂给 pyte 的
+        # Screen（一块 cols×lines 内存字符网格），aish 把它差量渲染到真终端、光标永远
+        # 精确。OSC 133 分帧（退出码/cwd）与 stdin 转发、raw 模式、Ctrl+C 全部保留。
+        # pyte 不可用（未装）时回落旧的直泼行为，绝不让全屏命令因渲染器缺失而跑不了。
+        overlay = None
+        if interactive_stdin:
+            rows, cols = _real_tty_size()
+            _set_winsize(self._fd, rows, cols)
+            try:
+                from .fullscreen import FullscreenOverlay
+                overlay = FullscreenOverlay(rows, cols)
+                overlay.enter()
+            except Exception:
+                overlay = None                 # 渲染器起不来 → 直泼兜底
+
         # 全屏：主进程终端 raw + stdin 转发线程
         stop_fwd = threading.Event()
         fwd_thread = None
@@ -505,6 +554,8 @@ class ShellBackend:
         try:
             os.write(self._fd, command.encode() + b"\n")
         except OSError:
+            if overlay is not None:
+                overlay.exit()
             self._teardown_fullscreen(stop_fwd, fwd_thread, old_termios)
             return self.run_fallback(command, echo=echo)
 
@@ -519,7 +570,15 @@ class ShellBackend:
                         break
                     if not chunk:
                         break
-                    visible, events = self._parser.feed(chunk.decode("utf-8", "replace"))
+                    if overlay is not None:
+                        # 全屏内存屏通路：原始字节喂 pyte Screen + 差量渲染，不直泼。
+                        # OSC 133 控制序列会让 Screen 出几个无用脏格，但全屏程序自己
+                        # 进 alt-screen 时会清屏重画覆盖掉，无害。解析器仍需喂（拿退出码）。
+                        overlay.feed(chunk)
+                        _, events = self._parser.feed(chunk.decode("utf-8", "replace"))
+                        visible = ""
+                    else:
+                        visible, events = self._parser.feed(chunk.decode("utf-8", "replace"))
                     if output_tap is not None:
                         output_tap(chunk)   # 就绪检测等观察用；复用主循环字节流
                     if echo and visible:
@@ -539,6 +598,8 @@ class ShellBackend:
             # 终端直接把 SIGINT 给了 aish（边角）：转发进 pty 前台组
             self.interrupt()
         finally:
+            if overlay is not None:
+                overlay.exit()                 # aish 主动离开 alt-screen，回提示符画面
             self._teardown_fullscreen(stop_fwd, fwd_thread, old_termios)
         code = self._parser.exit_code if self._parser.exit_code is not None else 0
         from .prompt import _strip_ansi
