@@ -709,34 +709,51 @@ class ShellBackend:
             except OSError:
                 pass
 
+    def _reap_with_timeout(self, timeout: float) -> bool:
+        """在 timeout 秒内非阻塞轮询收尸 shell。已退出返回 True，超时仍活着返回 False。
+
+        替代 waitpid(pid, 0) 的无限阻塞——close/退出路径绝不允许永久卡住。
+        """
+        if self._pid is None:
+            return True
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                done, _ = os.waitpid(self._pid, os.WNOHANG)
+            except OSError:
+                return True                  # 已被收掉/不存在 → 当作已退
+            if done:
+                return True
+            time.sleep(0.02)
+        return False
+
     def close(self) -> None:
-        """关 pty、回收 shell。先发 exit 让它体面退；不退则补 SIGHUP，再 waitpid 收尸，
-        避免残留 zsh -i 僵尸进程（测试反复 new/close 时尤其明显）。"""
+        """关 pty、回收 shell。发 exit 让它体面退；不退则逐步升级 SIGHUP→SIGKILL。
+
+        硬性保证「绝不无限阻塞」：此前收尾用 os.waitpid(pid, 0) 无限等——若 shell 没
+        被 exit/SIGHUP 杀死（典型：跑过 sudo 后 pty termios 被改、shell 没收到挂断），
+        主进程就永久卡死在 waitpid，用户 Ctrl+D 退不出、只能 Ctrl+C（此时 KeyboardInterrupt
+        还会在 atexit 里抛栈）。改为全程带超时的轮询，逐级升级到 SIGKILL，到点必退。
+        """
         if self._fd is not None:
             try:
                 os.write(self._fd, b"exit\n")
             except OSError:
                 pass
         if self._pid is not None:
-            # 给 shell 一点时间处理 exit；还没退就 SIGHUP（pty 挂断信号）补一刀
-            deadline = time.time() + 0.5
-            while time.time() < deadline:
+            # 逐级升级：先等 exit 生效（0.5s），再 SIGHUP（等 0.3s），最后 SIGKILL 兜底。
+            # 每一级都用带超时的轮询收尸，绝不用 waitpid(pid, 0) 无限阻塞。
+            if not self._reap_with_timeout(0.5):
                 try:
-                    done, _ = os.waitpid(self._pid, os.WNOHANG)
-                except OSError:
-                    break
-                if done:
-                    break
-                time.sleep(0.02)
-            else:
-                try:
-                    os.kill(self._pid, _signal.SIGHUP)
+                    os.kill(self._pid, _signal.SIGHUP)   # pty 挂断信号
                 except OSError:
                     pass
-            try:
-                os.waitpid(self._pid, 0)
-            except OSError:
-                pass
+                if not self._reap_with_timeout(0.3):
+                    try:
+                        os.kill(self._pid, _signal.SIGKILL)  # 兜底强杀，不可忽略
+                    except OSError:
+                        pass
+                    self._reap_with_timeout(0.3)             # 收尸（死进程瞬间可收）
             self._pid = None
         if self._fd is not None:
             try:
