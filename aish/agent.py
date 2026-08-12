@@ -97,39 +97,42 @@ def _diagnose(command: str, output: str, cfg: BackendConfig) -> None:
             print(f"{C.GRAY}已取消。{C.RESET}")
 
 
-def _explain_last_command(cfg: BackendConfig, memory: Memory | None = None) -> None:
-    """裸 ?（含全角）：解读/诊断「上一条被执行的命令」。
+def _explain_last_command(cfg: BackendConfig, memory: Memory | None = None) -> bool:
+    """裸 ?（含全角）的中间态处理。返回 True=已在此处理，False=交回给 agentic loop。
 
-    一律基于上一条命令的真实（命令/退出码/输出）回答，不让 AI 看着记忆自由指代。
-    成功 → 解读输出关键内容；失败 → 说明原因 + 给修复。结果落记忆供后续指代。
+    语义（用户选定「中间态」）：
+      - 会话里**刚执行过命令** → ? 优先解读那条（用真实命令/退出码/输出，指代最准）。
+      - **没有最近命令**（纯聊天/概念讨论）→ 返回 False，? 交给 AI 看完整上下文自由
+        发挥（此时的 ? 更像「嗯？/展开/继续」），由重构后的干净 prompt + 修复后的
+        记忆保证指代不跑偏。
     """
     from .render import last_command, render_markdown
     last = last_command()
     cmd = last["command"]
     if not cmd:
-        print(f"{C.GRAY}（还没有可解读的命令——先执行一条，再用 ? 让我解读它。）{C.RESET}")
-        return
+        return False                          # 没有上一条命令 → 交 AI 自由发挥
     if cfg is None or cfg.provider == "none":
         print(f"{C.YELLOW}仅命令模式下无法解读（需配置 AI 后端）。{C.RESET}")
         print(f"{C.GRAY}上一条命令：{cmd}（退出码 {last['code']}）{C.RESET}")
-        return
+        return True
     print(f"{C.GRAY}🤖 解读 `{cmd}` …{C.RESET}")
     try:
         from .llm import explain_command
         result = explain_command(cmd, int(last["code"] or 0), str(last["output"] or ""), cfg)
     except LLMError as e:
         print(f"{C.RED}❌ {e}{C.RESET}")
-        return
+        return True
     except KeyboardInterrupt:
         print(f"\n{C.GRAY}已取消。{C.RESET}")
-        return
+        return True
     if not result:
         print(f"{C.RED}❌ AI 没能给出解读。{C.RESET}")
-        return
+        return True
     render_markdown(result)
     # 落记忆：这轮的问与答（用户问 ?、AI 解读上一条），供后续「它/刚才」指代。
     if memory is not None:
         _rec.record_answer(memory, f"?（解读 {cmd}）", result)
+    return True
 
 
 def _execute_checked(command: str, cfg: BackendConfig | None = None,
@@ -228,12 +231,12 @@ def handle_input(user_input: str, cfg: BackendConfig,
     if handled:
         return
 
-    # 裸 ?（含全角 ？）：一律解读/诊断「上一条命令」，不再交给 AI 当自由指代。
-    # 用户跟一条命令后敲 ?，语义几乎总是「刚才那条是什么/为啥那样」——直接基于
-    # 上一条命令的真实输出回答，比让 AI 看着（可能被污染的）记忆瞎猜准得多。
+    # 裸 ?（含全角 ？）的中间态：刚执行过命令 → 解读那条（指代最准）；没有最近命令
+    # → 返回 False，? 落到 agentic loop 交 AI 看完整上下文自由发挥（当「嗯？/继续」用）。
     if text in ("?", "？"):
-        _explain_last_command(cfg, memory)
-        return
+        if _explain_last_command(cfg, memory):
+            return
+        # 无上一条命令：不 return，继续往下走正常路由（? 会进 agentic loop 自由指代）
 
     route = classify(text)
 

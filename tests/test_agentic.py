@@ -281,13 +281,17 @@ def test_bare_question_fullwidth(cfg_tmp, monkeypatch):
     assert explained == [1]                              # 带上真实退出码
 
 
-def test_bare_question_no_prior_command(cfg_tmp, monkeypatch, capfd):
-    """没有任何上一条命令时，裸 ? 给出友好提示，不报错、不调 LLM。"""
+def test_bare_question_no_prior_command_falls_to_ai(cfg_tmp, monkeypatch):
+    """中间态：没有任何上一条命令时，裸 ? 回退给 AI 自由发挥（进 agentic loop）。"""
     _, ag, _, _ = cfg_tmp
     import aish.render as render_mod
-    render_mod.record_last_command(None, None, None)      # 清空
+    render_mod.record_last_command(None, None, None)      # 清空：没有上一条命令
+    from aish.llm import Interpretation
+    seen = []
+    monkeypatch.setattr(ag, "interpret",
+                        lambda text, cfg, history=None: seen.append(text) or Interpretation("answer", "自由解读"))
     ag.handle_input("?", _FakeCfg(), Memory())
-    assert "还没有可解读的命令" in capfd.readouterr().out
+    assert seen == ["?"]          # ? 被交给 AI 自由发挥，而非提示「没有可解读的命令」
 
 
 def test_bare_question_records_answer_turn(cfg_tmp, monkeypatch):
