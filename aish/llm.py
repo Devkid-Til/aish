@@ -314,6 +314,11 @@ _DIAGNOSE_PROMPT = """你是一个终端命令诊断助手。用户执行了一�
 - 常见失败类别对号入座：输出含 "should run as root" / "permission denied" / "Operation not permitted" → 权限不足，修复通常是加 sudo；
   含 "usage:" / "illegal option" → 参数用错；含 "No such process/file" → 操作对象不存在。
 
+**利用对话历史**：给你的 messages 里可能带本次会话的对话记录。若我们之前已经就这条命令/
+这个包得出过结论（比如「ll 是 shell 别名、brew 里没有这个包」），**必须沿用那个结论**，
+不要无视它从零重新分析、更不要给出一个刚刚才被否定过的修复命令（如已说过 brew 装不了，
+却又建议 brew install）。诊断要与已有上下文一致、且更进一步，不是重复或自相矛盾。
+
 输出格式（严格遵守）：
 1. 第一行用「原因：」开头，一句话说明真正失败原因（对应上面的类别，别臆测命令不存在）。
 2. 如果能给出一条修复命令，另起一行用「修复：」开头，只放那一条可执行的命令（不要反引号、不要代码块）。
@@ -323,8 +328,14 @@ _DIAGNOSE_PROMPT = """你是一个终端命令诊断助手。用户执行了一�
 """
 
 
-def diagnose_failure(command: str, output: str, cfg: BackendConfig) -> str:
-    """分析失败命令，返回「原因 + 可选修复命令」的文本。"""
+def diagnose_failure(command: str, output: str, cfg: BackendConfig,
+                     history: Optional[List[dict]] = None) -> str:
+    """分析失败命令，返回「原因 + 可选修复命令」的文本。
+
+    history：可选的对话记忆（memory.to_messages()）。带上它，诊断就能看到「我们刚才
+    已经聊过什么」（比如已结论是「ll 是别名不是 brew 包」），不会与已有上下文矛盾地
+    从零瞎猜——否则用户刚被告知答案，诊断又给出个重复的/错误的「修复」，自相矛盾。
+    """
     from .context import collect
     from datetime import datetime
     ctx = collect()
@@ -333,7 +344,7 @@ def diagnose_failure(command: str, output: str, cfg: BackendConfig) -> str:
     if ctx:
         env += "\n" + ctx
     user_msg += f"\n\n运行环境：\n{env}"
-    return _chat(user_msg, cfg, system=_DIAGNOSE_PROMPT).strip()
+    return _chat(user_msg, cfg, system=_DIAGNOSE_PROMPT, history=history).strip()
 
 
 def explain_command(command: str, code: int, output: str, cfg: BackendConfig) -> str:

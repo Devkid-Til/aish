@@ -67,12 +67,18 @@ def _offer_install(cmd_name: str, rerun: str) -> str:
     return f"命令 `{cmd_name}` 未安装；尝试 `{install_cmd}` 安装但失败（退出码 {code}）。"
 
 
-def _diagnose(command: str, output: str, cfg: BackendConfig) -> None:
-    """命令失败后按 ? 触发：AI 分析原因并给修复建议。"""
+def _diagnose(command: str, output: str, cfg: BackendConfig,
+              memory: Memory | None = None) -> None:
+    """命令失败后按 ? 触发：AI 分析原因并给修复建议。
+
+    memory：可选对话记忆——传给诊断让 AI 看到「我们刚才聊过什么」，避免与已有上下文
+    矛盾地瞎猜（否则用户刚被告知答案，诊断又给出重复/错误的「修复」，自相矛盾）。
+    """
     print(f"{C.GRAY}🤖 AI 分析中…{C.RESET}")
     try:
         from .llm import diagnose_failure
-        result = diagnose_failure(command, output, cfg)
+        history = memory.to_messages() if memory is not None else None
+        result = diagnose_failure(command, output, cfg, history=history)
     except LLMError as e:
         print(f"{C.RED}❌ {e}{C.RESET}")
         return
@@ -92,7 +98,7 @@ def _diagnose(command: str, output: str, cfg: BackendConfig) -> None:
         risk = assess_risk(fix)
         print(f"{C.BLUE}💡 修复命令{C.RESET} {C.BOLD}{fix}{C.RESET}")
         if confirm(fix, risk):
-            _execute_checked(fix, cfg)
+            _execute_checked(fix, cfg, memory=memory)
         else:
             print(f"{C.GRAY}已取消。{C.RESET}")
 
@@ -136,11 +142,12 @@ def _explain_last_command(cfg: BackendConfig, memory: Memory | None = None) -> b
 
 
 def _execute_checked(command: str, cfg: BackendConfig | None = None,
-                     display=None) -> tuple[int, str]:
+                     display=None, memory: Memory | None = None) -> tuple[int, str]:
     """执行命令并处理失败：未安装 → 安装引导；其它失败 → 可按 ? 诊断。
 
     display：可选输出展示回调（透传 run_captured）。AI 生成的命令传入折叠展示，
     用户自己敲的命令默认 None 全量回显。返回 (退出码, 输出) 供登记进记忆。
+    memory：可选对话记忆，透传给 ? 触发的诊断（让诊断看到对话上下文，不自相矛盾）。
     """
     code, out = run_captured(command, display=display)
     # 登记「上一条被执行的命令」供裸 ? 解读/诊断（无论成功失败、无论直通还是 AI 生成）。
@@ -171,7 +178,7 @@ def _execute_checked(command: str, cfg: BackendConfig | None = None,
         ans = _ask(f"{C.GRAY}按 ? 让 AI 分析原因，其它键跳过：{C.RESET}")
         # 兼容全角问号：中文输入法下 ? 常打成 ？，不兼容会被当成「其它键」静默跳过
         if ans in ("?", "？"):
-            _diagnose(command, out, cfg)
+            _diagnose(command, out, cfg, memory=memory)
     return code, out
 
 
@@ -246,7 +253,8 @@ def handle_input(user_input: str, cfg: BackendConfig,
 
     if route == Route.COMMAND:
         # 用户自己敲的命令直接执行；同时记进记忆（系统状态变了，AI 后续该知道）
-        code, out = _execute_checked(text, cfg)
+        # 传 memory：失败按 ? 诊断时，诊断能看到对话上下文（不与已聊过的结论矛盾）。
+        code, out = _execute_checked(text, cfg, memory=memory)
         from .executor import is_fullscreen_command
         _rec.record_user_command(memory, text, code, out,
                                  fullscreen=is_fullscreen_command(text))
@@ -399,7 +407,8 @@ def handle_input(user_input: str, cfg: BackendConfig,
             executed_cmds.add(command)
             code, out = _execute_checked(
                 command, cfg,
-                display=lambda t: render_output(t, command, 0))
+                display=lambda t: render_output(t, command, 0),
+                memory=memory)
             record_last(command, out)
             if code == 0:
                 code_success_seen = True             # 已有成功执行：再重复同一条将触发硬刹车

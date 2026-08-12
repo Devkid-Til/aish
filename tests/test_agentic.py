@@ -224,7 +224,7 @@ def _run_failed_and_answer(ag, monkeypatch, answer):
     monkeypatch.setattr(ag, "run_captured", lambda cmd, display=None: (1, "boom"))
     monkeypatch.setattr(ag, "missing_command", lambda code, out: None)
     monkeypatch.setattr(ag, "_ask", lambda prompt: answer)
-    monkeypatch.setattr(ag, "_diagnose", lambda cmd, out, cfg: diagnosed.append(cmd))
+    monkeypatch.setattr(ag, "_diagnose", lambda cmd, out, cfg, memory=None: diagnosed.append(cmd))
     ag._execute_checked("false", _FakeCfg())
     return diagnosed
 
