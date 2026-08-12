@@ -493,12 +493,18 @@ class ShellBackend:
 
     def run(self, command: str, capture: bool = True,
             interactive_stdin: bool = False, echo: bool = True,
-            output_tap=None) -> Tuple[int, str]:
+            output_tap=None, mask_output: bool = False) -> Tuple[int, str]:
         """在常驻 shell 里跑一条命令，返回 (退出码, 剥 ANSI 的干净输出)。
 
         capture=False（全屏）：丢弃捕获、out 返回 ""，但仍实时回显。
         echo=False（AI LOOK）：不实时回显（外层 display 折叠处理）。
         注入不可用时回落 run_fallback。
+
+        mask_output=True（sudo/su/ssh 等密码提示命令）：stdin 已转发（用户的按键能进
+        pty 作密码输入），但 pty 的输出**不透明显示**（隐形渲染）——密码提示这类命令
+        会把终端行规范切成无回显逐键模式，aish 侧每读一段输出就把真终端光标挪回行首，
+        用户敲的密码因此不在真终端留痕（既不明码、也不星号）。命令的正常输出仍进捕获
+        （剥 ANSI 后供记忆/回喂），且 echo 仍为真时实时回显。
 
         output_tap：可选回调 fn(chunk:str)，主读循环每读到一段**原始 pty 字节**就调它。
         用于「全屏程序就绪检测」这类需要在命令运行中观察输出的场景（测试/冒烟据
@@ -509,16 +515,20 @@ class ShellBackend:
         if not self._available or self._fd is None:
             return self.run_fallback(command, echo=echo)
         return self._run_persistent(command, capture, interactive_stdin, echo,
-                                    output_tap=output_tap)
+                                    output_tap=output_tap, mask_output=mask_output)
 
     def _run_persistent(self, command: str, capture: bool,
                         interactive_stdin: bool, echo: bool,
-                        output_tap=None) -> Tuple[int, str]:
+                        output_tap=None, mask_output: bool = False) -> Tuple[int, str]:
         """常驻 shell 执行：写命令→按 OSC 133 切帧→收退出码。带卡死兜底。
 
         interactive_stdin=True（全屏命令 vim/top）：起后台线程把 aish 的 stdin 转发
         进 pty（用户按键成为全屏程序输入），同时把主进程终端设为 raw——全屏程序自己
         管 echo/行编辑，主进程 terminal 必须配合否则按键被 canonical 缓冲进不去。
+
+        mask_output=True（sudo 密码提示，与 interactive_stdin 同开但**不**进 alt-screen）：
+        stdin 照常转发，但渲染走「遮罩」而非内存屏——把 pty 输出绘到真终端行首后立刻
+        把光标挪回行首，用户敲的密码因此不在真终端留痕。命令正常输出仍进捕获。
         """
         assert self._fd is not None
         # 每命令重置解析器，清上一命令的帧/aid 状态（aid 从本命令首个标记重新自学习）
@@ -530,8 +540,9 @@ class ShellBackend:
         # Screen（一块 cols×lines 内存字符网格），aish 把它差量渲染到真终端、光标永远
         # 精确。OSC 133 分帧（退出码/cwd）与 stdin 转发、raw 模式、Ctrl+C 全部保留。
         # pyte 不可用（未装）时回落旧的直泼行为，绝不让全屏命令因渲染器缺失而跑不了。
+        # mask_output（sudo 密码）不开内存屏——它是行式交互，不是 alt-screen 全屏。
         overlay = None
-        if interactive_stdin:
+        if interactive_stdin and not mask_output:
             rows, cols = _real_tty_size()
             _set_winsize(self._fd, rows, cols)
             try:
@@ -541,7 +552,7 @@ class ShellBackend:
             except Exception:
                 overlay = None                 # 渲染器起不来 → 直泼兜底
 
-        # 全屏：主进程终端 raw + stdin 转发线程
+        # 全屏/密码提示：主进程终端 raw + stdin 转发线程（密码提示也需逐键转发进 pty）
         stop_fwd = threading.Event()
         fwd_thread = None
         old_termios = None
@@ -577,6 +588,16 @@ class ShellBackend:
                         overlay.feed(chunk)
                         _, events = self._parser.feed(chunk.decode("utf-8", "replace"))
                         visible = ""
+                    elif mask_output:
+                        # 密码提示遮罩通路：stdin 已转发（密码进 pty），但 pty 输出不透
+                        # 明显示——绘出可见文本（让用户看到 "Password:" 提示）后立刻把
+                        # 光标挪回行首。密码提示期间终端是逐键模式，aish 每读一段输出就
+                        # 把光标拉回行首，用户敲的密码因此不在真终端留痕（既不明码也不
+                        # 星号）。正常输出仍进捕获（剥 ANSI 供记忆/回喂）。
+                        visible, events = self._parser.feed(chunk.decode("utf-8", "replace"))
+                        if echo and visible:
+                            os.write(1, visible.encode("utf-8", "replace") + b"\r")
+                        visible = ""                 # 已带遮罩写完，不走下面的普通回显
                     else:
                         visible, events = self._parser.feed(chunk.decode("utf-8", "replace"))
                     if output_tap is not None:
@@ -739,8 +760,10 @@ class ShellBackend:
 # ---- 模块级便捷接口（供 executor 调，测试可 patch）----
 
 def run_persistent(command: str, capture: bool = True,
-                   interactive_stdin: bool = False, echo: bool = True) -> Tuple[int, str]:
-    return ShellBackend.get().run(command, capture, interactive_stdin, echo)
+                   interactive_stdin: bool = False, echo: bool = True,
+                   mask_output: bool = False) -> Tuple[int, str]:
+    return ShellBackend.get().run(command, capture, interactive_stdin, echo,
+                                  mask_output=mask_output)
 
 
 def backend_cwd() -> str:

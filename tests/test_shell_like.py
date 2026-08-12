@@ -39,7 +39,7 @@ def _fake_backend(monkeypatch, cwd_after):
     b = _B()
     monkeypatch.setattr(sb.ShellBackend, "_instance", b)
     monkeypatch.setattr(sb, "run_persistent",
-                        lambda c, echo=True: (0, ""))
+                        lambda c, echo=True, **kw: (0, ""))
     return b
 
 
@@ -55,7 +55,7 @@ def test_cd_goes_to_persistent_shell(ag_tmp, tmp_path, monkeypatch):
         def cwd(self): return self._cwd
     monkeypatch.setattr(sb.ShellBackend, "_instance", _B())
     monkeypatch.setattr(sb, "run_persistent",
-                        lambda c, capture=True, interactive_stdin=False, echo=True: sent.append(c) or (0, ""))
+                        lambda c, capture=True, interactive_stdin=False, echo=True, **kw: sent.append(c) or (0, ""))
     ag = ag_tmp
     ag.handle_input(f"cd {target}", None, Memory())
     assert sent == [f"cd {target}"]            # cd 真发给了常驻 shell
@@ -79,7 +79,7 @@ def test_cd_error_output_from_shell(ag_tmp, monkeypatch):
         def cwd(self): return "/"
     monkeypatch.setattr(sb.ShellBackend, "_instance", _B())
     monkeypatch.setattr(sb, "run_persistent",
-                        lambda c, capture=True, interactive_stdin=False, echo=True: (1, "cd: no such file or directory: /no/such\n"))
+                        lambda c, capture=True, interactive_stdin=False, echo=True, **kw: (1, "cd: no such file or directory: /no/such\n"))
     ag = ag_tmp
     mem = Memory()
     ag.handle_input("cd /no/such", None, mem)

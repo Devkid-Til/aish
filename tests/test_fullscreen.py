@@ -62,7 +62,7 @@ def test_run_captured_fullscreen_via_persistent_shell(mods):
     seen = {}
     import aish.shell_backend as sb
     orig = sb.run_persistent
-    def fake(command, capture=True, interactive_stdin=False, echo=True):
+    def fake(command, capture=True, interactive_stdin=False, echo=True, **kw):
         seen.update(command=command, capture=capture,
                     interactive_stdin=interactive_stdin, echo=echo)
         return 0, ""
@@ -82,7 +82,7 @@ def test_run_captured_normal_captures_no_stdin(mods):
     seen = {}
     import aish.shell_backend as sb
     orig = sb.run_persistent
-    def fake(command, capture=True, interactive_stdin=False, echo=True):
+    def fake(command, capture=True, interactive_stdin=False, echo=True, **kw):
         seen.update(capture=capture, interactive_stdin=interactive_stdin, echo=echo)
         return 0, "out"
     sb.run_persistent = fake
@@ -100,7 +100,7 @@ def test_run_captured_normal_uses_persistent_shell(mods):
     called = []
     import aish.shell_backend as sb
     orig = sb.run_persistent
-    sb.run_persistent = lambda c, capture=True, interactive_stdin=False, echo=True: called.append((c, echo)) or (0, "ok")
+    sb.run_persistent = lambda c, capture=True, interactive_stdin=False, echo=True, **kw: called.append((c, echo)) or (0, "ok")
     try:
         code, out = ex.run_captured("ls")
     finally:
@@ -115,7 +115,7 @@ def test_run_captured_display_disables_echo(mods):
     seen = {}
     import aish.shell_backend as sb
     orig = sb.run_persistent
-    def fake(c, capture=True, interactive_stdin=False, echo=True):
+    def fake(c, capture=True, interactive_stdin=False, echo=True, **kw):
         seen["echo"] = echo
         return 0, "file1\nfile2"
     sb.run_persistent = fake
@@ -142,3 +142,53 @@ def test_run_captured_persistent_disabled_falls_back(mods, monkeypatch):
     finally:
         P.run_captured_tty = orig_tty
     assert called == ["ls"] and code == 0 and out == "ok"
+
+
+# ---- 密码提示命令（sudo/su/doas）：stdin 转发 + 遮罩显示，不进全屏内存屏 ----
+
+def test_needs_password_prompt_detected(mods):
+    """sudo/su/doas 首词触发密码提示判定；普通命令不触发。"""
+    ex, _ = mods
+    for cmd in ("sudo ls", "sudo vim x", "sudo -l", "su root", "su -", "doas ls"):
+        assert ex.needs_password_prompt(cmd) is True, cmd
+    for cmd in ("ls", "git status", "echo sudo", "cat /etc/sudoers"):
+        assert ex.needs_password_prompt(cmd) is False, cmd
+
+
+def test_run_captured_sudo_forwards_stdin_masked_no_fullscreen(mods):
+    """sudo 命令：interactive_stdin=True（密码进 pty）+ mask_output=True（不透明显示）
+    + capture=True（行式，保留输出）——修复密码明码/输不进/回车无效。"""
+    ex, _ = mods
+    seen = {}
+    import aish.shell_backend as sb
+    orig = sb.run_persistent
+    def fake(command, capture=True, interactive_stdin=False, echo=True, mask_output=False, **kw):
+        seen.update(command=command, capture=capture, interactive_stdin=interactive_stdin,
+                    mask_output=mask_output)
+        return 0, ""
+    sb.run_persistent = fake
+    try:
+        code, out = ex.run_captured("sudo ls")
+    finally:
+        sb.run_persistent = orig
+    assert seen == {"command": "sudo ls", "capture": True,
+                    "interactive_stdin": True, "mask_output": True}
+    assert code == 0
+
+
+def test_run_captured_sudo_fullscreen_prefers_fullscreen(mods):
+    """sudo vim：真实命令是全屏 → 走全屏内存屏（capture=False），不走密码遮罩。"""
+    ex, _ = mods
+    seen = {}
+    import aish.shell_backend as sb
+    orig = sb.run_persistent
+    def fake(command, capture=True, interactive_stdin=False, echo=True, mask_output=False, **kw):
+        seen.update(capture=capture, interactive_stdin=interactive_stdin, mask_output=mask_output)
+        return 0, ""
+    sb.run_persistent = fake
+    try:
+        ex.run_captured("sudo vim a.py")
+    finally:
+        sb.run_persistent = orig
+    # 全屏优先：capture=False（丢涂鸦），mask_output=False（进 alt-screen 而非遮罩）
+    assert seen == {"capture": False, "interactive_stdin": True, "mask_output": False}

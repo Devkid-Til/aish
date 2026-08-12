@@ -312,6 +312,27 @@ def is_fullscreen_command(command: str) -> bool:
     return first in _FULLSCREEN_COMMANDS
 
 
+# 会触发「交互式密码提示」的命令：首词是 sudo/su/doas，或经这些包装器套了别的命令。
+# 它们不在全屏名单里（不接管整个屏幕），但会从 pty 读密码——必须把用户按键转发进 pty，
+# 否则密码输不进、还会被 pty echo 显示成明码。与全屏的区别是渲染：密码提示走遮罩
+# （绘出提示后光标挪回行首），不进 alt-screen 内存屏。
+_PRIV_PROMPT_WRAPPERS = {"sudo", "su", "doas"}
+
+
+def needs_password_prompt(command: str) -> bool:
+    """判断命令是否可能触发交互式密码提示（sudo/su/doas…）。
+
+    与 is_fullscreen_command 互补：全屏取真实命令（剥包装器）判断，本判断看**首词**
+    是不是提权包装器。命中 → 执行时 interactive_stdin=True（按键转发进 pty 作密码
+    输入）+ mask_output=True（不透明显示，密码不在真终端留痕）。宁可误判（sudo -n
+    无密码时遮罩只是少几行回显，输出仍在）也不漏判（漏了密码就明码+输不进）。
+    """
+    tokens = command.strip().split()
+    if not tokens:
+        return False
+    return tokens[0] in _PRIV_PROMPT_WRAPPERS
+
+
 def run_captured(command: str, display=None, use_tty: bool = True) -> Tuple[int, str]:
     """执行命令并捕获 stdout+stderr，返回 (退出码, 合并输出)。
 
@@ -329,16 +350,21 @@ def run_captured(command: str, display=None, use_tty: bool = True) -> Tuple[int,
         # ——本就是真 pty，is_fullscreen_command 改作「不捕获 + 转发 stdin」的开关：
         # capture=False 丢弃 alt-screen 涂鸦，interactive_stdin=True 把按键转发进 pty
         # （vim 的 hjkl/:wq 来源）。display 非空 → echo=False 走 display 折叠。
+        # sudo/su/doas 等密码提示命令：不进 alt-screen（行式交互，保留输出颜色+捕获），
+        # 但需 interactive_stdin=True（把密码按键转发进 pty）+ mask_output=True（不透
+        # 明显示，密码不在真终端留痕）——否则密码输不进、还被 pty echo 显示成明码。
         import os as _os
         if not _os.environ.get("AISH_NO_PERSISTENT_SHELL"):
             try:
                 from .shell_backend import run_persistent
                 fullscreen = is_fullscreen_command(command)
+                password = needs_password_prompt(command) and not fullscreen
                 code, out = run_persistent(
                     command,
                     capture=not fullscreen,
-                    interactive_stdin=fullscreen,
+                    interactive_stdin=fullscreen or password,
                     echo=(display is None),
+                    mask_output=password,
                 )
                 if display is not None and out:
                     display(out)
