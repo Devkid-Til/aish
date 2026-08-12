@@ -307,7 +307,13 @@ def translate_to_command(natural_text: str, cfg: BackendConfig) -> str:
 
 _DIAGNOSE_PROMPT = """你是一个终端命令诊断助手。用户执行了一条命令但失败了（非零退出码）。根据命令、错误输出和运行环境，分析真正的失败原因并给出修复。
 
-首要原则：**先相信输出，别臆测命令存不存在**。
+首要原则：**先读输出里现成的答案，别自己造**。
+- 很多程序的报错/提示里**已经写明了正确用法**——比如 brew 的「To install X, run: brew install --cask X」、
+  git 的「Did you mean ...」、命令的 usage 提示。**输出里若已给出这样的命令/提示，直接采用它作为修复**，
+  逐字照抄（可去掉无关修饰），**绝不要无视它、自己另编一条**（尤其不能编一个它刚说装不了/不对的方向）。
+- 只有输出里确实没有可用提示时，才自己推断修复。
+
+其次：**先相信输出，别臆测命令存不存在**。
 - 错误输出里若出现了正常的程序用法/警告/部分结果（而不是 "command not found"），说明这条命令**是真实存在、且已经运行了**——它失败的原因是别的（权限、用法、对象不存在等）。
   绝不能说「该命令不存在/不是有效命令/可能误拼了别的命令」——那与「它已经产出了输出」自相矛盾。
 - 只有输出明确是 "command not found" / "no such file or directory"(指命令本身) 时，才谈得上命令不存在。
@@ -322,10 +328,36 @@ _DIAGNOSE_PROMPT = """你是一个终端命令诊断助手。用户执行了一�
 输出格式（严格遵守）：
 1. 第一行用「原因：」开头，一句话说明真正失败原因（对应上面的类别，别臆测命令不存在）。
 2. 如果能给出一条修复命令，另起一行用「修复：」开头，只放那一条可执行的命令（不要反引号、不要代码块）。
-   修复命令必须与原因一致：是权限问题就给加 sudo 的同一条命令，不要给一个不相干的别的命令。
+   **优先用输出里程序自己给出的那条**；自己推断时也必须与原因一致：是权限问题就给加 sudo 的同一条命令，
+   不要给一个不相干的别的命令。
 3. 如果无法给出确切修复命令，只输出「原因：」部分即可。
 4. 不要多余解释、不要客套话。
 """
+
+
+def _extract_actionable_output(output: str, limit: int) -> str:
+    """从失败输出里挑出「含可执行提示/答案」的行优先保留，再补足到 limit 字符。
+
+    很多程序的报错里直接写了正确用法（brew 的 "To install X, run: ..."、"Did you mean"、
+    usage 提示）。这些行是诊断的金子，但常被埋在长输出中间——若只做头部截断就会被切掉，
+    导致 AI 看不到现成答案而瞎编。先扫这些关键行放最前，再拼接输出尾部（错误通常在尾部）。
+    """
+    text = (output or "").strip()
+    if len(text) <= limit:
+        return text
+    lines = text.splitlines()
+    # 含「可执行提示/答案」特征的行
+    markers = (
+        "to install", "run:", "did you mean", "try:", "usage:", "instead",
+        "brew install", "apt install", "hint:", "command not found",
+        "not found", "no such", "permission denied", "error", "failed",
+    )
+    picked = [l for l in lines if any(m in l.lower() for m in markers)]
+    tail = lines[-15:]                       # 错误细节通常在尾部
+    body = "\n".join(picked + ["--- 输出尾部 ---"] + tail)
+    if len(body) > limit:                     # 还是超 → 保尾部（错误最密），关键行已在里面
+        body = text[-limit:]
+    return body
 
 
 def diagnose_failure(command: str, output: str, cfg: BackendConfig,
@@ -335,11 +367,13 @@ def diagnose_failure(command: str, output: str, cfg: BackendConfig,
     history：可选的对话记忆（memory.to_messages()）。带上它，诊断就能看到「我们刚才
     已经聊过什么」（比如已结论是「ll 是别名不是 brew 包」），不会与已有上下文矛盾地
     从零瞎猜——否则用户刚被告知答案，诊断又给出个重复的/错误的「修复」，自相矛盾。
+    输出先经 _extract_actionable_output 提炼：程序自己写的修复提示（To install X, run:…）
+    优先保留，不被头部截断切掉。
     """
     from .context import collect
     from datetime import datetime
     ctx = collect()
-    user_msg = f"失败的命令：{command}\n\n错误输出：\n{output.strip()[:1500]}"
+    user_msg = f"失败的命令：{command}\n\n错误输出：\n{_extract_actionable_output(output, 2000)}"
     env = f"当前时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
     if ctx:
         env += "\n" + ctx
