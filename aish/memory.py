@@ -265,8 +265,13 @@ class Memory:
                          "【早前摘要】会话较久，这些关键事发生在更早前：\n"
                          + "\n".join(self.summaries)})
         for t in self.turns:
+            # 时间维度：每轮标注发生时刻，让 AI 对「刚才/之前/那次」等时间指代有据可依。
+            # 空间维度（当时所在目录）由 system prompt 的「当前目录」+ 执行结果的 cwd 提供。
             if t.user_text:
-                msgs.append({"role": "user", "content": t.user_text})
+                content = t.user_text
+                if t.timestamp:
+                    content = f"[{t.timestamp}] " + content
+                msgs.append({"role": "user", "content": content})
             if t.ai_response:
                 msgs.append({"role": "assistant", "content": t.ai_response})
             # 本轮 AI 自主探查（LOOK）的结果：以 assistant 角色回放，跨轮可见——

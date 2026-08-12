@@ -35,11 +35,19 @@ def _format_looks(looked: Optional[List[Tuple[str, str]]]) -> List[str]:
 def record_answer(memory: Optional[Memory], user_text: str, ai_response: str,
                   looked: Optional[List[Tuple[str, str]]] = None) -> None:
     """记一轮「AI 回答」。looked 是本轮 AI 自主探查（LOOK）的结果——
-    纯探查轮（只看不操作）查到的路径/状态必须随轮落记忆，否则下一轮指代断裂。"""
+    纯探查轮（只看不操作）查到的路径/状态必须随轮落记忆，否则下一轮指代断裂。
+    打上时间戳（时间维度），让 AI 对「刚才/之前」等时间指代有据可依。"""
     if memory is None:
         return
-    memory.add(Turn(user_text=user_text, ai_response=ai_response,
-                    kind="answer", looks=_format_looks(looked)))
+    t = Turn(user_text=user_text, ai_response=ai_response,
+             kind="answer", looks=_format_looks(looked))
+    t.timestamp = _now()
+    memory.add(t)
+
+
+def _now() -> str:
+    from datetime import datetime
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
 def record_command(memory: Optional[Memory], user_text: str, command: str,
@@ -88,4 +96,6 @@ def record_not_installed(memory: Optional[Memory], user_text: str,
     resp = f"命令 `{cmd_name}` 未安装。"
     if note:
         resp += f"\n{note}"
-    memory.add(Turn(user_text=user_text, ai_response=resp, kind="answer"))
+    t = Turn(user_text=user_text, ai_response=resp, kind="answer")
+    t.timestamp = _now()
+    memory.add(t)

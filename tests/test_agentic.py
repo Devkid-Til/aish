@@ -417,6 +417,27 @@ def test_memory_total_chars_public():
     assert mem.total_chars() == mem._total_chars() == len("hi") + len("hello")
 
 
+def test_memory_messages_carry_time_dimension():
+    """记忆摊平成 messages 时带时间维度：用户输入前标 [时刻]，执行结果带 执行于。
+
+    让 AI 对「刚才/之前/那次」等时间指代有据可依（信息主体完整 + 时间维度）。
+    """
+    from aish.memory import Turn
+    mem = Memory()
+    # 一条带时间戳的回答轮
+    t1 = Turn(user_text="看一下目录", ai_response="好的", kind="answer")
+    t1.timestamp = "2026-08-13 10:00:00"
+    mem.add(t1)
+    # 一条命令轮（record_execution 自带时间戳）
+    t2 = Turn(user_text="ls", ai_response="（用户直接执行了 `ls`，未经 AI）", kind="command")
+    mem.record_execution(t2, "ls", 0, "file1\nfile2")
+    mem.add(t2)
+    joined = "\n".join(m["content"] for m in mem.to_messages())
+    assert "[2026-08-13 10:00:00]" in joined     # 回答轮带时间
+    assert "执行于" in joined                     # 执行轮带时间
+    assert "file1" in joined                      # 信息主体完整
+
+
 # ---- /config 子命令 ----
 
 def _seed_two_backends(cfg_mod):
