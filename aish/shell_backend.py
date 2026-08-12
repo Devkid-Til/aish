@@ -709,52 +709,65 @@ class ShellBackend:
             except OSError:
                 pass
 
-    def _reap_with_timeout(self, timeout: float) -> bool:
-        """在 timeout 秒内非阻塞轮询收尸 shell。已退出返回 True，超时仍活着返回 False。
+    def _child_alive(self) -> bool:
+        """shell 子进程是否还活着（含僵尸——僵尸是「死了但没收尸」，不算真正退净）。"""
+        if self._pid is None:
+            return False
+        try:
+            done, _ = os.waitpid(self._pid, os.WNOHANG)
+        except OSError:
+            return False                      # 不存在/已被收 → 退净
+        if done:
+            return False                      # 刚刚被这次 waitpid 收掉 → 退净
+        return True                           # 仍在运行（或本轮没收到的僵尸）
 
-        替代 waitpid(pid, 0) 的无限阻塞——close/退出路径绝不允许永久卡住。
+    def _terminate_child(self) -> None:
+        """先把 shell 子进程正当终止掉：exit → SIGHUP → SIGKILL 逐级升级，直到它真死。
+
+        正确顺序是「先终止子进程、主进程再收尾」，而不是主进程干等一个没被要求退出的
+        子进程（旧的 waitpid(pid,0) 就是后者：子进程没退，主进程永远等，Ctrl+D 卡死）。
+        只在「确认它还活着」时才升级信号，绝不无缘无故强杀。
         """
         if self._pid is None:
-            return True
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            try:
-                done, _ = os.waitpid(self._pid, os.WNOHANG)
-            except OSError:
-                return True                  # 已被收掉/不存在 → 当作已退
-            if done:
-                return True
-            time.sleep(0.02)
-        return False
-
-    def close(self) -> None:
-        """关 pty、回收 shell。发 exit 让它体面退；不退则逐步升级 SIGHUP→SIGKILL。
-
-        硬性保证「绝不无限阻塞」：此前收尾用 os.waitpid(pid, 0) 无限等——若 shell 没
-        被 exit/SIGHUP 杀死（典型：跑过 sudo 后 pty termios 被改、shell 没收到挂断），
-        主进程就永久卡死在 waitpid，用户 Ctrl+D 退不出、只能 Ctrl+C（此时 KeyboardInterrupt
-        还会在 atexit 里抛栈）。改为全程带超时的轮询，逐级升级到 SIGKILL，到点必退。
-        """
+            return
+        # 1) 最体面：往 pty 写 exit，让 shell 自己退
         if self._fd is not None:
             try:
                 os.write(self._fd, b"exit\n")
             except OSError:
                 pass
-        if self._pid is not None:
-            # 逐级升级：先等 exit 生效（0.5s），再 SIGHUP（等 0.3s），最后 SIGKILL 兜底。
-            # 每一级都用带超时的轮询收尸，绝不用 waitpid(pid, 0) 无限阻塞。
-            if not self._reap_with_timeout(0.5):
-                try:
-                    os.kill(self._pid, _signal.SIGHUP)   # pty 挂断信号
-                except OSError:
-                    pass
-                if not self._reap_with_timeout(0.3):
-                    try:
-                        os.kill(self._pid, _signal.SIGKILL)  # 兜底强杀，不可忽略
-                    except OSError:
-                        pass
-                    self._reap_with_timeout(0.3)             # 收尸（死进程瞬间可收）
-            self._pid = None
+        deadline = time.time() + 0.5
+        while time.time() < deadline and self._child_alive():
+            time.sleep(0.02)
+        # 2) 还活着：发 SIGHUP（pty 挂断——关终端时 shell 本该收到的那一下）
+        if self._child_alive():
+            try:
+                os.kill(self._pid, _signal.SIGHUP)
+            except OSError:
+                pass
+            deadline = time.time() + 0.4
+            while time.time() < deadline and self._child_alive():
+                time.sleep(0.02)
+        # 3) 仍活着（如跑过 sudo 后 pty 状态异常收不到挂断）：才 SIGKILL 兜底强杀
+        if self._child_alive():
+            try:
+                os.kill(self._pid, _signal.SIGKILL)
+            except OSError:
+                pass
+            deadline = time.time() + 0.3
+            while time.time() < deadline and self._child_alive():
+                time.sleep(0.02)
+
+    def close(self) -> None:
+        """先终止子进程（exit→SIGHUP→SIGKILL，确认其真死），主进程再收尾关 pty。
+
+        修复 Ctrl+D 退不出：旧实现发 exit 后就 os.waitpid(pid, 0) 无限等——但 exit 在
+        注入的非交互环境（unsetopt zle / stty -echo / ZDOTDIR 临时 rc）下不一定让 shell
+        退出，子进程一直活着，主进程便永久卡死在 waitpid。现在先把子进程正当终止
+        （确认它真死，必要时才升级信号），主进程再收尾，绝不无限等一个没退的子进程。
+        """
+        self._terminate_child()
+        self._pid = None
         if self._fd is not None:
             try:
                 os.close(self._fd)
