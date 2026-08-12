@@ -97,6 +97,41 @@ def _diagnose(command: str, output: str, cfg: BackendConfig) -> None:
             print(f"{C.GRAY}已取消。{C.RESET}")
 
 
+def _explain_last_command(cfg: BackendConfig, memory: Memory | None = None) -> None:
+    """裸 ?（含全角）：解读/诊断「上一条被执行的命令」。
+
+    一律基于上一条命令的真实（命令/退出码/输出）回答，不让 AI 看着记忆自由指代。
+    成功 → 解读输出关键内容；失败 → 说明原因 + 给修复。结果落记忆供后续指代。
+    """
+    from .render import last_command, render_markdown
+    last = last_command()
+    cmd = last["command"]
+    if not cmd:
+        print(f"{C.GRAY}（还没有可解读的命令——先执行一条，再用 ? 让我解读它。）{C.RESET}")
+        return
+    if cfg is None or cfg.provider == "none":
+        print(f"{C.YELLOW}仅命令模式下无法解读（需配置 AI 后端）。{C.RESET}")
+        print(f"{C.GRAY}上一条命令：{cmd}（退出码 {last['code']}）{C.RESET}")
+        return
+    print(f"{C.GRAY}🤖 解读 `{cmd}` …{C.RESET}")
+    try:
+        from .llm import explain_command
+        result = explain_command(cmd, int(last["code"] or 0), str(last["output"] or ""), cfg)
+    except LLMError as e:
+        print(f"{C.RED}❌ {e}{C.RESET}")
+        return
+    except KeyboardInterrupt:
+        print(f"\n{C.GRAY}已取消。{C.RESET}")
+        return
+    if not result:
+        print(f"{C.RED}❌ AI 没能给出解读。{C.RESET}")
+        return
+    render_markdown(result)
+    # 落记忆：这轮的问与答（用户问 ?、AI 解读上一条），供后续「它/刚才」指代。
+    if memory is not None:
+        _rec.record_answer(memory, f"?（解读 {cmd}）", result)
+
+
 def _execute_checked(command: str, cfg: BackendConfig | None = None,
                      display=None) -> tuple[int, str]:
     """执行命令并处理失败：未安装 → 安装引导；其它失败 → 可按 ? 诊断。
@@ -105,6 +140,11 @@ def _execute_checked(command: str, cfg: BackendConfig | None = None,
     用户自己敲的命令默认 None 全量回显。返回 (退出码, 输出) 供登记进记忆。
     """
     code, out = run_captured(command, display=display)
+    # 登记「上一条被执行的命令」供裸 ? 解读/诊断（无论成功失败、无论直通还是 AI 生成）。
+    # 排除用户主动 Ctrl+C（130）——那不算一次「执行了的上一条」。
+    if code != 130:
+        from .render import record_last_command
+        record_last_command(command, code, out)
     if code == 0:
         return code, out
     if code == 130:
@@ -186,6 +226,13 @@ def handle_input(user_input: str, cfg: BackendConfig,
     # 元命令统一分发（与 repl 同一套）：已处理则收尾，否则继续走正常路由。
     handled, _ = _dispatch_meta(text, cfg, memory)
     if handled:
+        return
+
+    # 裸 ?（含全角 ？）：一律解读/诊断「上一条命令」，不再交给 AI 当自由指代。
+    # 用户跟一条命令后敲 ?，语义几乎总是「刚才那条是什么/为啥那样」——直接基于
+    # 上一条命令的真实输出回答，比让 AI 看着（可能被污染的）记忆瞎猜准得多。
+    if text in ("?", "？"):
+        _explain_last_command(cfg, memory)
         return
 
     route = classify(text)

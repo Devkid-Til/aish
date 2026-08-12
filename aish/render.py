@@ -29,6 +29,23 @@ _console = None
 # 模块级单例：REPL 是单线程顺序执行，存「最近一次」即可满足「想看刚才那条」。
 _LAST: Dict[str, Optional[str]] = {"command": None, "output": None}
 
+# 最近一条「被执行的命令」暂存（供裸 ? 解读/诊断上一条）。
+# 与 _LAST 不同：_LAST 只记 AI 探查/生成的命令（供 /o），这里记**任何**被执行的命令
+# （含用户自己敲的直通命令）——因为 ? 的语义是「解读刚才那条」，无论那条是谁发起的。
+_LAST_CMD: Dict[str, Optional[object]] = {"command": None, "code": None, "output": None}
+
+
+def record_last_command(command: str, code: int, output: str) -> None:
+    """登记最近一条被执行的命令（用户直通或 AI 生成），供裸 ? 解读/诊断。"""
+    _LAST_CMD["command"] = command
+    _LAST_CMD["code"] = code
+    _LAST_CMD["output"] = output
+
+
+def last_command() -> Dict[str, Optional[object]]:
+    """取最近一条被执行的命令 {command, code, output}；没有则 command 为 None。"""
+    return dict(_LAST_CMD)
+
 
 def _get_console():
     """惰性构造 rich Console（避免 import 时即初始化，利于测试与非 TTY 环境）。"""

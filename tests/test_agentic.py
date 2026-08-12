@@ -248,15 +248,70 @@ def test_diagnose_skipped_by_other_input(cfg_tmp, monkeypatch):
     assert _run_failed_and_answer(ag, monkeypatch, "n") == []
 
 
-# ---- 记忆指代：占位语带实体 + 安装引导进记忆 ----
+# ---- 裸 ? 一律解读上一条命令 ----
+
+def test_bare_question_explains_last_command(cfg_tmp, monkeypatch):
+    """裸 ? 路由到解读上一条命令，不进 agentic loop、不自由指代。"""
+    _, ag, _, _ = cfg_tmp
+    # 先执行一条命令（登记 last_command）
+    monkeypatch.setattr(ag, "run_captured", lambda cmd, display=None: (0, "total 96"))
+    ag.handle_input("/etc/hosts", _FakeCfg(), Memory())
+    # 再敲 ?：应调 explain_command 解读那条命令
+    explained = []
+    import aish.llm as llm_mod
+    monkeypatch.setattr(llm_mod, "explain_command",
+                        lambda cmd, code, out, cfg: explained.append((cmd, code)) or "这是 hosts 文件")
+    interpreted = []
+    monkeypatch.setattr(ag, "interpret", lambda *a, **k: interpreted.append(a))
+    ag.handle_input("?", _FakeCfg(), Memory())
+    assert explained == [("/etc/hosts", 0)]          # 解读的是上一条命令
+    assert interpreted == []                            # 没进 agentic loop
+
+
+def test_bare_question_fullwidth(cfg_tmp, monkeypatch):
+    """全角 ？ 同样路由到解读上一条。"""
+    _, ag, _, _ = cfg_tmp
+    monkeypatch.setattr(ag, "run_captured", lambda cmd, display=None: (1, "boom"))
+    ag.handle_input("/etc/hosts", _FakeCfg(), Memory())
+    explained = []
+    import aish.llm as llm_mod
+    monkeypatch.setattr(llm_mod, "explain_command",
+                        lambda cmd, code, out, cfg: explained.append(code) or "失败原因…")
+    ag.handle_input("？", _FakeCfg(), Memory())
+    assert explained == [1]                              # 带上真实退出码
+
+
+def test_bare_question_no_prior_command(cfg_tmp, monkeypatch, capfd):
+    """没有任何上一条命令时，裸 ? 给出友好提示，不报错、不调 LLM。"""
+    _, ag, _, _ = cfg_tmp
+    import aish.render as render_mod
+    render_mod.record_last_command(None, None, None)      # 清空
+    ag.handle_input("?", _FakeCfg(), Memory())
+    assert "还没有可解读的命令" in capfd.readouterr().out
+
+
+def test_bare_question_records_answer_turn(cfg_tmp, monkeypatch):
+    """? 解读结果落记忆（answer 轮），供后续指代。"""
+    _, ag, _, _ = cfg_tmp
+    monkeypatch.setattr(ag, "run_captured", lambda cmd, display=None: (0, "x"))
+    ag.handle_input("/etc/hosts", _FakeCfg(), Memory())
+    import aish.llm as llm_mod
+    monkeypatch.setattr(llm_mod, "explain_command", lambda *a, **k: "它是主机名映射表")
+    mem = Memory()
+    ag.handle_input("?", _FakeCfg(), mem)
+    assert mem.turns[-1].kind == "answer"
+    assert "主机名映射表" in mem.turns[-1].ai_response
+
 
 def test_command_turn_response_carries_entity(cfg_tmp, monkeypatch):
-    """COMMAND 分支的 ai_response 应含命令实体（非空占位），供「这个/刚才」指代。"""
+    """COMMAND 分支的 ai_response 应含命令实体（供「这个/刚才」指代），
+    且明确标记为用户直通（不冒充 AI 的第一人称回应，避免污染后续指代）。"""
     _, ag, _, _ = cfg_tmp
     monkeypatch.setattr(ag, "run_captured", lambda cmd, display=None: (0, "ok"))
     mem = Memory()
     ag.handle_input("/etc/hosts", _FakeCfg(), mem)
-    assert mem.turns[0].ai_response == "执行了命令 `/etc/hosts`"
+    assert "/etc/hosts" in mem.turns[0].ai_response
+    assert "用户直接执行" in mem.turns[0].ai_response
 
 
 def test_offer_install_guidance_recorded_in_memory(cfg_tmp, monkeypatch):

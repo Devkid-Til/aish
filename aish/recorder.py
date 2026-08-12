@@ -59,15 +59,19 @@ def record_user_command(memory: Optional[Memory], user_text: str,
                         fullscreen: bool = False) -> None:
     """记一轮「用户自己敲的命令直通执行」。
 
-    ai_response 带上命令实体（而非空占位）：保证 user/assistant 角色交替的同时，
-    让 assistant 环节出现该命令实体，供后续「这个/刚才那条」指代回它。
+    ai_response 带上命令实体：保证 user/assistant 角色交替的同时，让 assistant 环节
+    出现该命令实体，供后续「这个/刚才那条」指代回它。
+    措辞明确标成「用户直接执行」而非 AI 的回应——直通时 AI 根本没参与，若写成
+    「执行了命令 X」这种 AI 第一人称，会让后续 AI 误以为是自己建议的、并据此对
+    模糊指代（? / 这个）自由发挥（污染根源）。
     fullscreen=True 表示全屏/交互直通执行——输出画在终端上无文本可捕获，
     to_messages 据此说「全屏交互执行」而非误导性的「无输出」。
     """
     if memory is None:
         return
-    t = Turn(user_text=user_text, ai_response=f"执行了命令 `{user_text}`", kind="command",
-             fullscreen=fullscreen)
+    t = Turn(user_text=user_text,
+             ai_response=f"（用户直接执行了 `{user_text}`，未经 AI）",
+             kind="command", fullscreen=fullscreen)
     memory.record_execution(t, user_text, exit_code, output)
     memory.add(t)
 
