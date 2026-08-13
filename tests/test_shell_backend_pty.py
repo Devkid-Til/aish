@@ -198,3 +198,44 @@ def test_history_not_written_to_disk(backend):
     for zdir in backend._tmp_paths:
         leaks = glob.glob(os.path.join(zdir, "*history*"))
         assert not leaks, f"发现落盘的历史文件: {leaks}"
+
+
+def test_loads_user_zshrc(backend, monkeypatch, tmp_path):
+    """shell 级终端的「认识你」：常驻 shell 加载用户真实 ~/.zshrc（wrapper ZDOTDIR）。
+
+    别名/函数/环境标记都应生效——这是 ll 这类别名能被识别、能直通执行的地基。
+    用临时 HOME 隔离，不碰真实用户配置。zsh 用 $HOME 定位 .zshrc，故 monkeypatch HOME。
+    AISH_NO_USER_RC 不能设（否则跳过加载）。
+    """
+    (tmp_path / ".zshrc").write_text(
+        "alias aish_ll='ls -l'\n"
+        "aish_myfn() { echo fn-loaded; }\n"
+        "export AISH_USER_RC_MARK=rc_loaded_abc\n"
+    )
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("AISH_NO_USER_RC", raising=False)
+    monkeypatch.setenv("ZDOTDIR", str(tmp_path))   # 子进程 os.environ 继承，wrapper 内读 $HOME
+
+    backend._spawn()
+    assert backend.available is True
+
+    # 别名被识别（whence -w 报 alias）
+    code, out = backend.run("whence -w -- aish_ll", echo=False)
+    assert code == 0 and "alias" in out
+    # 函数可用
+    code, out = backend.run("aish_myfn", echo=False)
+    assert code == 0 and "fn-loaded" in out
+    # 环境变量生效（用户 zshrc 的 export 进了常驻 shell）
+    code, out = backend.run("echo $AISH_USER_RC_MARK", echo=False)
+    assert code == 0 and "rc_loaded_abc" in out
+
+
+def test_user_rc_disabled_by_env(backend, monkeypatch, tmp_path):
+    """AISH_NO_USER_RC=1 跳过加载用户 zshrc（排查「是不是我的配置搞乱了分帧」用）。"""
+    (tmp_path / ".zshrc").write_text("export AISH_USER_RC_MARK=should_not_load\n")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("AISH_NO_USER_RC", "1")
+    backend._spawn()
+    assert backend.available is True               # 不加载也能起（干净注入）
+    code, out = backend.run("echo mark=$AISH_USER_RC_MARK", echo=False)
+    assert code == 0 and "should_not_load" not in out

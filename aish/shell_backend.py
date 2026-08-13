@@ -271,6 +271,10 @@ class OscParser:
 
 # zsh 注入脚本（主路径）。precmd 发 D;退出码+OSC7 cwd+A；preexec 发 C（seq 自增）。
 # 用 print -n 输出标记（无换行）。标记带 aid=<seq> 供解析器校验防伪造/陈旧。
+#
+# 这段被「追加」在用户真实 ~/.zshrc 之后（见 _spawn 的 wrapper ZDOTDIR）：用户配置
+# 先加载（别名/函数/conda/nvm 全生效，shell「认识你」），这段再压掉对分帧有害的设置
+# （PS1/zle/echo/历史落盘），并挂上 OSC 标记函数。
 _ZSH_INJECT = r'''
 export PAGER=cat GIT_PAGER=cat SYSTEMD_PAGER=cat
 export PS1=''
@@ -294,6 +298,16 @@ __aish_precmd() {
 __aish_preexec() { __aish_seq=$((__aish_seq+1)); print -n '\e]133;C;aid='$__aish_seq'\a' }
 precmd_functions+=(__aish_precmd)
 preexec_functions+=(__aish_preexec)
+'''
+
+# wrapper .zshrc 的用户配置引导段：先加载用户真实 ~/.zshrc（若存在）。
+# 这就是「认识你」的关键——用户的别名/函数/PATH/conda/nvm 都在这一步进入常驻 shell。
+# 出错不阻断（|| true）：用户 zshrc 里个别命令失败不该拖垮整个后端（交给握手判活）。
+# AISH_NO_USER_RC=1 时跳过——用于排查「是不是我的 zshrc 把分帧搞乱了」。
+_ZSH_USER_RC = r'''
+if [[ -z "$AISH_NO_USER_RC" && -r "$HOME/.zshrc" ]]; then
+  source "$HOME/.zshrc" 2>/dev/null || true
+fi
 '''
 
 # bash 注入脚本（兜底，3.2 兼容）。3.2 无 PS0，C 用 DEBUG trap 兜底；COMP_LINE 守卫
@@ -391,10 +405,13 @@ class ShellBackend:
         import tempfile
         inject = _ZSH_INJECT if self._shell_kind == "zsh" else _BASH_INJECT
         if self._shell_kind == "zsh":
-            # zsh 读 $ZDOTDIR/.zshrc：建临时目录，注入写为其中的 .zshrc
+            # zsh 读 $ZDOTDIR/.zshrc：建临时 wrapper 目录，其 .zshrc 先 source 用户真实
+            # ~/.zshrc（别名/函数/conda/nvm 全生效——shell「认识你」），再叠加 OSC 注入。
+            # 注入在后 → 压掉用户主题/PS1/echo 对分帧的干扰。这就是 shell 级终端的地基：
+            # 不再是「干净但不认识你」的隔离 shell，而是「加载你环境的真 shell」。
             zdir = tempfile.mkdtemp(prefix="aish-zdot-")
             with open(os.path.join(zdir, ".zshrc"), "w") as f:
-                f.write(inject)
+                f.write(_ZSH_USER_RC + inject)
             self._tmp_paths.append(zdir)
             argv_env = ("zsh", ["zsh", "-i"], {"ZDOTDIR": zdir})
         else:
@@ -531,6 +548,13 @@ class ShellBackend:
         把光标挪回行首，用户敲的密码因此不在真终端留痕。命令正常输出仍进捕获。
         """
         assert self._fd is not None
+        # 每条命令执行前，把真终端当前尺寸刷进 pty——窗口被拖大/拖小后，常驻 shell 才知道
+        # 新宽度，ls 的多栏分列、tab 对齐、以及一切按 COLUMNS 布局的输出才跟着自适应。
+        # 原先只在起 shell / 全屏命令前同步（且没监听 SIGWINCH），普通命令下 ls 会按
+        # 旧宽度分列而错位。_set_winsize 失败静默，对普通命令也无害，故无条件刷新。
+        rows, cols = _real_tty_size()
+        _set_winsize(self._fd, rows, cols)
+
         # 每命令重置解析器，清上一命令的帧/aid 状态（aid 从本命令首个标记重新自学习）
         self._parser = OscParser()
         self._parser.begin_command()
@@ -543,8 +567,7 @@ class ShellBackend:
         # mask_output（sudo 密码）不开内存屏——它是行式交互，不是 alt-screen 全屏。
         overlay = None
         if interactive_stdin and not mask_output:
-            rows, cols = _real_tty_size()
-            _set_winsize(self._fd, rows, cols)
+            # rows/cols 已在上面刷新过（普通/全屏命令执行前都同步了一次），这里直接用。
             try:
                 from .fullscreen import FullscreenOverlay
                 overlay = FullscreenOverlay(rows, cols)
@@ -798,3 +821,91 @@ def run_persistent(command: str, capture: bool = True,
 
 def backend_cwd() -> str:
     return ShellBackend.get().cwd
+
+
+# ---- 词法解析：这个词在这个 shell 里到底是什么（三层递进的第一层）----
+
+# 短命缓存：同一会话内 word → 类别。别名在会话中改变是低频，缓存可接受；
+# 起一次常驻 shell 往返虽快，但每个候选词都问一遍仍属浪费。
+_RESOLVE_CACHE: dict = {}
+
+# whence -w 输出的「word: 类别」里我们认的类别 → 归一化。
+# zsh: alias / builtin / function / command / hashed / reserved / none
+_WHENCE_KINDS = ("alias", "builtin", "function", "command", "reserved")
+
+
+def resolve_in_shell(word: str) -> str:
+    """查一个词在常驻 shell（已加载用户 zshrc）里的身份。
+
+    返回 "alias" | "function" | "builtin" | "command" | "reserved" | "none"。
+    这是三层递进路由的第一层：主进程的非交互 which 永远看不到别名/函数，
+    只有常驻 shell 知道你环境里这个词到底是什么——shell 级终端的「认识你」正由此而来。
+
+    实现：常驻 shell 里跑 `whence -w -- word`（zsh），解析 `word: 类别`。
+    后端不可用/未启动/超时/解析失败一律返回 "none"（保守——宁可落到后续
+    包管理器/未定义判定，不误判成已存在而直通）。
+    """
+    word = (word or "").strip()
+    if not word:
+        return "none"
+    if word in _RESOLVE_CACHE:
+        return _RESOLVE_CACHE[word]
+
+    kind = "none"
+    try:
+        # 直接用模块级 run_persistent：内部惰性 spawn（首调即起后端），无需预先 available。
+        kind_zsh = ShellBackend.get()._shell_kind != "bash"
+        cmd = (f"whence -w -- {word}" if kind_zsh
+               else f"type -t -- {word} 2>/dev/null")
+        code, out = run_persistent(cmd, capture=True, echo=False)
+        if code == 0 and out:
+            kind = _parse_whence(word, out, "zsh" if kind_zsh else "bash")
+    except Exception:
+        kind = "none"
+
+    _RESOLVE_CACHE[word] = kind
+    return kind
+
+
+def _parse_whence(word: str, out: str, shell_kind: str) -> str:
+    """解析 whence -w / type -t 的输出为归一化类别。纯函数，便于测试。
+
+    zsh `whence -w ll`   → "ll: alias"
+    zsh `whence -w ls`   → "ls: command"
+    zsh `whence -w cd`   → "cd: builtin"
+    zsh `whence -w foo`  → "foo: none"
+    bash `type -t ll`    → "alias"（裸类别，无 "word:" 前缀）
+    """
+    text = (out or "").strip()
+    if not text:
+        return "none"
+    # 取第一行最后一个字段：zsh "ll: alias" → "alias"；bash "alias" → "alias"。
+    first_line = text.splitlines()[0].strip()
+    token = first_line.split()[-1].strip() if first_line.split() else ""
+    # 归一化：hashed 视作 command（已哈希的可执行文件）
+    if token == "hashed":
+        return "command"
+    if token in _WHENCE_KINDS:
+        return token
+    return "none"
+
+
+def resolve_cache_clear() -> None:
+    """清掉解析缓存（测试用；或会话中用户改了别名后手动刷新）。"""
+    _RESOLVE_CACHE.clear()
+
+
+def rehash_shell() -> None:
+    """让常驻 shell 重建命令哈希（rehash / hash -r），使新装的命令本会话立即可用。
+
+    brew 刚装完一个包，常驻 shell 的 PATH 哈希还是旧的——不 rehash 的话，本会话里
+    敲新命令仍是 not found（得重启 aish 才行）。同时清掉解析缓存：新命令/新别名
+    装进来后，之前缓存的「none」已过时。
+    后端不可用/失败静默——这是增强，不能因此中断安装引导。
+    """
+    resolve_cache_clear()
+    try:
+        kind_zsh = ShellBackend.get()._shell_kind != "bash"
+        run_persistent("rehash" if kind_zsh else "hash -r", capture=True, echo=False)
+    except Exception:
+        pass

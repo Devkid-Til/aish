@@ -325,6 +325,10 @@ _DIAGNOSE_PROMPT = """你是一个终端命令诊断助手。用户执行了一�
 不要无视它从零重新分析、更不要给出一个刚刚才被否定过的修复命令（如已说过 brew 装不了，
 却又建议 brew install）。诊断要与已有上下文一致、且更进一步，不是重复或自相矛盾。
 
+**利用「已查证的事实」**：若输入里附带了【已查证的事实】（系统对命令词身份的权威结论，
+如「ll 在当前 shell 无定义、brew 也无此包」），**必须把它当作既定前提**，诊断与修复都不得
+违背它。事实说某词「根本不存在」时，绝不能再建议安装它或它的名字变体（如把 ll 编成 lla）。
+
 输出格式（严格遵守）：
 1. 第一行用「原因：」开头，一句话说明真正失败原因（对应上面的类别，别臆测命令不存在）。
 2. 如果能给出一条修复命令，另起一行用「修复：」开头，只放那一条可执行的命令（不要反引号、不要代码块）。
@@ -361,12 +365,15 @@ def _extract_actionable_output(output: str, limit: int) -> str:
 
 
 def diagnose_failure(command: str, output: str, cfg: BackendConfig,
-                     history: Optional[List[dict]] = None) -> str:
+                     history: Optional[List[dict]] = None,
+                     extra_fact: str = "") -> str:
     """分析失败命令，返回「原因 + 可选修复命令」的文本。
 
     history：可选的对话记忆（memory.to_messages()）。带上它，诊断就能看到「我们刚才
     已经聊过什么」（比如已结论是「ll 是别名不是 brew 包」），不会与已有上下文矛盾地
     从零瞎猜——否则用户刚被告知答案，诊断又给出个重复的/错误的「修复」，自相矛盾。
+    extra_fact：可选的「已查证事实」（三层递进第一层对命令词的身份结论，如「ll 在本
+    shell 无定义、brew 也无此包」）。带权威事实进诊断，AI 就不会无视它另编一条修复。
     输出先经 _extract_actionable_output 提炼：程序自己写的修复提示（To install X, run:…）
     优先保留，不被头部截断切掉。
     """
@@ -374,6 +381,8 @@ def diagnose_failure(command: str, output: str, cfg: BackendConfig,
     from datetime import datetime
     ctx = collect()
     user_msg = f"失败的命令：{command}\n\n错误输出：\n{_extract_actionable_output(output, 2000)}"
+    if extra_fact:
+        user_msg += f"\n\n【已查证的事实】{extra_fact}\n（诊断与修复必须与这个事实一致，不得违背。）"
     env = f"当前时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
     if ctx:
         env += "\n" + ctx

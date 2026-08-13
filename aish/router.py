@@ -21,7 +21,8 @@ class Route(Enum):
     COMMAND = "command"        # 直接当 shell 命令执行
     NATURAL = "natural"        # 交给 LLM 翻译
     UNKNOWN = "unknown"        # 不确定，让 LLM 自己判断
-    NOT_INSTALLED = "not_installed"  # 首词是合法命令形状但未安装 → 安装引导
+    NOT_INSTALLED = "not_installed"  # 首词是合法命令形状、可安装但未装 → 安装引导
+    UNDEFINED = "undefined"    # 命令形状但哪都没有（非命令/别名/函数，包管理器也无）→ 如实告知
 
 
 # 常见 shell 内建/符号开头，基本可断定是命令。
@@ -119,20 +120,27 @@ def classify(text: str) -> Route:
     if _ASSIGNMENT_RE.match(stripped):
         return Route.COMMAND
 
-    # 规则 3b：首词是命令形状但 which 找不到 → 查包管理器「是否可安装」，
-    #         查得到即「想跑一个没装的命令」，判 NOT_INSTALLED 走安装引导。
-    #         这是确切判据（包管理器里真实存在），不需要「带不带参数」的猜测。
-    # 性能保护：is_installable 会调外部包管理器（~1s），只对「像命令」的输入触发：
-    #   单个词（ffmpeg）或带命令参数（ffmpeg -i x …）；多个普通英文单词视为
-    #   自然语言句子，直接跳过查询走后续逻辑，避免拖慢正常提问。
+    # 规则 3：首词是「命令形状」（单词，或带 - 参数），但 which 查不到 → 三层递进。
+    # 这是「ll」这类词的归属：它不是标准命令，which 找不到，但它可能是你的别名/函数，
+    # 也可能是个没装的包，也可能压根不存在。逐层查清楚再定性，别一口咬定或瞎猜。
+    # 性能保护：resolve/包管理器查询都只对「像命令」的输入触发——多词英文句子直接
+    # 跳过走后续逻辑，避免拖慢正常提问（沿用 looks_commandish 护栏）。
     looks_commandish = (
         _CMD_TOKEN_RE.match(first_token)
         and (len(tokens) == 1 or any(t.startswith("-") for t in tokens[1:]))
     )
     if looks_commandish:
+        # L1 查常驻 shell（已加载用户 zshrc）：这个词到底是别名/函数/内建/命令还是无。
+        # 主进程的非交互 which 永远看不到别名/函数——只有常驻 shell 认识你的环境。
+        from .shell_backend import resolve_in_shell  # 延迟导入，避免循环依赖
+        if resolve_in_shell(first_token) != "none":
+            return Route.COMMAND                     # 别名/函数/内建/命令 → 直通执行
+        # L2 查包管理器：是个真实可装的包 → 未安装引导
         from .executor import is_installable  # 延迟导入，避免循环依赖
         if is_installable(first_token):
             return Route.NOT_INSTALLED
+        # L3 哪都没有：命令形状但非命令/别名/函数、包管理器也查不到 → 未定义，如实告知
+        return Route.UNDEFINED
 
     # 规则 4：以常见命令前缀开头 → 命令
     if stripped.startswith(_COMMAND_PREFIXES):
