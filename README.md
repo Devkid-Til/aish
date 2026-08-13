@@ -1,6 +1,34 @@
+<div align="center">
+
 # aish — AI Shell
 
-命令与自然语言无缝切换的终端助手。**输入命令直接执行，输入中文/自然语言交给 AI。** AI 不只是翻译命令——它能先「看一眼」你的环境再作答，能记住这个会话里发生的事，失败了还会帮你分析原因。
+**一个完整的智能终端：跑在你现有的终端模拟器里，替代裸 shell，把命令执行与 AI 合为一体。**
+
+输入命令直接执行，输入自然语言交给 AI。AI 能先「看一眼」你的环境再作答，
+记得住这个会话里发生的事，命令失败了还会帮你分析原因。
+
+[![CI](https://github.com/Devkid-Til/aish/actions/workflows/test.yml/badge.svg)](https://github.com/Devkid-Til/aish/actions/workflows/test.yml)
+[![Python](https://img.shields.io/badge/python-%E2%89%A53.9-blue)](pyproject.toml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey)](#%E5%85%BC%E5%AE%B9%E6%80%A7)
+
+</div>
+
+---
+
+## 为什么是 aish
+
+普通终端里，命令归命令、AI 归 AI——你得自己把 AI 给的命令粘回来跑，跑挂了再自己查。
+aish 把这两件事合进**一个终端**：
+
+- 它在内部 pty 里常驻一个**加载了你真实 `~/.zshrc` / `~/.bashrc` 的真 shell**——
+  你的别名、函数、conda/nvm 环境全部生效（「认识你」）。命令在这个真 shell 里跑，
+  失败、输出、退出码 aish 全程可见。
+- AI 不只是翻译命令。它先在常驻 shell 里**只读探查**你的环境再作答；
+  命令失败按 `?` 让它分析原因给修复；多轮对话有记忆，能「这个 / 刚才那条」地追问。
+
+和「shell hook 插件」不同：hook 只拦回车、命令仍交还系统 shell 执行，aish 拿不到失败与输出。
+aish 的主体是一个**自包含的终端**，命令在自己的常驻 shell 里跑，诊断与记忆因此接得上。
 
 ## 核心闭环
 
@@ -11,47 +39,104 @@
 元命令分发（/config /status /clear /help）
   │ 不是元命令
   ▼
-路由判断（router.py，零 LLM 开销）
-  ├─ 是 shell 命令 ──→ 直接执行（含风险分级 + 未安装引导 + 失败可按 ? 诊断）
-  └─ 是自然语言 ────→ agentic loop：
-                        AI 可自主 LOOK（只读探查）收集上下文
-                        → ANSWER 作答 / CMD 生成命令（风险分级 + 确认）→ 执行
-                        全程带记忆，可「这个/刚才」指代追问
+路由判断（router.py，零 LLM 开销）——三层递进定性一个「词」
+  ├─ L1 查常驻 shell（whence -w / type）：别名/函数/内建/命令 → 直接执行
+  ├─ L2 查包管理器：可装但没装 → 安装引导，装好智能重跑
+  └─ L3 哪都没有（非命令/别名/包）→ 如实告知「未定义」+ 建议，绝不瞎编
+
+  是 shell 命令 ──→ 直接执行（风险分级 + 失败可按 ? 诊断）
+  是自然语言 ────→ agentic loop：
+                     AI 自主 LOOK（只读探查）收集上下文
+                     → ANSWER 作答 / CMD 生成命令（风险分级 + 确认）→ 执行
+                     全程带记忆，可「这个/刚才」指代追问
 ```
 
-## 快速开始
+## 特性
+
+- **认识你**：常驻 shell 加载你的真实 rc 文件，别名/函数/环境变量全生效，
+  `ll`、`gs` 这类你自己的快捷方式直接可用（zsh 与 bash 都支持）。
+- **三层递进的命令定性**：一个词先查常驻 shell、再查包管理器、最后才如实说「未定义」。
+  绝不把没装的命令瞎编成一条 `brew install` 变体糊弄你。
+- **智能安装引导**：检测到命令未安装 → 给安装命令 → 装完自动 `rehash` 让新命令本会话可用。
+  包名≠命令名（装 `miniconda` 得 `conda`）时会如实告诉你真实命令名，而不是无脑重跑原始词。
+- **Agentic loop**：AI 作答前可自主执行只读命令「看一眼」（`ls`/`git status`/看日志），
+  白名单 + 风险分级双闸把关，写操作仍需你确认，有动作上限防失控。
+- **会话记忆**：记住「问→答→执行→结果」完整闭环，支持指代追问；大输出本地 offload。
+- **失败诊断**：命令失败按 `?`（全角 `？` 也行），AI 基于真实输出与已查证的事实分析原因给修复。
+- **风险分级**：只读命令直接跑；写入命令普通确认；高危命令（`rm -rf`、`dd`、`mkfs`…）红色警告须输 `yes`。
+- **宽度自适应**：终端窗口拖大拖小后，下一条命令的 `ls` 分列、全屏程序布局立即跟随新宽度。
+- **多配置后端**：保存多个命名 LLM 后端，`/config use <名>` 秒切，key 落盘 0600。
+
+## 兼容性
+
+| 平台 | shell | 包管理器 | 状态 |
+|------|-------|----------|------|
+| macOS（Intel / Apple Silicon） | zsh | Homebrew | ✅ 实测 |
+| Ubuntu / Debian | bash, zsh | apt | ✅ 实测（Ubuntu 26.04 / bash 5.3） |
+| CentOS / RHEL / Rocky / Alma | bash, zsh | dnf / yum | ✅ 实测（Rocky 9 / bash 5.1） |
+| Arch / openSUSE / Alpine | bash, zsh | pacman / zypper / apk | ✅ 支持（同一代码路径） |
+
+要求 **Python ≥ 3.9**。CI 在 ubuntu / macOS × Python 3.9 / 3.11 / 3.13 上跑全量测试。
+
+## 安装
+
+### 一键安装（推荐，免 sudo）
 
 ```bash
-# 1. 配置后端（首次运行会引导你选，也可先设环境变量）
-export DEEPSEEK_API_KEY="sk-你的key"     # 默认推荐 DeepSeek，中文好且便宜
+curl -LsSf https://raw.githubusercontent.com/Devkid-Til/aish/main/install.sh | bash
+```
 
-# 2. 安装（推荐 pipx：隔离、全局可用，不污染系统 Python）
-brew install pipx && pipx ensurepath
-pipx install -e .        # 开发模式：改代码即时生效
+脚本用 [uv](https://github.com/astral-sh/uv) 在用户目录（`~/.local/bin`）完成全部安装——
+**不需要 sudo**，也不依赖系统自带的 python/pip（裸 Ubuntu 也能装）。卸载：`bash install.sh --uninstall`。
 
-# 3. 使用
-aish                      # 进入交互模式（REPL）
-aish 查看当前目录磁盘占用    # 单条自然语言
-aish ls -la              # 单条命令
+### 手动安装
+
+```bash
+# pipx（隔离、全局可用）
+pipx install git+https://github.com/Devkid-Til/aish.git
+
+# 或开发模式（改代码即时生效）
+git clone https://github.com/Devkid-Til/aish.git && cd aish
+pip install -e .
 ```
 
 不想安装也可以直接跑：`python -m aish 查看磁盘占用`
 
-## 能力一览
+## 快速上手
 
-**Agentic loop**：AI 回答前可自主执行**只读**命令「看一眼」（如 `ls`、`git status`、看日志），收集到上下文再作答或操作。只读探查自动进行（白名单 + 风险分级双闸把关），写操作仍需你确认。有动作上限防失控空转。
+```bash
+# 1. 配置 AI 后端（首次运行会引导，也可先设环境变量）
+export DEEPSEEK_API_KEY="sk-你的key"     # 推荐 DeepSeek：中文好、便宜
 
-**记忆**：REPL 会话内记住「问→答→执行→结果」完整闭环，支持「这个/刚才那条为什么失败」这类指代追问。命令与输出整进整出、双阈值滚动、大输出本地 offload。`/clear` 清空。
+# 2. 进入终端
+aish
+```
 
-**多配置后端**：保存多个命名后端，`/config use <名>` 秒切、无需重输 key（key 落盘 0600；env 来源的 key 不落盘）。
+进去之后，就像用普通 shell 一样，但可以随时用自然语言：
 
-**命令未安装**：输入没装的命令，路由预检（`is_installable` 查包管理器）+ 执行兜底（退出码 127）两道防线，给安装建议、确认后装好自动重跑。跨 brew/apt/dnf/yum/pacman/zypper/apk。
+```
+herrshi@mac aish (main) ❯ ls -la                      # 命令：直接执行
+herrshi@mac aish (main) ❯ 看看哪个文件最大             # 自然语言：交给 AI
+herrshi@mac aish (main) ❯ tar 命令怎么用              # 问用法：AI 直接答
+herrshi@mac aish (main) ❯ ffmpeg                      # 没装的命令：安装引导
+herrshi@mac aish (main) ❯ ?                           # 解读/分析上一条命令
+```
 
-**失败诊断**：命令失败后可按 `?`（全角 `？` 也行）让 AI 分析原因并给修复命令。
+### 配置 AI 后端
 
-**上下文注入**：翻译时自动带上 OS / shell / cwd / git 状态 / 已装工具，生成的命令更贴合实际。
+aish 支持多种 LLM 后端，启动时自动探测（环境变量 / 本地 Ollama / 本地代理）。
+一个都没有时进入「仅命令模式」——命令照常，自然语言暂不可用。
 
-**风险分级**：只读命令直接跑不打扰；写入命令普通确认；高危命令（`rm -rf`、`dd`、`mkfs`、fork bomb…）红色警告、必须输 `yes`。分级只作用于 AI 生成的命令，你亲手敲的直通。
+| 环境变量 | 后端 |
+|----------|------|
+| `DEEPSEEK_API_KEY` | DeepSeek（默认推荐） |
+| `ANTHROPIC_API_KEY` / `ANTHROPIC_BASE_URL` | Anthropic 及兼容端点 |
+| `OPENAI_API_KEY` / `OPENAI_BASE_URL` | OpenAI 兼容服务 |
+| `MOONSHOT_API_KEY` / `DASHSCOPE_API_KEY` / `OPENROUTER_API_KEY` | Kimi / 通义 / OpenRouter |
+| `AISH_MODEL` | 覆盖默认模型名 |
+| `AISH_CONFIG_DIR` | 覆盖配置目录（默认 `~/.config/aish`） |
+| `AISH_NO_USER_RC` | 设为 `1` 时不加载用户 rc（排查配置干扰用） |
+| `AISH_NO_PERSISTENT_SHELL` | 设为 `1` 时禁用常驻 shell，退回独立 pty |
 
 ## 元命令
 
@@ -59,49 +144,34 @@ REPL 或单条 `aish /xxx` 均可用：
 
 | 命令 | 作用 |
 |------|------|
-| `/config` | 交互式重选后端 |
-| `/config list` | 列出所有已存后端（当前项高亮） |
-| `/config use <名>` | 秒切到某个已存后端（不重输 key） |
-| `/config add` | 交互式添加一个命名后端 |
-| `/config del <名>` | 删除后端 |
-| `/config model [模型]` | 查看 / 修改当前后端的模型 |
+| `/config` | 交互式重选后端（`list` / `use <名>` / `add` / `del` / `model`） |
 | `/status` | 查看状态（后端 / 记忆 / shell 集成），纯本地不联网 |
 | `/clear` | 清空当前会话记忆 |
+| `/o` | 回看最近一次 AI 执行命令的完整输出（分页） |
 | `/help` | 显示帮助 |
 
-未识别的 `/xxx` 会被拦截提示，绝不直通 shell；真实绝对路径（`/bin/ls`、`/etc/hosts`）照常执行。
+未识别的 `/xxx` 会被拦截提示，绝不直通 shell；真实绝对路径（`/bin/ls`）照常执行。
 
-## shell 集成（回车自动判断）
+## shell 集成（可选）
 
-把 aish 嵌进 zsh：**正常终端里直接敲，回车时自动判断**——命令照跑，自然语言交给 aish 前台处理并输出。
+aish 的主体是上面的 REPL——那才是完整终端形态。本节是**可选**的 zsh 回车 hook，
+让你在不进 REPL 的普通终端里也能「回车自动判断命令/自然语言」：
 
 ```bash
 aish shell-install      # 写入 ~/.zshrc（带标记块，可精确卸载）
-source ~/.zshrc         # 或重开终端
+source ~/.zshrc
 ```
 
 | 命令 | 作用 |
 |------|------|
 | `aish shell-install` | 写入 zsh 集成（幂等） |
 | `aish shell-uninstall` | 精确移除集成块 |
-| `aish shell-init zsh` | 输出 init 脚本（手动方式：`eval "$(aish shell-init zsh)"`） |
+| `aish shell-init zsh` | 输出 init 脚本（手动：`eval "$(aish shell-init zsh)"`） |
 
-设计：hook 是一层**薄壳**，只拦截回车、前台调 aish、不重绑按键不替换 shell，可随时干净卸载。
+> hook 模式下命令仍交还系统 shell 执行，aish 拿不到其失败/输出，
+> 诊断与三层递进能力不如 REPL 完整。追求完整体验请直接用 `aish` 进 REPL。
 
-## 环境变量
-
-| 变量 | 说明 |
-|------|------|
-| `DEEPSEEK_API_KEY` | DeepSeek（默认推荐） |
-| `ANTHROPIC_API_KEY` / `ANTHROPIC_BASE_URL` | Anthropic 及兼容端点 / 本地代理 |
-| `OPENAI_API_KEY` / `OPENAI_BASE_URL` | OpenAI 兼容服务 |
-| `MOONSHOT_API_KEY` / `DASHSCOPE_API_KEY` / `OPENROUTER_API_KEY` | Kimi / 通义 / OpenRouter |
-| `AISH_MODEL` | 覆盖默认模型名 |
-| `AISH_CONFIG_DIR` | 覆盖配置目录（默认 `~/.config/aish`） |
-
-启动时三路探测可用后端：环境变量 / 本地服务（Ollama、LM Studio）/ 本地代理（cc-switch、claude-code-router）。一个都没有时提供「仅命令模式」：命令照常，自然语言暂不可用。
-
-## 模块架构
+## 架构
 
 按职责单文件划分，单向依赖无环：
 
@@ -109,40 +179,49 @@ source ~/.zshrc         # 或重开终端
 |------|------|
 | `cli.py` | 瘦入口：REPL + 单条 + 子命令 + re-export |
 | `agent.py` | 核心处理 + agentic loop（handle_input 及执行辅助） |
-| `router.py` | 路由：启发式判断命令 / 自然语言 / 未安装（零 LLM） |
+| `router.py` | 路由：三层递进判断命令 / 自然语言 / 未安装 / 未定义（零 LLM） |
+| `shell_backend.py` | 常驻真 shell（pty + OSC 133 分帧）：认识你、执行、resolve |
 | `llm.py` | LLM 调用：interpret / 翻译 / 诊断（curl 作 HTTP 客户端，多 provider） |
 | `executor.py` | 执行：风险分级 + 确认 + 包管理器 / 未安装检测 |
-| `memory.py` | 记忆：闭环存储 + 滚动阈值 + 大输出压缩/offload |
-| `meta.py` | 元命令体系：/config /status /clear /help 分发与 handler |
-| `backend_ui.py` | 后端选择 / 录入交互（choose_backend） |
+| `memory.py` | 记忆：闭环存储 + 滚动阈值 + 大输出 offload |
+| `meta.py` | 元命令体系：/config /status /clear /help 分发 |
 | `discovery.py` | 三路探测可用 LLM 后端 |
-| `config.py` | 多配置持久化到 `~/.config/aish/config.json`（0600） |
+| `config.py` | 多配置持久化（0600） |
 | `context.py` | 上下文注入：OS / shell / cwd / git / 已装工具 |
-| `shell.py` | zsh 集成：init 脚本 + install/uninstall |
-| `ui.py` | 终端颜色常量 |
+| `shell.py` | zsh 回车 hook：init 脚本 + install/uninstall |
+
+关键技术：常驻 shell 用 **OSC 133** 分帧精确拿到每条命令的退出码与干净输出、
+**OSC 7** 读回当前目录；全屏程序（vim/top/ssh）经 **pyte** 内存屏差量渲染；
+密码提示（sudo）走遮罩通路，密码不在终端留痕。
 
 ## 测试
 
 ```bash
 pip install -e ".[dev]"
-pytest          # 125 个测试，不联网、不真跑命令（外部交互全 mock）
+pytest          # 255 个测试，不联网、不真跑命令（外部交互全 mock）
 ```
 
-CI：GitHub Actions 在 ubuntu / macOS × Python 3.9/3.11/3.13 上跑 pytest。
+CI：GitHub Actions 在 ubuntu / macOS × Python 3.9 / 3.11 / 3.13 上跑全量测试，
+另在真实 Ubuntu / Rocky 容器做过常驻 shell 后端的端到端验证。
 
 ## 路线图
 
-- [x] 命令/自然语言路由 + LLM 翻译 + 风险确认执行
-- [x] 命令未安装两道防线 + 失败诊断（按 ? 分析）
-- [x] 上下文注入 + 混合输入路由
-- [x] shell hook（zsh 回车自动判断，可逆卸载）
+- [x] 命令/自然语言三层递进路由 + 风险确认执行
+- [x] 常驻真 shell 后端（认识你：加载 zshrc/bashrc）+ OSC 分帧
+- [x] 智能安装引导（包名≠命令名识别）+ 失败诊断（按 ?）
 - [x] agentic loop（自主只读探查）+ 会话记忆
-- [x] 多配置后端（/config add/use/del/model）+ /status
-- [x] 模块拆分（cli → agent/meta/backend_ui/ui）
+- [x] 多配置后端 + 上下文注入
+- [x] Linux/bash 兼容性（apt/dnf/yum）+ 一键安装脚本
+- [ ] 把 aish 设为默认登录 shell（chsh 集成）
+- [ ] fish shell 支持
 - [ ] keymap：别名 / 快捷键直发常用指令
-- [ ] bash/fish hook
 - [ ] 本地小模型路由（Ollama 离线）
+
+## 贡献
+
+欢迎 issue 与 PR。改动前请先跑 `pytest` 确认全绿；
+涉及常驻 shell / 分帧的改动，建议同时在 zsh 与 bash 下验证。
 
 ## License
 
-MIT
+[MIT](LICENSE) © herrshi
