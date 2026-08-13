@@ -27,8 +27,9 @@ aish 把这两件事合进**一个终端**：
 - AI 不只是翻译命令。它先在常驻 shell 里**只读探查**你的环境再作答；
   命令失败按 `?` 让它分析原因给修复；多轮对话有记忆，能「这个 / 刚才那条」地追问。
 
-和「shell hook 插件」不同：hook 只拦回车、命令仍交还系统 shell 执行，aish 拿不到失败与输出。
-aish 的主体是一个**自包含的终端**，命令在自己的常驻 shell 里跑，诊断与记忆因此接得上。
+和「shell 插件 / 拦截工具」有本质不同：aish 不依附于某个现有 shell 做增强，
+它**本身就是一个完整的 shell**——内部 pty 常驻真 shell，命令在其中执行，
+失败、输出、退出码全程可见，AI 的诊断与记忆因此接得上。
 
 ## 核心闭环
 
@@ -145,31 +146,12 @@ REPL 或单条 `aish /xxx` 均可用：
 | 命令 | 作用 |
 |------|------|
 | `/config` | 交互式重选后端（`list` / `use <名>` / `add` / `del` / `model`） |
-| `/status` | 查看状态（后端 / 记忆 / shell 集成），纯本地不联网 |
+| `/status` | 查看状态（后端 / 记忆 / 常驻 shell），纯本地不联网 |
 | `/clear` | 清空当前会话记忆 |
 | `/o` | 回看最近一次 AI 执行命令的完整输出（分页） |
 | `/help` | 显示帮助 |
 
 未识别的 `/xxx` 会被拦截提示，绝不直通 shell；真实绝对路径（`/bin/ls`）照常执行。
-
-## shell 集成（可选）
-
-aish 的主体是上面的 REPL——那才是完整终端形态。本节是**可选**的 zsh 回车 hook，
-让你在不进 REPL 的普通终端里也能「回车自动判断命令/自然语言」：
-
-```bash
-aish shell-install      # 写入 ~/.zshrc（带标记块，可精确卸载）
-source ~/.zshrc
-```
-
-| 命令 | 作用 |
-|------|------|
-| `aish shell-install` | 写入 zsh 集成（幂等） |
-| `aish shell-uninstall` | 精确移除集成块 |
-| `aish shell-init zsh` | 输出 init 脚本（手动：`eval "$(aish shell-init zsh)"`） |
-
-> hook 模式下命令仍交还系统 shell 执行，aish 拿不到其失败/输出，
-> 诊断与三层递进能力不如 REPL 完整。追求完整体验请直接用 `aish` 进 REPL。
 
 ## 架构
 
@@ -188,7 +170,6 @@ source ~/.zshrc
 | `discovery.py` | 三路探测可用 LLM 后端 |
 | `config.py` | 多配置持久化（0600） |
 | `context.py` | 上下文注入：OS / shell / cwd / git / 已装工具 |
-| `shell.py` | zsh 回车 hook：init 脚本 + install/uninstall |
 
 关键技术：常驻 shell 用 **OSC 133** 分帧精确拿到每条命令的退出码与干净输出、
 **OSC 7** 读回当前目录；全屏程序（vim/top/ssh）经 **pyte** 内存屏差量渲染；
