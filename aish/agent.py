@@ -40,13 +40,25 @@ def _now() -> str:
 
 # ---------- 核心处理 ----------
 
-def _offer_install(cmd_name: str, rerun: str) -> str:
-    """检测到命令未安装时，给出安装建议，确认后安装并重跑原命令。
+def _offer_install(cmd_name: str, rerun: str, *,
+                   cfg: BackendConfig | None = None,
+                   memory: Memory | None = None) -> str:
+    """检测到命令未安装时，给出安装建议，确认后安装并处理重跑。
 
+    递进语义（修复「装完无脑重跑原始词」的断裂）：
+      装完先在常驻 shell `rehash`（新命令本会话即可用）+ 重新 `resolve_in_shell(原词)`：
+        - 原词现在能解析（命令/别名/函数）→ 走 `_execute_checked` 在常驻 shell 重跑，
+          全程登记「上一条命令」，失败还能按 ? 诊断。
+        - 原词仍解析不到（包名≠命令名，如装 miniconda 得 conda）→ 不瞎跑，如实告诉
+          用户真实命令名（`package_provided_command` 推断），并登记这次闭环。
     返回一段简述本次引导结果的文本（供调用方并入记忆）：未安装提示、安装建议、
-    用户是否取消/安装成败。这段交互本是「这个/刚才那个」指代的语义核心，
+    用户是否取消/安装成败/重跑结果。这段交互本是「这个/刚才那个」指代的语义核心，
     不进记忆会让模型在后续追问里丢失上下文。
     """
+    from .executor import package_provided_command
+    from .shell_backend import rehash_shell, resolve_in_shell
+    from .render import record_last_command
+
     install_cmd = install_command(cmd_name)
     if not install_cmd:
         print(f"{C.YELLOW}⚠️  命令 {C.BOLD}{cmd_name}{C.RESET}{C.YELLOW} 未安装，且未找到可用包管理器。{C.RESET}")
@@ -58,13 +70,66 @@ def _offer_install(cmd_name: str, rerun: str) -> str:
     if ans is None or ans.lower() not in ("", "y", "yes"):
         print(f"{C.GRAY}已取消安装。{C.RESET}")
         return f"命令 `{cmd_name}` 未安装；建议用 `{install_cmd}` 安装，但用户取消了安装。"
+
+    # 安装本体：仍在用户终端直接跑（brew 输出要实时可见），但登记为「上一条命令」，
+    # 让 ? 与记忆能看到「刚刚装过一次包」这段闭环。
     code = run_command(install_cmd)
-    if code == 0:
+    record_last_command(install_cmd, code, "")
+    if code != 0:
+        print(f"{C.RED}安装失败（退出码 {code}），未重跑原命令。{C.RESET}")
+        return f"命令 `{cmd_name}` 未安装；尝试 `{install_cmd}` 安装但失败（退出码 {code}）。"
+
+    # 装完：常驻 shell rehash（新命令本会话即可用），再看「原始词」现在能不能跑。
+    rehash_shell()
+    kind = resolve_in_shell(cmd_name)
+    if kind != "none":
+        # 原词能解析（可能装完正好同名，或用户本就有这个别名/函数）→ 常驻 shell 重跑，
+        # 走 _execute_checked（登记上一条命令 + 失败可按 ? 诊断 + 进记忆）。
         print(f"{C.GREEN}✓ 安装完成，重新执行原命令…{C.RESET}")
-        run_command(rerun)
-        return f"命令 `{cmd_name}` 原未安装；已用 `{install_cmd}` 安装成功，并重跑了原命令。"
-    print(f"{C.RED}安装失败（退出码 {code}），未重跑原命令。{C.RESET}")
-    return f"命令 `{cmd_name}` 未安装；尝试 `{install_cmd}` 安装但失败（退出码 {code}）。"
+        rcode, _ = _execute_checked(rerun, cfg, memory=memory)
+        if rcode == 0:
+            return f"命令 `{cmd_name}` 原未安装；已用 `{install_cmd}` 安装成功，并重跑了原命令（成功）。"
+        return (f"命令 `{cmd_name}` 原未安装；已用 `{install_cmd}` 安装成功，"
+                f"但重跑 `{rerun}` 失败（退出码 {rcode}）。")
+
+    # 原词仍跑不了：包名≠命令名（装 miniconda → 命令是 conda）。不瞎跑，如实告知真实命令名。
+    real = package_provided_command(cmd_name)
+    record_last_command(install_cmd, 0, "")
+    if real and real != cmd_name:
+        print(f"{C.GREEN}✓ 安装完成。{C.RESET}{C.GRAY}注意：`{cmd_name}` 不是命令名——它提供的命令是 {C.BOLD}{real}{C.RESET}{C.GRAY}。直接用 `{real}` 即可。{C.RESET}")
+        return (f"命令 `{cmd_name}` 未安装；已用 `{install_cmd}` 安装成功。"
+                f"但 `{cmd_name}` 不是可执行命令——该包提供的命令是 `{real}`（已告知用户）。")
+    print(f"{C.GREEN}✓ 安装完成。{C.RESET}{C.GRAY}但 `{cmd_name}` 本身不是可执行命令，未重跑。{C.RESET}")
+    return (f"命令 `{cmd_name}` 未安装；已用 `{install_cmd}` 安装成功，"
+            f"但 `{cmd_name}` 本身不是可执行命令（包名≠命令名），未重跑。")
+
+
+def _command_not_found_fact(command: str, output: str) -> str:
+    """「command not found」场景下，查出该词的权威身份，给诊断当事实依据。
+
+    返回一段可并入诊断输入的中文事实串；非 not-found / 查不出 → 返回空串（不附加）。
+    这是三层递进第一层在诊断链路的复用：先查清，再让 AI 说——杜绝「ll 被编成
+    brew install lla」那类无视事实的瞎编。
+    """
+    from .executor import is_installable, detect_pkg_manager
+    from .shell_backend import resolve_in_shell
+    # 宽松判：输出含 "not found" 即按命令未找到处理，词取首词（诊断时 command 首词
+    # 即那个跑不了的词）。
+    if "not found" not in (output or ""):
+        return ""
+    word = (command.split() or [""])[0]
+    if not word:
+        return ""
+    kind = resolve_in_shell(word)
+    if kind != "none":
+        return f"已查证：`{word}` 在当前 shell 里是 {kind}（不是未安装，也无需安装）。"
+    pm = detect_pkg_manager()
+    if pm and is_installable(word):
+        return (f"已查证：`{word}` 不是当前 shell 的命令/别名/函数，但可在 {pm['name']} 安装"
+                f"（{pm['install'].format(pkg=word)}）。")
+    pm_name = pm["name"] if pm else "包管理器"
+    return (f"已查证：`{word}` 在当前 shell 里无定义（不是命令/别名/函数），"
+            f"{pm_name} 里也查不到这个包——它根本不存在，别再建议安装它或它的变体。")
 
 
 def _diagnose(command: str, output: str, cfg: BackendConfig,
@@ -78,7 +143,11 @@ def _diagnose(command: str, output: str, cfg: BackendConfig,
     try:
         from .llm import diagnose_failure
         history = memory.to_messages() if memory is not None else None
-        result = diagnose_failure(command, output, cfg, history=history)
+        # 三层递进的权威结论喂给诊断：若是「command not found」，先查清这个词在本 shell
+        # 到底是什么（别名/函数/命令/无），让 AI 据此说实话——而不是无视它瞎编一条
+        # 「brew install lla」式的修复（ll 惨案的修复：诊断要带已查证的事实）。
+        fact = _command_not_found_fact(command, output)
+        result = diagnose_failure(command, output, cfg, history=history, extra_fact=fact)
     except LLMError as e:
         print(f"{C.RED}❌ {e}{C.RESET}")
         return
@@ -167,7 +236,7 @@ def _execute_checked(command: str, cfg: BackendConfig | None = None,
     if miss:
         # 安装引导的交互（建议/取消/成败）并入输出——否则模型在后续「这个/刚才」
         # 追问里看不到「用户想装又取消」这段闭环，指代会丢。
-        note = _offer_install(miss, rerun=command)
+        note = _offer_install(miss, rerun=command, cfg=cfg, memory=memory)
         if note:
             out = (out or "") + f"\n[安装引导] {note}"
         return code, out
@@ -265,8 +334,23 @@ def handle_input(user_input: str, cfg: BackendConfig,
     # 没装上」追问的上下文核心；不记则该轮对 AI 不可见（status 前后记忆轮数不变）。
     if route == Route.NOT_INSTALLED:
         cmd_name = text.split()[0]
-        note = _offer_install(cmd_name, rerun=text)
+        note = _offer_install(cmd_name, rerun=text, cfg=cfg, memory=memory)
         _rec.record_not_installed(memory, text, cmd_name, note)
+        return
+
+    # 首词是「命令形状」但哪都没有：不是命令/别名/函数，包管理器（brew）也查不到。
+    # 三层递进的兜底——如实告知，给建设性建议，绝不静默丢给 AI 瞎编一条命令
+    # （这就是「ll 被编成 brew install lla」的修复：先查清，再说话）。
+    if route == Route.UNDEFINED:
+        cmd_name = text.split()[0]
+        print(f"{C.YELLOW}⚠️  `{C.BOLD}{cmd_name}{C.RESET}{C.YELLOW}` 未定义：不是命令、别名或函数，包管理器里也查不到。{C.RESET}")
+        pm = detect_pkg_manager()
+        hint = f"（已查当前 shell 与 {pm['name']}）" if pm else "（已查当前 shell）"
+        print(f"{C.GRAY}{hint} 若你本意是条命令，可能名字记错了；若想定义快捷方式，如：alias {cmd_name}='…'；或直接用自然语言描述想做什么。{C.RESET}")
+        if memory is not None:
+            _rec.record_answer(
+                memory, text,
+                f"`{cmd_name}` 未定义：不是命令/别名/函数，包管理器也查不到。已如实告知用户并建议（定义别名或用自然语言描述需求）。")
         return
 
     # 仅命令模式：自然语言功能降级，给出友好提示

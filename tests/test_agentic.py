@@ -324,7 +324,7 @@ def test_offer_install_guidance_recorded_in_memory(cfg_tmp, monkeypatch):
     monkeypatch.setattr(ag, "run_captured", lambda cmd, display=None: (127, "zsh: no such file: foo"))
     monkeypatch.setattr(ag, "missing_command", lambda code, out: "foo")
     monkeypatch.setattr(ag, "_offer_install",
-                        lambda name, rerun: f"命令 `{name}` 未安装；用户取消了安装。")
+                        lambda name, rerun, **kw: f"命令 `{name}` 未安装；用户取消了安装。")
     mem = Memory()
     ag.handle_input("/etc/hosts", _FakeCfg(), mem)
     assert "[安装引导]" in mem.turns[0].output
@@ -338,8 +338,39 @@ def test_offer_install_success_guidance(cfg_tmp, monkeypatch):
     monkeypatch.setattr(ag, "detect_pkg_manager", lambda: {"name": "brew"})
     monkeypatch.setattr(ag, "_ask", lambda prompt: "y")        # 用户同意安装
     monkeypatch.setattr(ag, "run_command", lambda cmd: 0)      # 安装成功
+    # 新逻辑装完会 rehash + resolve_in_shell（起常驻 pty）——mock 成「原词现在能跑」，
+    # 走「重跑成功」分支，不真起 shell。
+    monkeypatch.setattr("aish.shell_backend.rehash_shell", lambda: None)
+    monkeypatch.setattr("aish.shell_backend.resolve_in_shell", lambda w: "command")
+    monkeypatch.setattr(ag, "_execute_checked",
+                        lambda cmd, cfg=None, display=None, memory=None: (0, "ok"))
     note = ag._offer_install("foo", rerun="foo arg")
     assert "安装成功" in note
+
+
+def test_offer_install_pkgname_differs_from_command(cfg_tmp, monkeypatch):
+    """包名≠命令名（装 miniconda 得 conda）：装完不瞎跑原词，如实告知真实命令名。
+
+    回归：此前装完无脑 run_command(原词)，miniconda 必然 command not found。
+    """
+    _, ag, _, _ = cfg_tmp
+    monkeypatch.setattr(ag, "install_command", lambda name: f"brew install {name}")
+    monkeypatch.setattr(ag, "detect_pkg_manager", lambda: {"name": "brew"})
+    monkeypatch.setattr(ag, "_ask", lambda prompt: "y")
+    monkeypatch.setattr(ag, "run_command", lambda cmd: 0)      # 安装成功
+    # 装完 rehash 后，原词 miniconda 仍解析不到（none）→ 不瞎跑；
+    # package_provided_command 推出真实命令名 conda。
+    monkeypatch.setattr("aish.shell_backend.rehash_shell", lambda: None)
+    monkeypatch.setattr("aish.shell_backend.resolve_in_shell", lambda w: "none")
+    monkeypatch.setattr("aish.executor.package_provided_command", lambda p: "conda")
+    # 绝不能调 _execute_checked 去重跑一个不存在的词
+    def _no_rerun(*a, **k):
+        raise AssertionError("不应重跑一个解析不到的原词")
+    monkeypatch.setattr(ag, "_execute_checked", _no_rerun)
+    note = ag._offer_install("miniconda", rerun="miniconda")
+    assert "安装成功" in note
+    assert "conda" in note                       # 告知了真实命令名
+    assert "不是" in note and "命令" in note      # 说明包名≠命令名
 
 
 def test_not_installed_turn_enters_memory(cfg_tmp, monkeypatch):
@@ -351,7 +382,7 @@ def test_not_installed_turn_enters_memory(cfg_tmp, monkeypatch):
     _, ag, _, _ = cfg_tmp
     monkeypatch.setattr(ag, "classify", lambda t: __import__("aish.router", fromlist=["Route"]).Route.NOT_INSTALLED)
     monkeypatch.setattr(ag, "_offer_install",
-                        lambda name, rerun: f"命令 `{name}` 未安装；建议 `brew install {name}`，用户取消了安装。")
+                        lambda name, rerun, **kw: f"命令 `{name}` 未安装；建议 `brew install {name}`，用户取消了安装。")
     mem = Memory()
     ag.handle_input("status", _FakeCfg(), mem)
     assert len(mem) == 1                          # 轮数确实增加

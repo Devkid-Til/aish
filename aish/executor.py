@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import shlex
 import shutil
@@ -487,6 +488,48 @@ def is_installable(pkg: str, timeout: int = 8) -> bool:
         return proc.returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
+
+
+def package_provided_command(pkg: str,
+                             bindirs: Tuple[str, ...] = ("/usr/local/bin",
+                                                         "/opt/homebrew/bin")) -> Optional[str]:
+    """推断刚装好的包提供的「真实命令名」（包名 ≠ 命令名是常态）。
+
+    典型：装的是 miniconda，命令却是 conda；装的是 neovim，命令是 nvim。
+    策略（轻量、不靠慢速 `brew list` 全量列文件）：
+      扫 brew 的 bin 目录（Intel /usr/local/bin，Apple Silicon /opt/homebrew/bin）里
+      的符号链接，找链接目标指向 `*/<pkg>/*` 的那个——链接名（basename）就是命令名。
+      包名本身是命令（git、wget）时优先返回包名，避免被同包的 git-receive-pack 等带偏。
+    bindirs 可注入（测试/Linux 用）。找到返回命令名；找不到 / 非 brew / 异常返回 None。
+    """
+    pm = detect_pkg_manager()
+    if not pm or pm["name"] != "brew":
+        return None
+    try:
+        import glob
+        # 包名本身就是个可执行（git、wget 这种）→ 就是它，别去多可执行里瞎挑
+        # （git 会提供 git-receive-pack 等一堆，任挑一个会误报）。
+        for bindir in bindirs:
+            direct = os.path.join(bindir, pkg)
+            if os.path.islink(direct):
+                target = os.readlink(direct)
+                if f"/{pkg}/" in target or target.endswith(f"/{pkg}"):
+                    return pkg
+        # 包名≠命令名（miniconda→conda）：扫 bin 里指向本包安装目录的链接取命令名
+        for bindir in bindirs:
+            for link in sorted(glob.glob(os.path.join(bindir, "*"))):
+                try:
+                    if not os.path.islink(link):
+                        continue
+                    target = os.readlink(link)
+                except OSError:
+                    continue
+                # 链接目标指向本包的安装目录（Caskroom/Cellar 下的 <pkg>）
+                if f"/{pkg}/" in target or target.endswith(f"/{pkg}"):
+                    return os.path.basename(link)
+    except Exception:
+        pass
+    return None
 
 
 def confirm(command: str, risk: Risk) -> bool:

@@ -181,3 +181,57 @@ def test_missing_command_not_127():
 def test_missing_command_127_but_unparseable():
     # 是 127 但格式不认识 → None（调用方用首词兜底）
     assert missing_command(127, "totally unexpected format") is None
+
+
+# ---- 包名 → 真实命令名（package_provided_command）----
+
+import pytest
+from aish.executor import package_provided_command
+
+
+@pytest.fixture()
+def brew_pm(monkeypatch):
+    """让 detect_pkg_manager 报 brew（package_provided_command 的门卫）。"""
+    monkeypatch.setattr("aish.executor.detect_pkg_manager",
+                        lambda: {"name": "brew",
+                                 "install": "brew install {pkg}",
+                                 "check": ["brew", "info", "{pkg}"]})
+
+
+def _bindir_with(tmp_path, links):
+    """造一个假 bin 目录，含 links{name: target} 的符号链接，返回其 str 路径。"""
+    d = tmp_path / "bin"
+    d.mkdir(exist_ok=True)
+    for name, target in links.items():
+        (d / name).symlink_to(target)
+    return (str(d),)
+
+
+def test_pkg_command_pkgname_is_command(tmp_path, brew_pm):
+    # 包名本身就是命令（git）：优先返回 git，不被 git-receive-pack 之类带偏
+    bindirs = _bindir_with(tmp_path, {
+        "git": "/usr/local/Cellar/git/2.43/bin/git",
+        "git-receive-pack": "/usr/local/Cellar/git/2.43/bin/git-receive-pack",
+    })
+    assert package_provided_command("git", bindirs) == "git"
+
+
+def test_pkg_command_pkgname_differs(tmp_path, brew_pm):
+    # 包名≠命令名（miniconda→conda）：扫到指向本包的链接取命令名
+    bindirs = _bindir_with(tmp_path, {
+        "conda": "/usr/local/Caskroom/miniconda/base/condabin/conda",
+    })
+    assert package_provided_command("miniconda", bindirs) == "conda"
+
+
+def test_pkg_command_unknown_pkg(tmp_path, brew_pm):
+    bindirs = _bindir_with(tmp_path, {"git": "/usr/local/Cellar/git/2.43/bin/git"})
+    assert package_provided_command("nosuchpkg", bindirs) is None
+
+
+def test_pkg_command_not_brew(monkeypatch, tmp_path):
+    # 非 brew（apt 等）：暂不支持，返回 None（调用方保守处理）
+    monkeypatch.setattr("aish.executor.detect_pkg_manager",
+                        lambda: {"name": "apt", "install": "sudo apt install {pkg}",
+                                 "check": ["apt", "show", "{pkg}"]})
+    assert package_provided_command("git", (str(tmp_path),)) is None
