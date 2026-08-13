@@ -205,3 +205,31 @@ def test_meta_command_shape_not_command():
 def test_nonexistent_absolute_path_not_command():
     # 不存在的绝对路径也不直通（已知代价：落 UNKNOWN 交上层）
     assert classify("/path/to/nonexistent-xyz-123.sh") != Route.COMMAND
+
+
+# ---- 问 aish 自身 → ABOUT（能力/是什么/怎么用，走自我介绍不翻成命令）----
+
+@pytest.mark.parametrize("text", [
+    "你有哪些能力", "你会什么", "你能做什么", "你能做哪些", "你会干什么",
+    "你是谁", "你是什么", "怎么用你", "怎么使用你", "你有什么", "你能干嘛",
+    "aish 怎么用", "什么是 aish", "aish 能干嘛", "aish 能做什么",
+])
+def test_about_aish_questions(text):
+    # 问 aish 自身 → ABOUT（即便 aish 是本机可执行文件，也不能被当命令直通）
+    assert classify(text) == Route.ABOUT
+
+
+@pytest.mark.parametrize("text", [
+    "你能帮我吗", "你会帮我写代码吗", "你能帮我做什么", "你能帮我看看日志",
+    "你会写脚本吗", "怎么压缩文件", "git 怎么用", "你说刚才那个文件多大",
+])
+def test_help_requests_not_about(text):
+    # 带具体宾语的真实求助/操作/指代 → 不是问 aish 能力，走 NATURAL 交 AI 处理
+    assert classify(text) == Route.NATURAL
+
+
+def test_aish_executable_still_about_when_asked(monkeypatch):
+    # aish 恰是本机可执行文件——规则 0 的 which 会命中，但「问 aish」必须先判 ABOUT。
+    # 这里即便 which 能找到 aish，问句也不该被直通成「执行 aish」。
+    assert classify("aish 能干嘛") == Route.ABOUT
+    assert classify("什么是 aish") == Route.ABOUT

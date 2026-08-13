@@ -82,9 +82,10 @@ def repl(cfg: BackendConfig) -> None:
 
 
 def _cmd_route(text: str) -> None:
-    """只输出路由结果（command/natural/unknown/not_installed/undefined）。"""
+    """只输出路由结果（command/natural/…）。命令类直通执行，其余归 natural。"""
     route = classify(text)
-    # 命令直通 / 未安装 / 未定义 都视为「命令类」由 shell 正常执行（未安装/未定义由执行兜底）
+    # 命令直通 / 未安装 / 未定义 都视为「命令类」由 shell 正常执行（未安装/未定义由执行兜底）；
+    # ABOUT（问 aish 自身）/ NATURAL / UNKNOWN 归 natural 一侧。
     if route in (Route.COMMAND, Route.NOT_INSTALLED, Route.UNDEFINED):
         print("command")
     else:

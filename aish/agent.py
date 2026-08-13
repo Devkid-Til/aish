@@ -353,6 +353,33 @@ def handle_input(user_input: str, cfg: BackendConfig,
                 f"`{cmd_name}` 未定义：不是命令/别名/函数，包管理器也查不到。已如实告知用户并建议（定义别名或用自然语言描述需求）。")
         return
 
+    # 「问 aish 自身」（能力/是什么/怎么用）→ 走专用自我介绍通路。
+    # 必须拦在翻译/agentic loop 之前：那套 system prompt 有「绝不自我介绍」铁律、
+    # 只输出 LOOK/CMD/ANSWER 动作——「你有哪些能力」会被强行答成命令清单（答非所问）。
+    if route == Route.ABOUT:
+        if cfg.provider == "none":
+            print(f"{C.YELLOW}自我介绍需要 AI 后端（当前为仅命令模式）。{C.RESET}")
+            print(f"{C.GRAY}我是 aish：一个完整的 AI Shell。/help 看可用命令；"
+                  f"aish --config 配上后端后可自然语言交互。{C.RESET}")
+            return
+        print(f"{C.GRAY}🤖 aish 自我介绍…{C.RESET}")
+        try:
+            from .llm import answer_about_aish
+            intro = answer_about_aish(text, cfg)
+        except LLMError as e:
+            print(f"{C.RED}❌ {e}{C.RESET}")
+            return
+        except KeyboardInterrupt:
+            print(f"\n{C.GRAY}已取消。{C.RESET}")
+            return
+        if not intro:
+            print(f"{C.RED}❌ 没能生成介绍。{C.RESET}")
+            return
+        render_markdown(intro)
+        if memory is not None:
+            _rec.record_answer(memory, text, intro)
+        return
+
     # 仅命令模式：自然语言功能降级，给出友好提示
     if cfg.provider == "none":
         print(f"{C.YELLOW}自然语言功能未启用（当前为仅命令模式）。{C.RESET}")

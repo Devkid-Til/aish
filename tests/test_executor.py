@@ -235,3 +235,40 @@ def test_pkg_command_not_brew(monkeypatch, tmp_path):
                         lambda: {"name": "apt", "install": "sudo apt install {pkg}",
                                  "check": ["apt", "show", "{pkg}"]})
     assert package_provided_command("git", (str(tmp_path),)) is None
+
+
+# ---- is_installable 的本地 PATH 前置闸（「已装还提示装」的根治）----
+
+from aish.executor import is_installable
+
+
+def test_installable_false_when_already_on_path(monkeypatch):
+    """命令已在本地 PATH（shutil.which 命中）→ 不可装（不用装），不再走远程探测。
+
+    这是「已装 ffmpeg 还提示 brew install ffmpeg」的根治：本地 PATH 是最权威事实源，
+    先于 brew info 远程探测。已装即直接 False，无论包管理器远程是否查得到。
+    """
+    monkeypatch.setattr("aish.executor.shutil.which", lambda name: f"/usr/local/bin/{name}")
+    # 远程探测若被调用会报错——用「必失败」的 detect 证明本地闸已先行短路
+    monkeypatch.setattr("aish.executor.detect_pkg_manager",
+                        lambda: {"name": "brew", "install": "brew install {pkg}",
+                                 "check": ["brew", "info", "{pkg}"]})
+    assert is_installable("ffmpeg") is False
+
+
+def test_installable_remote_check_when_not_on_path(monkeypatch):
+    """本地 PATH 查不到 → 才落到包管理器远程探测（True/False 取决于远程退出码）。"""
+    monkeypatch.setattr("aish.executor.shutil.which",
+                        lambda name: None if name != "brew" else "/usr/local/bin/brew")
+    monkeypatch.setattr("aish.executor.detect_pkg_manager",
+                        lambda: {"name": "brew", "install": "brew install {pkg}",
+                                 "check": ["brew", "info", "{pkg}"]})
+    # 远程探测成功（退出码 0）→ 可装
+    import subprocess as _sp
+    monkeypatch.setattr("aish.executor.subprocess.run",
+                        lambda *a, **k: _sp.CompletedProcess(a, 0))
+    assert is_installable("somerealpkg") is True
+    # 远程探测失败（退出码非 0）→ 不可装
+    monkeypatch.setattr("aish.executor.subprocess.run",
+                        lambda *a, **k: _sp.CompletedProcess(a, 1))
+    assert is_installable("somerealpkg") is False

@@ -475,7 +475,15 @@ def is_installable(pkg: str, timeout: int = 8) -> bool:
 
     返回 True 表示「这是一个真实存在、可安装的包」；查询失败/超时/无包管理器
     一律返回 False（宁可漏判、不误判，交给后续逻辑处理）。
+
+    前置闸：命令**已在本地 PATH**（shutil.which 命中）→ 直接返回 False（不用装）。
+    这是「已装还提示装」的根治：本函数此前只做远程探测（brew info 退出码 0 即
+    「可装」），完全不查本地——一旦 L1（常驻 shell resolve）因缓存过期/探测失败
+    漏判成 none，就会对已装的 ffmpeg 这类提示「可安装」。本地 PATH 是最权威、
+    覆盖所有时序的事实源，先查它再谈「可不可装」。
     """
+    if shutil.which(pkg):
+        return False                    # 已在本机 PATH → 已装，无需安装
     pm = detect_pkg_manager()
     if not pm:
         return False

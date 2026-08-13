@@ -23,6 +23,7 @@ class Route(Enum):
     UNKNOWN = "unknown"        # 不确定，让 LLM 自己判断
     NOT_INSTALLED = "not_installed"  # 首词是合法命令形状、可安装但未装 → 安装引导
     UNDEFINED = "undefined"    # 命令形状但哪都没有（非命令/别名/函数，包管理器也无）→ 如实告知
+    ABOUT = "about"            # 在问 aish 自身（能力/是什么/怎么用）→ 自我介绍，不翻成命令
 
 
 # 常见 shell 内建/符号开头，基本可断定是命令。
@@ -70,6 +71,48 @@ def _has_non_ascii(text: str) -> bool:
     return any(ord(ch) > 127 for ch in text)
 
 
+# 「问 aish 自身」的识别：用户问的是 aish 这个工具能做什么/是什么/怎么用，
+# 而不是要执行某条 shell 命令。这类元问题若当普通自然语言丢给翻译 prompt，
+# 会被强行翻成命令/命令清单（且翻译 prompt 有「绝不自我介绍」铁律，正好答非所问）。
+#
+# 判定要**保守**：只在「明确指向 aish 自身」时命中，绝不误伤正常命令与操作提问。
+# 两类命中：
+#   1. 直呼其名：句里出现 aish（你能…吗 / aish 怎么用 / 什么是 aish）。
+#      注意 aish 恰是本机可执行文件——这条必须排在「首词是命令直通」之前，
+#      否则「aish 能干嘛」会被当命令执行掉。
+#   2. 「你…」元问句：以「你」为主语、问**能力/身份/用法**——
+#      「你会/能 + 什么/哪些/啥」（你会什么、你能做哪些）、「你是谁/你是什么」、
+#      「怎么 + 使用/用 + 你」。aish 是本工具的第一人称，用户对它说话。
+# 不命中（仍走正常路由）：「你会 + 具体动词短语」是真实求助（你会帮我写代码吗 →
+# NATURAL 交给 AI 做），不是问能力；「怎么压缩文件」「git 怎么用」含具体宾语，
+# 同样 NATURAL。宁可漏判成 NATURAL，不误伤真实意图。
+_ABOUT_NAME_RE = re.compile(r"\baish\b", re.IGNORECASE)
+# 「你 + (会/能/可以) + 可选单动词(做/干) + 什么/哪些/啥」→ 问能力。
+# 「做/干」只允许单个，否则「你能帮我做什么」这类真实求助（带宾语）会被误吞——
+# 后面跟「我」的排除掉（帮我/给我），那才是请求协助而非问能力。
+_ABOUT_YOU_RE = re.compile(
+    r"^(?:"
+    r"你(?:会|能|可以)(?:(?:做|干)(?![的了呢吧啊]))?(?:什么|哪些|啥|嘛|吗)|"  # 你会什么/你能做什么/你能干嘛
+    r"你(?:是|有)(?:什么|哪些|啥)|"                          # 你有什么 / 你有哪些
+    r"你是(?:谁|什么)|"                                      # 你是谁 / 你是什么
+    r"怎么(?:使用|用)你"                                     # 怎么用你 / 怎么使用你
+    r")")
+
+
+def _is_about_aish(text: str) -> bool:
+    """是否「在问 aish 自身」的元问题（能力/是什么/怎么用）。"""
+    s = text.strip()
+    if not s:
+        return False
+    if _ABOUT_NAME_RE.search(s):
+        return True
+    # 「你…」元问句：只认句首主语为「你」的能力/身份/用法问法，避免误伤
+    # 「你会帮我写代码吗」「你说那个文件多大」这类带具体宾语的真实意图（进 NATURAL）。
+    if _ABOUT_YOU_RE.search(s):
+        return True
+    return False
+
+
 def _is_question_about(text_after_first_token: str) -> bool:
     """判断「命令后面的那段文本」是否是在提问（而非操作数）。
 
@@ -87,6 +130,13 @@ def classify(text: str) -> Route:
 
     first_token = stripped.split()[0]
     tokens = stripped.split()
+
+    # 规则 -1（最优先）：「问 aish 自身」的元问题（能力/是什么/怎么用）→ 自我介绍。
+    # 必须排在规则 0（命令直通）之前——aish 恰是本机可执行文件，「aish 能干嘛」
+    # 若先走规则 0 会被当成执行 aish 自己；「你有哪些能力」含中文，也得抢在规则 1
+    # （非 ASCII→NATURAL）之前，否则丢给翻译 prompt 被翻成命令（答非所问）。
+    if _is_about_aish(stripped):
+        return Route.ABOUT
 
     # 规则 0（最高优先）：首词是「确定的命令」→ 整段就是命令，直接直通。
     #   不管后续参数是否含中文：`ls 中文目录`、`git commit -m 修复` 都是命令。
