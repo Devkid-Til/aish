@@ -374,9 +374,12 @@ def handle_input(user_input: str, cfg: BackendConfig,
         # 用户自己敲的命令直接执行；同时记进记忆（系统状态变了，AI 后续该知道）
         # 传 memory：失败按 ? 诊断时，诊断能看到对话上下文（不与已聊过的结论矛盾）。
         code, out = _execute_checked(text, cfg, memory=memory)
-        from .executor import is_fullscreen_command
-        _rec.record_user_command(memory, text, code, out,
-                                 fullscreen=is_fullscreen_command(text))
+        # fullscreen 标记：全屏(vim/top)与行式交互(ssh/telnet)都 capture=False、无可折叠
+        # 捕获文本——记忆据此说「交互执行」而非误导性的「无输出」。
+        from .executor import is_fullscreen_command, is_line_interactive_command
+        _rec.record_user_command(
+            memory, text, code, out,
+            fullscreen=is_fullscreen_command(text) or is_line_interactive_command(text))
         return
 
     # 首词是没装的命令：跳过 AI，直接给安装引导。

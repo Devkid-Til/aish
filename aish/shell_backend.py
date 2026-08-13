@@ -526,18 +526,24 @@ class ShellBackend:
 
     def run(self, command: str, capture: bool = True,
             interactive_stdin: bool = False, echo: bool = True,
-            output_tap=None, mask_output: bool = False) -> Tuple[int, str]:
+            output_tap=None, mask_output: bool = False,
+            fullscreen: bool = True) -> Tuple[int, str]:
         """在常驻 shell 里跑一条命令，返回 (退出码, 剥 ANSI 的干净输出)。
 
-        capture=False（全屏）：丢弃捕获、out 返回 ""，但仍实时回显。
+        capture=False（全屏/行式交互）：丢弃捕获、out 返回 ""，但仍实时回显。
         echo=False（AI LOOK）：不实时回显（外层 display 折叠处理）。
         注入不可用时回落 run_fallback。
 
-        mask_output=True（sudo/su/ssh 等密码提示命令）：stdin 已转发（用户的按键能进
+        mask_output=True（sudo/su/doas 等密码提示命令）：stdin 已转发（用户的按键能进
         pty 作密码输入），但 pty 的输出**不透明显示**（隐形渲染）——密码提示这类命令
         会把终端行规范切成无回显逐键模式，aish 侧每读一段输出就把真终端光标挪回行首，
         用户敲的密码因此不在真终端留痕（既不明码、也不星号）。命令的正常输出仍进捕获
         （剥 ANSI 后供记忆/回喂），且 echo 仍为真时实时回显。
+
+        fullscreen=True（默认，vim/top 等真·全屏）：interactive_stdin 时进 pyte alt-screen
+        内存屏渲染。fullscreen=False（ssh/telnet 等行式交互）：同样 interactive_stdin
+        转发按键，但**不进内存屏**——行式输出直接回显，避免行式程序在字符网格里错位
+        （macOS 上 ssh 连上后输不进/乱刷即被误当全屏所致）。
 
         output_tap：可选回调 fn(chunk:str)，主读循环每读到一段**原始 pty 字节**就调它。
         用于「全屏程序就绪检测」这类需要在命令运行中观察输出的场景（测试/冒烟据
@@ -548,11 +554,13 @@ class ShellBackend:
         if not self._available or self._fd is None:
             return self.run_fallback(command, echo=echo)
         return self._run_persistent(command, capture, interactive_stdin, echo,
-                                    output_tap=output_tap, mask_output=mask_output)
+                                    output_tap=output_tap, mask_output=mask_output,
+                                    fullscreen=fullscreen)
 
     def _run_persistent(self, command: str, capture: bool,
                         interactive_stdin: bool, echo: bool,
-                        output_tap=None, mask_output: bool = False) -> Tuple[int, str]:
+                        output_tap=None, mask_output: bool = False,
+                        fullscreen: bool = True) -> Tuple[int, str]:
         """常驻 shell 执行：写命令→按 OSC 133 切帧→收退出码。带卡死兜底。
 
         interactive_stdin=True（全屏命令 vim/top）：起后台线程把 aish 的 stdin 转发
@@ -580,9 +588,11 @@ class ShellBackend:
         # Screen（一块 cols×lines 内存字符网格），aish 把它差量渲染到真终端、光标永远
         # 精确。OSC 133 分帧（退出码/cwd）与 stdin 转发、raw 模式、Ctrl+C 全部保留。
         # pyte 不可用（未装）时回落旧的直泼行为，绝不让全屏命令因渲染器缺失而跑不了。
-        # mask_output（sudo 密码）不开内存屏——它是行式交互，不是 alt-screen 全屏。
+        # 内存屏（pyte alt-screen）只给真·全屏程序（vim/top）：它们重绘整个屏幕。
+        # 行式交互（ssh/telnet，fullscreen=False）与密码提示（mask_output）都不进——
+        # 行式输出在字符网格里会错位，导致「连上后输不进/画面乱刷」。
         overlay = None
-        if interactive_stdin and not mask_output:
+        if interactive_stdin and not mask_output and fullscreen:
             # rows/cols 已在上面刷新过（普通/全屏命令执行前都同步了一次），这里直接用。
             try:
                 from .fullscreen import FullscreenOverlay
@@ -838,9 +848,9 @@ class ShellBackend:
 
 def run_persistent(command: str, capture: bool = True,
                    interactive_stdin: bool = False, echo: bool = True,
-                   mask_output: bool = False) -> Tuple[int, str]:
+                   mask_output: bool = False, fullscreen: bool = True) -> Tuple[int, str]:
     return ShellBackend.get().run(command, capture, interactive_stdin, echo,
-                                  mask_output=mask_output)
+                                  mask_output=mask_output, fullscreen=fullscreen)
 
 
 def backend_cwd() -> str:

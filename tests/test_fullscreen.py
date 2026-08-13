@@ -1,8 +1,9 @@
-"""全屏命令识别 + 全屏走常驻 shell（capture/stdin 开关）测试。
+"""全屏/行式交互命令识别 + 走常驻 shell 的通路开关测试。
 
-阶段 4 后全屏命令不再走 run_passthrough 直通——在常驻真 shell 里跑（本就是真 pty）。
-is_fullscreen_command 改作执行开关：capture=False（丢 alt-screen 涂鸦）+
-interactive_stdin=True（按键转发进 pty）。行为由 pty 冒烟兜底，这里断言接线。
+真·全屏（vim/top，重绘整屏）→ capture=False + stdin 转发 + 进 pyte 内存屏（fullscreen=True）。
+行式交互（ssh/telnet/REPL，逐行读写）→ capture=False + stdin 转发，但 fullscreen=False
+（不进内存屏——行式输出在字符网格里错位会卡死，macOS 上 ssh「输不进」即此）。
+行为由 pty 冒烟兜底，这里断言接线。
 """
 
 from __future__ import annotations
@@ -32,22 +33,37 @@ def mods(monkeypatch, tmp_path):
 # ---- 全屏命令识别 ----
 
 def test_fullscreen_detected(mods):
+    """真·全屏（重绘整屏）才判 fullscreen：进 pyte alt-screen 内存屏。"""
     ex, _ = mods
-    for cmd in ("top", "htop", "vim", "nano", "less", "man", "ssh", "tmux", "watch"):
+    for cmd in ("top", "htop", "vim", "nano", "less", "man", "watch"):
         assert ex.is_fullscreen_command(cmd) is True, cmd
-    # 带参数也算（top -o cpu、vim file、ssh host）
+    # 带参数也算（top -o cpu、vim file）
     assert ex.is_fullscreen_command("top -o cpu") is True
     assert ex.is_fullscreen_command("vim a.py") is True
-    assert ex.is_fullscreen_command("ssh user@host") is True
 
 
-def test_fullscreen_python_only_when_bare(mods):
-    """python/node 仅无参时是交互 REPL；带脚本参数是一次性执行，照常捕获。"""
+def test_line_interactive_not_fullscreen(mods):
+    """ssh/telnet/REPL 是行式交互：interactive_stdin 但不进内存屏（fullscreen=False）。
+
+    回归：ssh 曾被误当全屏塞进 pyte 内存屏，行式输出/输入在字符网格错位，
+    macOS 上表现为「连上后输不进/画面乱刷」。
+    """
     ex, _ = mods
-    assert ex.is_fullscreen_command("python3") is True
-    assert ex.is_fullscreen_command("python") is True
-    assert ex.is_fullscreen_command("python3 script.py") is False
-    assert ex.is_fullscreen_command("node app.js") is False
+    for cmd in ("ssh", "ssh user@host", "telnet", "sftp"):
+        assert ex.is_fullscreen_command(cmd) is False, cmd
+        assert ex.is_line_interactive_command(cmd) is True, cmd
+    # tmux/screen 是真全屏（重绘整屏），仍归全屏
+    assert ex.is_fullscreen_command("tmux") is True
+
+
+def test_python_bare_is_line_interactive(mods):
+    """python/node 仅无参时是交互 REPL（行式）；带脚本参数是一次性执行，照常捕获。"""
+    ex, _ = mods
+    assert ex.is_line_interactive_command("python3") is True
+    assert ex.is_line_interactive_command("python") is True
+    assert ex.is_fullscreen_command("python3") is False      # REPL 是行式，非全屏
+    assert ex.is_line_interactive_command("python3 script.py") is False
+    assert ex.is_line_interactive_command("node app.js") is False
 
 
 def test_normal_commands_not_fullscreen(mods):
@@ -74,6 +90,28 @@ def test_run_captured_fullscreen_via_persistent_shell(mods):
     assert seen == {"command": "vim a.py", "capture": False,
                     "interactive_stdin": True, "echo": True}
     assert code == 0 and out == ""               # 画在屏幕上，无可捕获文本
+
+
+def test_run_captured_line_interactive_not_fullscreen(mods):
+    """行式交互（ssh）走常驻 shell：interactive_stdin 转发 + capture=False，
+    但 fullscreen=False（不进 pyte 内存屏）——区别于 vim 的全屏通路。"""
+    ex, _ = mods
+    seen = {}
+    import aish.shell_backend as sb
+    orig = sb.run_persistent
+    def fake(command, capture=True, interactive_stdin=False, echo=True,
+             fullscreen=True, **kw):
+        seen.update(command=command, capture=capture,
+                    interactive_stdin=interactive_stdin, fullscreen=fullscreen)
+        return 0, ""
+    sb.run_persistent = fake
+    try:
+        code, out = ex.run_captured("ssh user@host")
+    finally:
+        sb.run_persistent = orig
+    assert seen == {"command": "ssh user@host", "capture": False,
+                    "interactive_stdin": True, "fullscreen": False}
+    assert code == 0 and out == ""
 
 
 def test_run_captured_normal_captures_no_stdin(mods):

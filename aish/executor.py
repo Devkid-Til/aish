@@ -280,29 +280,57 @@ def run_command(command: str) -> int:
         return 130
 
 
-# 全屏/交互式命令：它们接管整个终端（光标定位/清屏/逐键交互），aish 的行式
-# REPL 与捕获管道承载不了——走 pty 会留控制序列残局，Ctrl+C 也难干净退出。
-# 命中即在主进程拦截，提示用户去自己的 shell 跑。
+# 真·全屏程序：进 alt-screen、按光标定位重绘整个屏幕（vim/top/less…）。
+# 它们配进 pyte 内存屏渲染（aish 差量重绘、光标精确）。
 _FULLSCREEN_COMMANDS = {
     "top", "htop", "btop", "atop", "glances",       # 进程监控（全屏刷新）
     "vi", "vim", "nvim", "nano", "emacs", "pico",   # 编辑器
     "less", "more", "most",                          # 分页器（aish 自己有 /o 分页）
     "man", "info",                                   # 文档查看（默认走分页器）
-    "ssh", "telnet", "mosh", "sftp", "ftp",          # 交互式远程会话
     "screen", "tmux",                                # 终端复用器
     "watch",                                         # 周期性全屏刷新
     "python", "python3", "node", "irb", "lua",       # 无参时是交互 REPL
     "mysql", "psql", "sqlite3", "redis-cli", "mongo",  # 数据库交互客户端
 }
 
+# 行式交互命令：逐行输入/输出、需要把用户按键转发进 pty，但**不是全屏**——
+# 它们不进 alt-screen、不按光标重绘，而是像普通 shell 会话一样一行行走。
+# 典型：ssh/telnet/sftp（host-key 提问 yes/no、密码提示、登录后的远端 shell 全是行式）。
+# 这类若被误当全屏塞进 pyte 内存屏，行式输出与用户输入在字符网格里错位，
+# 表现为「连上后输不进/画面乱刷」（macOS 上 ssh 卡死即此）。
+# 故单独成类：interactive_stdin=True（转发按键）+ 直接回显，但不进 alt-screen 内存屏。
+_LINE_INTERACTIVE_COMMANDS = {
+    "ssh", "telnet", "mosh", "sftp", "ftp",          # 交互式远程会话（行式）
+    "python", "python3", "node", "irb", "lua",       # 无参交互 REPL（行式）
+    "mysql", "psql", "sqlite3", "redis-cli", "mongo",  # 数据库交互客户端（行式）
+    "su",                                            # 切换用户的交互 shell
+}
+
 
 def is_fullscreen_command(command: str) -> bool:
-    """判断命令是否是全屏/交互式（vim/top/ssh…）。
+    """判断命令是否是真·全屏（vim/top/less…），该进 pyte 内存屏渲染。
 
-    这类命令在常驻 shell 里跑（本就是真 pty），本判断改作执行开关：全屏 →
-    capture=False（丢弃 alt-screen 涂鸦，无可捕获文本）+ interactive_stdin=True
-    （把按键转发进 pty 作全屏程序输入）。剥掉 sudo 等包装器取真实命令再判；
-    python/node 仅无参时算交互 REPL（带脚本参数是一次性跑，照常捕获）。
+    全屏 → capture=False（丢弃 alt-screen 涂鸦）+ interactive_stdin=True + 内存屏渲染。
+    剥掉 sudo 等包装器取真实命令再判；python/node 仅无参时算交互 REPL（且算行式，
+    见 is_line_interactive_command——REPL 逐行交互，不该进 alt-screen 内存屏）。
+    """
+    tokens = _unwrap(command.strip().split())
+    if not tokens:
+        return False
+    first = tokens[0]
+    # python/node 等无参 REPL 归为行式交互，不算全屏（不进内存屏）
+    if first in ("python", "python3", "node", "irb", "lua"):
+        return False
+    return first in _FULLSCREEN_COMMANDS
+
+
+def is_line_interactive_command(command: str) -> bool:
+    """判断命令是否是行式交互（ssh/telnet/REPL…），需转发 stdin 但不进内存屏。
+
+    与 is_fullscreen_command 互补：全屏重绘整个屏幕（进 pyte 内存屏），
+    行式只是逐行读写（直接回显 + stdin 转发）。命中 → interactive_stdin=True、
+    capture=False（行式会话的输出不适合折叠捕获）、不进 alt-screen。
+    剥掉包装器取真实命令；python/node 仅无参时是交互 REPL。
     """
     tokens = _unwrap(command.strip().split())
     if not tokens:
@@ -310,7 +338,7 @@ def is_fullscreen_command(command: str) -> bool:
     first = tokens[0]
     if first in ("python", "python3", "node", "irb", "lua"):
         return len(tokens) == 1                 # 仅无参才是交互 REPL
-    return first in _FULLSCREEN_COMMANDS
+    return first in _LINE_INTERACTIVE_COMMANDS
 
 
 # 会触发「交互式密码提示」的命令：首词是 sudo/su/doas，或经这些包装器套了别的命令。
@@ -347,25 +375,28 @@ def run_captured(command: str, display=None, use_tty: bool = True) -> Tuple[int,
     把剥净的输出交给 display（AI 探查据此折叠展示，避免刷屏）。
     """
     if use_tty:
-        # 优先：常驻真 shell 后端（OSC 133 分帧）。全屏命令（vim/top/ssh…）也在这里跑
-        # ——本就是真 pty，is_fullscreen_command 改作「不捕获 + 转发 stdin」的开关：
-        # capture=False 丢弃 alt-screen 涂鸦，interactive_stdin=True 把按键转发进 pty
-        # （vim 的 hjkl/:wq 来源）。display 非空 → echo=False 走 display 折叠。
-        # sudo/su/doas 等密码提示命令：不进 alt-screen（行式交互，保留输出颜色+捕获），
-        # 但需 interactive_stdin=True（把密码按键转发进 pty）+ mask_output=True（不透
-        # 明显示，密码不在真终端留痕）——否则密码输不进、还被 pty echo 显示成明码。
+        # 优先：常驻真 shell 后端（OSC 133 分帧）。交互命令分三类，各走各的通路：
+        #   真·全屏（vim/top）：进 pyte alt-screen 内存屏渲染（fullscreen=True）。
+        #   行式交互（ssh/telnet/REPL）：interactive_stdin 转发按键 + 直接回显，
+        #       但 fullscreen=False 不进内存屏——行式输出在字符网格里错位会卡死
+        #       （macOS 上 ssh 连上后输不进即被误当全屏）。
+        #   密码提示（sudo/su/doas）：行式交互 + mask_output 遮罩（密码不留痕）。
+        # display 非空 → echo=False 走 display 折叠（AI 探查）。
         import os as _os
         if not _os.environ.get("AISH_NO_PERSISTENT_SHELL"):
             try:
                 from .shell_backend import run_persistent
                 fullscreen = is_fullscreen_command(command)
-                password = needs_password_prompt(command) and not fullscreen
+                line_interactive = is_line_interactive_command(command)
+                password = needs_password_prompt(command) and not (fullscreen or line_interactive)
+                interactive = fullscreen or line_interactive or password
                 code, out = run_persistent(
                     command,
-                    capture=not fullscreen,
-                    interactive_stdin=fullscreen or password,
+                    capture=not (fullscreen or line_interactive),
+                    interactive_stdin=interactive,
                     echo=(display is None),
                     mask_output=password,
+                    fullscreen=fullscreen,        # 只有真·全屏才进 pyte 内存屏
                 )
                 if display is not None and out:
                     display(out)
