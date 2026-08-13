@@ -90,6 +90,24 @@ def history_strings() -> List[str]:
     return list(_history.get_strings())
 
 
+def remove_last_history() -> None:
+    """把刚记入历史的最后一条摘掉（exit/quit 这类不该进 ↑ 历史的指令用）。
+
+    prompt_toolkit 的 PromptSession.prompt 无「不记历史」开关——exit 会被默认 append。
+    这里在读到 exit 后把它从 InMemoryHistory 移除。关键在内部结构：get_strings() 与
+    补全/↑ 都读 `_loaded_strings`（新→旧序，append_string 把最新插在 [0] 头部）；
+    `_storage` 是另一份无人读的副本。故要删 `_loaded_strings[0]`（最新那条），
+    仅当它确实是 exit/quit 才删（避免误删用户上一条真实命令）。
+    """
+    loaded = getattr(_history, "_loaded_strings", None)
+    if isinstance(loaded, list) and loaded and loaded[0] in ("exit", "quit"):
+        loaded.pop(0)
+        # _storage（旧→新序，最新在尾）同步摘尾，两份保持一致（虽 get_strings 不读它）。
+        storage = getattr(_history, "_storage", None)
+        if isinstance(storage, list) and storage and storage[-1] in ("exit", "quit"):
+            storage.pop()
+
+
 def read_line(prompt_str: str) -> str:
     """REPL 主输入：幽灵建议 + 补全 + 历史。抛 KeyboardInterrupt/EOFError 由 repl 捕获。
 

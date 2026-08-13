@@ -37,6 +37,23 @@ from .meta import (  # noqa: F401
 from .backend_ui import choose_backend, _interactive_add, _command_only_backend  # noqa: F401
 
 
+def _graceful_exit() -> None:
+    """程序级退出的统一出口（Ctrl+D / exit / quit 三条路径收敛于此）。
+
+    职责：打「再见」→ 显式回收常驻 shell（不等进程退出时的 atexit——主动 close
+    让子进程按 exit→SIGHUP→SIGKILL 正当终止、临时 rc 当场清理，退得更干净、更快）。
+    close 幂等且内部吞异常，反复调/未起后端都安全。
+    """
+    print(f"{C.GRAY}再见 👋{C.RESET}")
+    try:
+        from .shell_backend import ShellBackend
+        # 显式 close（幂等）：主动回收常驻 shell，不等进程退出时的 atexit。
+        # close 内部吞异常、可重入，atexit 若再触发一次也无害。
+        ShellBackend.get().close()
+    except Exception:
+        pass                            # 回收失败不阻碍退出
+
+
 def repl(cfg: BackendConfig) -> None:
     print(f"{C.BOLD}aish{C.RESET} {C.GRAY}— 命令直接执行，自然语言交给 AI。exit 退出，/help 查看命令。{C.RESET}")
     memory = Memory()   # REPL 常驻进程 → 内存态记忆；exit/Ctrl+D 进程退出即销毁
@@ -63,13 +80,18 @@ def repl(cfg: BackendConfig) -> None:
                 prefill = partial
             continue
         except EOFError:
-            # Ctrl+D：退出
-            print(f"\n{C.GRAY}再见 👋{C.RESET}")
-            break
+            # Ctrl+D：与 exit/quit 同一出口
+            print()                      # EOF 时光标还在提示符行，先换行再说再见
+            _graceful_exit()
+            return
         s = line.strip()
+        # exit / quit：与 Ctrl+D 同一出口。摘掉它刚进的 prompt_toolkit 历史（↑ 不该翻出
+        # exit 这种噪音），并提前 return——不进 bump_freq（否则 exit 混进 Tab 补全高频）。
         if s in ("exit", "quit"):
-            print(f"{C.GRAY}再见 👋{C.RESET}")
-            break
+            from .input import remove_last_history
+            remove_last_history()
+            _graceful_exit()
+            return
         # 命令执行后累加频次（供 Tab 补全高频优先）；元命令/空输入跳过。
         # prompt_toolkit 历史已自动记录，这里只更新频次缓存避免下次补全重扫。
         from .completion import bump_freq

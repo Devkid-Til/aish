@@ -140,3 +140,46 @@ def test_history_strings_returns_list():
     """history_strings 返回历史命令列表（list of str）。"""
     out = inp.history_strings()
     assert isinstance(out, list)
+
+
+# ---- 退出指令不进历史（remove_last_history）----
+
+def test_remove_last_history_pops_exit(monkeypatch):
+    """exit/quit 刚记进历史后被摘掉；末条非 exit 时不误删真实命令。"""
+    h = inp._history
+    saved = list(getattr(h, "_loaded_strings", [])), list(getattr(h, "_storage", []))
+    try:
+        h._loaded_strings.clear(); h._storage.clear()
+        h.append_string("ls"); h.append_string("git status"); h.append_string("exit")
+        assert "exit" in inp.history_strings()
+        inp.remove_last_history()
+        assert inp.history_strings() == ["ls", "git status"]
+        # 最新一条非 exit/quit → 再调一次不误删
+        inp.remove_last_history()
+        assert inp.history_strings() == ["ls", "git status"]
+        # quit 同样摘掉
+        h.append_string("quit")
+        inp.remove_last_history()
+        assert inp.history_strings() == ["ls", "git status"]
+    finally:
+        # 还原，不污染其它测试（共享的模块级历史）
+        h._loaded_strings[:] = saved[0]; h._storage[:] = saved[1]
+
+
+def test_graceful_exit_closes_backend_and_prints(monkeypatch, capsys):
+    """_graceful_exit：打「再见」+ 显式 close 常驻 shell（close 异常也被吞，不阻碍退出）。"""
+    import aish.cli as cli
+    calls = []
+    class _FakeBackend:
+        def close(self): calls.append("close")
+    monkeypatch.setattr("aish.shell_backend.ShellBackend.get", classmethod(lambda cls: _FakeBackend()))
+    cli._graceful_exit()
+    assert calls == ["close"]                     # 主动回收了常驻 shell
+    assert "再见" in capsys.readouterr().out
+
+    # close 抛异常 → 仍不传播（退出不被回收失败阻碍）
+    class _BadBackend:
+        def close(self): raise RuntimeError("boom")
+    monkeypatch.setattr("aish.shell_backend.ShellBackend.get", classmethod(lambda cls: _BadBackend()))
+    cli._graceful_exit()                          # 不抛栈即通过
+    assert "再见" in capsys.readouterr().out
