@@ -343,6 +343,42 @@ def answer_about_aish(question: str, cfg: BackendConfig) -> str:
     return _chat(question, cfg, system=_ABOUT_PROMPT)
 
 
+_PKG_INSTALLED_PROMPT = """# 角色
+你是终端助手。用户输入了一个**包名**，但这个包**已经装在本机了**——它不需要再安装。
+用户多半是以为没装、或想用这个包提供的功能。你的任务：一句话说清楚现状，并指到正确用法。
+
+# 已查证的事实（由系统在下方用户消息里给出，照实采用，别否认）
+- 包已通过包管理器装在本机（在 brew/apt 等的已装清单里）。
+- 但用户敲的那个「包名」本身**不是**一条能直接跑的命令——包名和命令名常常不一样。
+- 系统可能已推断出该包提供的**真实命令名**（如装 miniconda → 命令是 conda）。
+
+# 回答要求
+- 简洁、自然、像干练的搭档，用用户的语言。
+- 第一句就点明：这个包**已经装好了**，不用重装。
+- 若给出了真实命令名，明确告诉用户「直接用 `真实命令名` 即可」，并可举个一两行的小例子。
+- 若没给出真实命令名，引导用户查看该包提供的命令（如 brew 用 `brew list <包名>` 或查文档）。
+- 纯自然语言，不输出任何命令动作前缀（这不是翻译通道），别编造没核实的命令名。
+"""
+
+
+def explain_installed_package(pkg: str, real_command: Optional[str],
+                              pm_name: str, cfg: BackendConfig) -> str:
+    """解释「包已装、包名≠命令名」的情形：不重装，告诉用户真实命令名。
+
+    这是「已装还提示装」修复的 LLM 出口：包在本地清单里（is_pkg_installed 命中），
+    但用户敲的包名不是命令——交给 AI 用一句话说清现状、指到正确命令。
+    real_command 为 None 表示系统没推断出命令名（AI 会引导用户自查）。
+    """
+    if real_command and real_command != pkg:
+        fact = (f"包 `{pkg}` 已通过 {pm_name} 安装在本机。它提供的命令名是 `{real_command}`"
+                f"（包名和命令名不一样）。")
+    else:
+        fact = (f"包 `{pkg}` 已通过 {pm_name} 安装在本机，但 `{pkg}` 本身不是一条可直接运行的命令。"
+                f"（系统没能自动推断出它提供的命令名。）")
+    question = f"用户输入了 `{pkg}`。已知事实：{fact}\n请向用户说明现状并指出正确用法。"
+    return _chat(question, cfg, system=_PKG_INSTALLED_PROMPT)
+
+
 _DIAGNOSE_PROMPT = """你是一个终端命令诊断助手。用户执行了一条命令但失败了（非零退出码）。根据命令、错误输出和运行环境，分析真正的失败原因并给出修复。
 
 首要原则：**先读输出里现成的答案，别自己造**。

@@ -40,6 +40,46 @@ def _now() -> str:
 
 # ---------- 核心处理 ----------
 
+def _explain_installed_pkg(cmd_name: str, cfg: BackendConfig,
+                           memory: Memory | None = None) -> None:
+    """包已装但「包名≠命令名」（miniconda→conda）的出口：不安装，如实告知真实命令名。
+
+    触发时机：一个词查遍常驻 shell（无此命令）与可安装性（已装 → 不可再装），路由落到
+    NOT_INSTALLED 或 UNDEFINED，但 is_pkg_installed 命中——它其实是个**装过了的包**，
+    只是用户敲的包名不是能跑的命令。这里转 LLM（或仅命令模式下直接告知），绝不重装。
+    """
+    from .executor import is_pkg_installed, package_provided_command
+    real = package_provided_command(cmd_name)
+    pm = detect_pkg_manager()
+    pm_name = pm["name"] if pm else "包管理器"
+    if cfg.provider == "none":
+        # 仅命令模式：没 AI 也能如实告知真实命令名（不编，有就有、没有就引导自查）。
+        print(f"{C.GREEN}✓ `{C.BOLD}{cmd_name}{C.RESET}{C.GREEN}` 已通过 {pm_name} 安装。{C.RESET}")
+        if real and real != cmd_name:
+            print(f"{C.GRAY}`{cmd_name}` 不是命令名——它提供的命令是 {C.BOLD}{real}{C.RESET}{C.GRAY}，直接用 `{real}` 即可。{C.RESET}")
+        else:
+            print(f"{C.GRAY}`{cmd_name}` 本身不是命令名；用 `brew list {cmd_name}` 看它提供的命令。{C.RESET}")
+        if memory is not None:
+            _rec.record_answer(memory, cmd_name,
+                f"`{cmd_name}` 已安装（包名≠命令名），真实命令是 `{real or '未知'}`。已如实告知，未重复安装。")
+        return
+    print(f"{C.GRAY}🤖 已安装，说明用法…{C.RESET}")
+    try:
+        from .llm import explain_installed_package
+        note = explain_installed_package(cmd_name, real, pm_name, cfg)
+    except LLMError as e:
+        print(f"{C.RED}❌ {e}{C.RESET}")
+        return
+    except KeyboardInterrupt:
+        print(f"\n{C.GRAY}已取消。{C.RESET}")
+        return
+    if note:
+        render_markdown(note)
+    if memory is not None:
+        _rec.record_answer(memory, cmd_name,
+            note or f"`{cmd_name}` 已安装（包名≠命令名），真实命令 `{real or '未知'}`。")
+
+
 def _offer_install(cmd_name: str, rerun: str, *,
                    cfg: BackendConfig | None = None,
                    memory: Memory | None = None) -> str:
@@ -334,15 +374,29 @@ def handle_input(user_input: str, cfg: BackendConfig,
     # 没装上」追问的上下文核心；不记则该轮对 AI 不可见（status 前后记忆轮数不变）。
     if route == Route.NOT_INSTALLED:
         cmd_name = text.split()[0]
+        # 前置拦截：包**已装**但「包名≠命令名」（miniconda→conda）——which 查不到命令、
+        # L1 resolve 也查无，路由会误判成 NOT_INSTALLED。但 is_installable 的闸2
+        # （is_pkg_installed）本该拦住它；这里再兜底一次，直接转 LLM 如实解释真实命令名，
+        # 绝不重复走安装（「已装还提示装」第三形态的终端出口）。
+        from .executor import is_pkg_installed
+        if is_pkg_installed(cmd_name):
+            _explain_installed_pkg(cmd_name, cfg, memory)
+            return
         note = _offer_install(cmd_name, rerun=text, cfg=cfg, memory=memory)
         _rec.record_not_installed(memory, text, cmd_name, note)
         return
 
-    # 首词是「命令形状」但哪都没有：不是命令/别名/函数，包管理器（brew）也查不到。
-    # 三层递进的兜底——如实告知，给建设性建议，绝不静默丢给 AI 瞎编一条命令
-    # （这就是「ll 被编成 brew install lla」的修复：先查清，再说话）。
+    # 首词是「命令形状」但常驻 shell 查无、也不可再装。两种截然不同的情况要分开：
+    #   (a) 包**已装**但包名≠命令名（miniconda→conda）——它有命令，只是不叫这个名。
+    #       转 LLM 如实告知真实命令名（用户多半想用它的功能，不是真要装）。
+    #   (b) 真的哪都没有——如实告知「未定义」，给建设性建议，绝不静默丢给 AI 瞎编一条命令
+    #       （这就是「ll 被编成 brew install lla」的修复：先查清，再说话）。
     if route == Route.UNDEFINED:
         cmd_name = text.split()[0]
+        from .executor import is_pkg_installed
+        if is_pkg_installed(cmd_name):
+            _explain_installed_pkg(cmd_name, cfg, memory)
+            return
         print(f"{C.YELLOW}⚠️  `{C.BOLD}{cmd_name}{C.RESET}{C.YELLOW}` 未定义：不是命令、别名或函数，包管理器里也查不到。{C.RESET}")
         pm = detect_pkg_manager()
         hint = f"（已查当前 shell 与 {pm['name']}）" if pm else "（已查当前 shell）"

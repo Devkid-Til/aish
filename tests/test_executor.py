@@ -272,3 +272,87 @@ def test_installable_remote_check_when_not_on_path(monkeypatch):
     monkeypatch.setattr("aish.executor.subprocess.run",
                         lambda *a, **k: _sp.CompletedProcess(a, 1))
     assert is_installable("somerealpkg") is False
+
+
+# ---- is_pkg_installed + 「包名≠命令名」已装闸（第三形态根治）----
+
+from aish.executor import is_pkg_installed
+import subprocess as _sp
+
+
+def _cp(rc, out=""):
+    return _sp.CompletedProcess([], rc, out)
+
+
+def test_pkg_installed_true_when_list_rc0(monkeypatch):
+    """brew list <pkg> rc=0（formula 或 cask 已装）→ 已装。"""
+    monkeypatch.setattr("aish.executor.detect_pkg_manager",
+                        lambda: {"name": "brew", "install": "brew install {pkg}",
+                                 "check": ["brew", "info", "{pkg}"],
+                                 "installed": [["brew", "list", "{pkg}"]]})
+    monkeypatch.setattr("aish.executor.subprocess.run", lambda *a, **k: _cp(0))
+    assert is_pkg_installed("miniconda") is True
+
+
+def test_pkg_installed_false_when_list_rc1(monkeypatch):
+    """brew list <pkg> rc=1（未装）→ 未装。"""
+    monkeypatch.setattr("aish.executor.detect_pkg_manager",
+                        lambda: {"name": "brew", "install": "brew install {pkg}",
+                                 "check": ["brew", "info", "{pkg}"],
+                                 "installed": [["brew", "list", "{pkg}"]]})
+    monkeypatch.setattr("aish.executor.subprocess.run", lambda *a, **k: _cp(1))
+    assert is_pkg_installed("nosuch-xyz") is False
+
+
+def test_pkg_installed_false_without_pm_or_field(monkeypatch):
+    """无包管理器 / 该管理器无 installed 字段 → False（保守，不耽误可装判定）。"""
+    monkeypatch.setattr("aish.executor.detect_pkg_manager", lambda: None)
+    assert is_pkg_installed("miniconda") is False
+    monkeypatch.setattr("aish.executor.detect_pkg_manager",
+                        lambda: {"name": "brew", "check": ["brew", "info", "{pkg}"]})
+    assert is_pkg_installed("miniconda") is False
+
+
+def test_installable_false_when_pkg_installed_but_cmd_not_on_path(monkeypatch):
+    """包名≠命令名（miniconda→conda）：which 查不到命令，但包已装 → 不可装（闸2 拦住）。
+
+    这是 miniconda 惨案的核心：shutil.which("miniconda")=None（命令是 conda），
+    若只靠闸1（PATH）会漏到远程 brew info（rc=0）→ 误判「可装」→ 重复安装。
+    闸2（is_pkg_installed）拦下它：包已装 → is_installable=False。
+    """
+    monkeypatch.setattr("aish.executor.shutil.which", lambda name: None)  # 命令名查不到
+    monkeypatch.setattr("aish.executor.is_pkg_installed", lambda pkg, timeout=8: True)  # 但包已装
+    assert is_installable("miniconda") is False
+
+
+# ---- package_provided_command：解析 brew list 输出取真实命令名 ----
+
+_BREW_LIST_MINICONDA = """==> Binary
+/usr/local/bin/conda -> /usr/local/Caskroom/miniconda/base/condabin/conda (535B)
+==> Postflight Steps
+2 install steps (Postflight Steps)
+"""
+
+
+def test_pkg_command_from_brew_list_output(monkeypatch, brew_pm):
+    """优先解析 brew list 输出的「链接 -> 目标」取真实命令名（miniconda→conda）。"""
+    monkeypatch.setattr("aish.executor.subprocess.run",
+                        lambda *a, **k: _cp(0, _BREW_LIST_MINICONDA))
+    assert package_provided_command("miniconda") == "conda"
+
+
+def test_pkg_command_brew_list_pkgname_is_command(monkeypatch, brew_pm):
+    """brew list 输出里包名本身是命令（git→git）：优先返回包名。"""
+    out = "/usr/local/bin/git -> /usr/local/Cellar/git/2.43/bin/git\n" \
+          "/usr/local/bin/git-receive-pack -> /usr/local/Cellar/git/2.43/bin/git-receive-pack\n"
+    monkeypatch.setattr("aish.executor.subprocess.run", lambda *a, **k: _cp(0, out))
+    assert package_provided_command("git") == "git"
+
+
+def test_pkg_command_falls_back_to_symlink_scan(monkeypatch, tmp_path, brew_pm):
+    """brew list 无输出/失败 → 回退扫 bin 目录符号链接。"""
+    monkeypatch.setattr("aish.executor.subprocess.run", lambda *a, **k: _cp(1, ""))  # brew list 失败
+    bindirs = _bindir_with(tmp_path, {
+        "conda": "/usr/local/Caskroom/miniconda/base/condabin/conda",
+    })
+    assert package_provided_command("miniconda", bindirs) == "conda"

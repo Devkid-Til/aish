@@ -392,6 +392,88 @@ def test_not_installed_turn_enters_memory(cfg_tmp, monkeypatch):
     assert "安装" in joined                       # 引导结果可见（供「这个/刚才」指代）
 
 
+# ---- 已装包名≠命令名（miniconda）：NOT_INSTALLED 前置拦截 → 转 LLM，不再安装 ----
+
+def test_installed_pkg_routes_to_llm_not_install(cfg_tmp, monkeypatch):
+    """包已装但包名≠命令名（miniconda→conda）：不 offer_install，转 LLM 解释真实命令名。
+
+    回归（第三形态）：miniconda 已装（cask，命令是 conda），which 查不到、L1 resolve 查无，
+    路由误判 NOT_INSTALLED。若直接 _offer_install 会让用户「重装一个已装的包」。
+    前置 is_pkg_installed 拦截：转 explain_installed_package，绝不走安装。
+    """
+    _, ag, _, _ = cfg_tmp
+    Route = __import__("aish.router", fromlist=["Route"]).Route
+    monkeypatch.setattr(ag, "classify", lambda t: Route.NOT_INSTALLED)
+    monkeypatch.setattr("aish.executor.is_pkg_installed", lambda pkg, timeout=8: True)
+    monkeypatch.setattr("aish.executor.package_provided_command", lambda p: "conda")
+    monkeypatch.setattr(ag, "detect_pkg_manager", lambda: {"name": "brew"})
+    # 绝不能走安装引导
+    monkeypatch.setattr(ag, "_offer_install",
+                        lambda *a, **k: (_ for _ in ()).throw(AssertionError("已装包不应走安装引导")))
+    explained = {}
+    def _fake_explain(pkg, real, pm, cfg):
+        explained["args"] = (pkg, real, pm)
+        return "已装好，用 conda。"
+    monkeypatch.setattr("aish.llm.explain_installed_package", _fake_explain)
+    mem = Memory()
+    ag.handle_input("miniconda", _FakeCfg(), mem)
+    assert explained["args"] == ("miniconda", "conda", "brew")   # 把包名/真实命令/管理器都给了 AI
+    assert len(mem) == 1                                          # 这轮落记忆了
+    assert "conda" in "\n".join(m["content"] for m in mem.to_messages())
+
+
+def test_installed_pkg_command_only_mode_no_install(cfg_tmp, monkeypatch, capsys):
+    """仅命令模式（provider=none）：没 AI 也如实告知真实命令名，不走安装。"""
+    _, ag, _, _ = cfg_tmp
+    Route = __import__("aish.router", fromlist=["Route"]).Route
+
+    class _NoneCfg:
+        provider = "none"
+    monkeypatch.setattr(ag, "classify", lambda t: Route.NOT_INSTALLED)
+    monkeypatch.setattr("aish.executor.is_pkg_installed", lambda pkg, timeout=8: True)
+    monkeypatch.setattr("aish.executor.package_provided_command", lambda p: "conda")
+    monkeypatch.setattr(ag, "detect_pkg_manager", lambda: {"name": "brew"})
+    monkeypatch.setattr(ag, "_offer_install",
+                        lambda *a, **k: (_ for _ in ()).throw(AssertionError("已装包不应走安装引导")))
+    ag.handle_input("miniconda", _NoneCfg(), Memory())
+    out = capsys.readouterr().out
+    assert "已" in out and "安装" in out      # 说了「已安装」
+    assert "conda" in out                       # 告知真实命令名
+
+
+def test_not_installed_still_offers_install_when_pkg_absent(cfg_tmp, monkeypatch):
+    """包确实没装（is_pkg_installed False）→ 正常走 _offer_install（不被新闸误拦）。"""
+    _, ag, _, _ = cfg_tmp
+    Route = __import__("aish.router", fromlist=["Route"]).Route
+    monkeypatch.setattr(ag, "classify", lambda t: Route.NOT_INSTALLED)
+    monkeypatch.setattr("aish.executor.is_pkg_installed", lambda pkg, timeout=8: False)
+    offered = {}
+    monkeypatch.setattr(ag, "_offer_install",
+                        lambda name, rerun, **kw: offered.setdefault("name", name) or f"建议安装 {name}")
+    ag.handle_input("somenewtool", _FakeCfg(), Memory())
+    assert offered["name"] == "somenewtool"      # 走了正常安装引导
+
+
+def test_undefined_installed_pkg_also_explains_not_warns(cfg_tmp, monkeypatch):
+    """UNDEFINED 分支也要识别「包已装」：真机 miniconda 就落在 UNDEFINED（闸2 让
+    is_installable=False）。若仍按「未定义/查不到」告知，对一个装好的包是说错话。
+    这里应转 _explain_installed_pkg（→ LLM），不打「未定义」警告、不安装。
+    """
+    _, ag, _, _ = cfg_tmp
+    Route = __import__("aish.router", fromlist=["Route"]).Route
+    monkeypatch.setattr(ag, "classify", lambda t: Route.UNDEFINED)
+    monkeypatch.setattr("aish.executor.is_pkg_installed", lambda pkg, timeout=8: True)
+    monkeypatch.setattr("aish.executor.package_provided_command", lambda p: "conda")
+    monkeypatch.setattr(ag, "detect_pkg_manager", lambda: {"name": "brew"})
+    explained = {}
+    def _fake(pkg, real, pm, cfg):
+        explained["args"] = (pkg, real, pm)
+        return "已装好，用 conda。"
+    monkeypatch.setattr("aish.llm.explain_installed_package", _fake)
+    ag.handle_input("miniconda", _FakeCfg(), Memory())
+    assert explained["args"] == ("miniconda", "conda", "brew")
+
+
 # ---- 未知 /xxx 拦截（不直通 shell、不进 LLM）----
 
 def test_unknown_meta_not_executed(cfg_tmp, monkeypatch):

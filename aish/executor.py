@@ -412,44 +412,56 @@ def missing_command(returncode: int, output: str) -> Optional[str]:
     return None  # 是 127 但解析不出名字，调用方可用首词兜底
 
 
-# 每个包管理器：安装命令模板 + 「是否可安装」查询命令模板。
-# 查询命令必须满足：只读、不真正安装、退出码为 0 表示该包存在可安装。
-# {pkg} 为包名占位符。
+# 每个包管理器：安装命令模板 + 「是否可安装」查询命令模板 + 「是否已安装」查询命令模板。
+# check 必须满足：只读、不真正安装、退出码为 0 表示该包存在可安装（远程查，未装也能查）。
+# installed 必须满足：只读、退出码为 0 表示该包**已装在本机**（本地查，列出已装清单）。
+# 两者是不同事实源：check 看「仓库里有没有这个包」，installed 看「本机装没装过」。
+# 包名≠命令名（miniconda→conda）时 shutil.which 查不到命令，得靠 installed 才发现已装。
+# {pkg} 为包名占位符；installed 是一组候选命令（任一退出码 0 即视为已装）。
 _PKG_MANAGERS = [
     {
         "name": "brew",
         "install": "brew install {pkg}",
         "check": ["brew", "info", "{pkg}"],          # 远程 formula 可查，未装也能查
+        # 一条命令同时覆盖 formula 与 cask（brew list 自动两边查），无需分路。
+        # 已实测 rc 语义（见 is_pkg_installed 注释）+ 输出里直接给出真实命令链接。
+        "installed": [["brew", "list", "{pkg}"]],
     },
     {
         "name": "apt",
         "install": "sudo apt install {pkg}",
         "check": ["apt", "show", "{pkg}"],           # apt-cache show 同义
+        "installed": [["dpkg", "-s", "{pkg}"]],       # 本地已装包状态查询
     },
     {
         "name": "dnf",
         "install": "sudo dnf install {pkg}",
         "check": ["dnf", "info", "{pkg}"],
+        "installed": [["rpm", "-q", "{pkg}"]],
     },
     {
         "name": "yum",
         "install": "sudo yum install {pkg}",
         "check": ["yum", "info", "{pkg}"],
+        "installed": [["rpm", "-q", "{pkg}"]],
     },
     {
         "name": "pacman",
         "install": "sudo pacman -S {pkg}",
         "check": ["pacman", "-Si", "{pkg}"],         # 查同步仓库信息，只读
+        "installed": [["pacman", "-Q", "{pkg}"]],     # 查本地已装数据库
     },
     {
         "name": "zypper",
         "install": "sudo zypper install {pkg}",
         "check": ["zypper", "info", "{pkg}"],
+        "installed": [["rpm", "-q", "{pkg}"]],
     },
     {
         "name": "apk",
         "install": "sudo apk add {pkg}",
         "check": ["apk", "info", "--description", "{pkg}"],
+        "installed": [["apk", "info", "-e", "{pkg}"]],  # -e 仅判包是否已装
     },
 ]
 
@@ -470,20 +482,55 @@ def install_command(pkg: str) -> Optional[str]:
     return pm["install"].format(pkg=pkg)
 
 
+def is_pkg_installed(pkg: str, timeout: int = 8) -> bool:
+    """查询某**包**是否已装在本机（本地包管理器清单，不查 PATH、不查远程仓库）。
+
+    与 shutil.which 互补：which 查的是「**命令**是否在 PATH」，本函数查的是「**包**是否装过」。
+    包名≠命令名时（miniconda 装出来的命令是 conda）which 必查不到，但包确实已装——
+    本函数就是「已装还提示装」第三形态（cask 包名≠命令名）的根治。
+
+    brew 的 `brew list {pkg}` 一条命令同时覆盖 formula 与 cask（自动两边查），
+    `_PKG_MANAGERS` 的 installed 给了一组候选命令，任一退出码 0 即视为已装。
+    已实测 brew 的 rc 语义：
+      brew list miniconda    → rc=0（cask 已装；输出还直接给出真实命令链接 conda）
+      brew list ffmpeg       → rc=0（formula 已装）
+      brew list 未装包        → rc=1
+    查询失败/超时/无包管理器/无 installed 字段 → False（保守：不耽误可装判定）。
+    """
+    pm = detect_pkg_manager()
+    if not pm:
+        return False
+    for probe in pm.get("installed", []):
+        argv = [part.format(pkg=pkg) for part in probe]
+        try:
+            proc = subprocess.run(
+                argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=timeout,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            continue                        # 这路探测失败 → 试下一路
+        if proc.returncode == 0:
+            return True
+    return False
+
+
 def is_installable(pkg: str, timeout: int = 8) -> bool:
     """查询某命令是否可通过当前包管理器安装（只读，不真正安装）。
 
     返回 True 表示「这是一个真实存在、可安装的包」；查询失败/超时/无包管理器
     一律返回 False（宁可漏判、不误判，交给后续逻辑处理）。
 
-    前置闸：命令**已在本地 PATH**（shutil.which 命中）→ 直接返回 False（不用装）。
-    这是「已装还提示装」的根治：本函数此前只做远程探测（brew info 退出码 0 即
-    「可装」），完全不查本地——一旦 L1（常驻 shell resolve）因缓存过期/探测失败
-    漏判成 none，就会对已装的 ffmpeg 这类提示「可安装」。本地 PATH 是最权威、
-    覆盖所有时序的事实源，先查它再谈「可不可装」。
+    两道前置本地闸（任一命中即「已装」→ False，不用装），都先于远程探测：
+      闸1 命令已在本地 PATH（shutil.which 命中）→ 已装。盖「命令名=包名」的常规情形。
+      闸2 包已在本地包管理器清单（is_pkg_installed）→ 已装。盖「包名≠命令名」
+          （miniconda→conda，which 查不到命令但包装过）——只读 brew list，不枚举文件。
+    本地状态是最权威、覆盖所有时序的事实源；只有两道闸都没命中，才落到远程
+    「仓库里有没有这个包」探测（brew info 退出码 0 即可装）。
     """
     if shutil.which(pkg):
-        return False                    # 已在本机 PATH → 已装，无需安装
+        return False                    # 闸1：命令已在本机 PATH → 已装，无需安装
+    if is_pkg_installed(pkg, timeout=timeout):
+        return False                    # 闸2：包已装（包名≠命令名）→ 已装，无需安装
     pm = detect_pkg_manager()
     if not pm:
         return False
@@ -504,15 +551,50 @@ def package_provided_command(pkg: str,
     """推断刚装好的包提供的「真实命令名」（包名 ≠ 命令名是常态）。
 
     典型：装的是 miniconda，命令却是 conda；装的是 neovim，命令是 nvim。
-    策略（轻量、不靠慢速 `brew list` 全量列文件）：
-      扫 brew 的 bin 目录（Intel /usr/local/bin，Apple Silicon /opt/homebrew/bin）里
-      的符号链接，找链接目标指向 `*/<pkg>/*` 的那个——链接名（basename）就是命令名。
+    策略（优先用包管理器自己给的信息，不绕去扫符号链接）：
+      首选 解析 `brew list {pkg}` 的输出——它直接列出包提供的可执行链接
+          （如 `/usr/local/bin/conda -> .../Caskroom/miniconda/.../conda`），
+          取链接 basename 即命令名。这条对所有 brew 包都成立、且不靠硬编码 bin 目录。
+      回退 扫 brew 的 bin 目录（Intel /usr/local/bin，Apple Silicon /opt/homebrew/bin）里
+          指向 `*/<pkg>/*` 的符号链接（供无 brew list 输出的边角/测试注入用）。
       包名本身是命令（git、wget）时优先返回包名，避免被同包的 git-receive-pack 等带偏。
     bindirs 可注入（测试/Linux 用）。找到返回命令名；找不到 / 非 brew / 异常返回 None。
     """
     pm = detect_pkg_manager()
     if not pm or pm["name"] != "brew":
         return None
+    # 首选：`brew list {pkg}` 输出里形如 `/<bin>/<name> -> .../<pkg>/...` 的可执行链接。
+    # brew 把这些归在 "==> Binary" 段，但直接按「-> 指向本包安装目录」匹配更稳，不依赖段标题。
+    try:
+        proc = subprocess.run(
+            ["brew", "list", pkg], stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, text=True, timeout=10,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            direct = None      # 包名本身就是命令（/usr/local/bin/git -> .../git/...）
+            provided = None    # 包名≠命令名（/usr/local/bin/conda -> .../miniconda/...）
+            for line in proc.stdout.splitlines():
+                line = line.strip()
+                if "->" not in line:
+                    continue
+                link_path, _, target = line.partition("->")
+                link_path, target = link_path.strip(), target.strip()
+                if f"/{pkg}/" not in target and not target.endswith(f"/{pkg}"):
+                    continue
+                name = os.path.basename(link_path)
+                if not name:
+                    continue
+                if name == pkg:
+                    direct = pkg
+                elif provided is None:
+                    provided = name
+            if direct:
+                return direct
+            if provided:
+                return provided
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    # 回退：扫 bin 目录里指向本包的符号链接（逻辑同前，供 brew list 不可用时兜底）。
     try:
         import glob
         # 包名本身就是个可执行（git、wget 这种）→ 就是它，别去多可执行里瞎挑
