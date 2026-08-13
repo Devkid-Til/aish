@@ -426,36 +426,52 @@ _PKG_MANAGERS = [
         # 一条命令同时覆盖 formula 与 cask（brew list 自动两边查），无需分路。
         # 已实测 rc 语义（见 is_pkg_installed 注释）+ 输出里直接给出真实命令链接。
         "installed": [["brew", "list", "{pkg}"]],
+        # 输出里形如 `/usr/local/bin/conda -> .../Caskroom/miniconda/.../conda` 的链接，
+        # basename 即真实命令名（包名≠命令名的情形，如 miniconda→conda）。
+        "provided": [["brew", "list", "{pkg}"]],
     },
     {
         "name": "apt",
         "install": "sudo apt install {pkg}",
         "check": ["apt", "show", "{pkg}"],           # apt-cache show 同义
-        "installed": [["dpkg", "-s", "{pkg}"]],       # 本地已装包状态查询
+        # apt list --installed 的退出码不可靠（已装/未装都 rc=0，只是列出空结果）。
+        # 已装的可靠判据是输出里有该包的 `[installed]` 行（`python3-requests/... [installed]`）。
+        # 故这条用「输出正则」判定（match）而非退出码——已在 Ubuntu 26.04 实测。
+        "installed": [{
+            "argv": ["apt", "list", "--installed", "{pkg}"],
+            "match": "^{pkg}/",
+        }],
+        # 包名≠命令名时列出包文件，取 /bin|/sbin 下的 basename 即真实命令（python3-requests 无命令，
+        # net-tools→ifconfig 这类有）。与 brew 的 brew list 输出解析同义。
+        "provided": [["dpkg", "-L", "{pkg}"]],
     },
     {
         "name": "dnf",
         "install": "sudo dnf install {pkg}",
         "check": ["dnf", "info", "{pkg}"],
         "installed": [["rpm", "-q", "{pkg}"]],
+        "provided": [["rpm", "-ql", "{pkg}"]],
     },
     {
         "name": "yum",
         "install": "sudo yum install {pkg}",
         "check": ["yum", "info", "{pkg}"],
         "installed": [["rpm", "-q", "{pkg}"]],
+        "provided": [["rpm", "-ql", "{pkg}"]],
     },
     {
         "name": "pacman",
         "install": "sudo pacman -S {pkg}",
         "check": ["pacman", "-Si", "{pkg}"],         # 查同步仓库信息，只读
         "installed": [["pacman", "-Q", "{pkg}"]],     # 查本地已装数据库
+        "provided": [["pacman", "-Ql", "{pkg}"]],
     },
     {
         "name": "zypper",
         "install": "sudo zypper install {pkg}",
         "check": ["zypper", "info", "{pkg}"],
         "installed": [["rpm", "-q", "{pkg}"]],
+        "provided": [["rpm", "-ql", "{pkg}"]],
     },
     {
         "name": "apk",
@@ -489,27 +505,39 @@ def is_pkg_installed(pkg: str, timeout: int = 8) -> bool:
     包名≠命令名时（miniconda 装出来的命令是 conda）which 必查不到，但包确实已装——
     本函数就是「已装还提示装」第三形态（cask 包名≠命令名）的根治。
 
-    brew 的 `brew list {pkg}` 一条命令同时覆盖 formula 与 cask（自动两边查），
-    `_PKG_MANAGERS` 的 installed 给了一组候选命令，任一退出码 0 即视为已装。
-    已实测 brew 的 rc 语义：
-      brew list miniconda    → rc=0（cask 已装；输出还直接给出真实命令链接 conda）
-      brew list ffmpeg       → rc=0（formula 已装）
-      brew list 未装包        → rc=1
+    installed 探测是「一组候选命令 + 判定方式」，任一命中即视为已装。判定方式两种：
+      - 退出码（默认）：命令 rc=0 即已装。如 brew（`brew list {pkg}`，rc=0 已装/rc=1 未装）。
+      - 输出正则（"match" 字段）：apt 的 `apt list --installed` 退出码不可靠（已装/未装
+        都 rc=0，只列出空结果），须看输出里有没有该包的 `[installed]` 行（`^<pkg>/`）。
+    已实测（brew 于 macOS、apt 于 Ubuntu 26.04）：
+      brew list miniconda → rc=0（cask 已装）；brew list 未装包 → rc=1
+      apt list --installed python3-requests | grep ^python3-requests/ → 命中（已装）
+      apt list --installed nosuchpkg-xyz  → 输出仅 "Listing..."，无包行（未装）
     查询失败/超时/无包管理器/无 installed 字段 → False（保守：不耽误可装判定）。
     """
     pm = detect_pkg_manager()
     if not pm:
         return False
     for probe in pm.get("installed", []):
-        argv = [part.format(pkg=pkg) for part in probe]
+        # 兼容两种形态：纯命令列表 ["brew","list","{pkg}"] 用退出码；
+        #               dict {"argv":[...], "match":"正则"} 用输出正则。
+        if isinstance(probe, dict):
+            argv_tpl, match_re = probe["argv"], probe.get("match")
+        else:
+            argv_tpl, match_re = probe, None
+        argv = [part.format(pkg=pkg) for part in argv_tpl]
         try:
             proc = subprocess.run(
-                argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                timeout=timeout,
+                argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                text=True, timeout=timeout,
             )
         except (OSError, subprocess.TimeoutExpired):
             continue                        # 这路探测失败 → 试下一路
-        if proc.returncode == 0:
+        if match_re is not None:
+            pattern = match_re.format(pkg=re.escape(pkg))
+            if re.search(pattern, proc.stdout or "", re.MULTILINE):
+                return True
+        elif proc.returncode == 0:
             return True
     return False
 
@@ -550,75 +578,77 @@ def package_provided_command(pkg: str,
                                                          "/opt/homebrew/bin")) -> Optional[str]:
     """推断刚装好的包提供的「真实命令名」（包名 ≠ 命令名是常态）。
 
-    典型：装的是 miniconda，命令却是 conda；装的是 neovim，命令是 nvim。
-    策略（优先用包管理器自己给的信息，不绕去扫符号链接）：
-      首选 解析 `brew list {pkg}` 的输出——它直接列出包提供的可执行链接
-          （如 `/usr/local/bin/conda -> .../Caskroom/miniconda/.../conda`），
-          取链接 basename 即命令名。这条对所有 brew 包都成立、且不靠硬编码 bin 目录。
-      回退 扫 brew 的 bin 目录（Intel /usr/local/bin，Apple Silicon /opt/homebrew/bin）里
-          指向 `*/<pkg>/*` 的符号链接（供无 brew list 输出的边角/测试注入用）。
-      包名本身是命令（git、wget）时优先返回包名，避免被同包的 git-receive-pack 等带偏。
-    bindirs 可注入（测试/Linux 用）。找到返回命令名；找不到 / 非 brew / 异常返回 None。
+    典型：装的是 miniconda，命令却是 conda；装的是 net-tools，命令是 ifconfig。
+    包名本身是命令（git→git）时优先返回包名，避免被同包的 git-receive-pack 等带偏。
+
+    分管理器两条路：
+      brew  扫 bin 目录符号链接找「target 指向本包安装目录（Caskroom/Cellar/<pkg>）」的链接，
+            basename 即命令名——cask/formula 通吃，不受多可执行干扰（miniconda→conda 实测）。
+            （符号链接的 target 是本包安装目录，天然过滤掉无关包的多可执行。）
+      其它  跑该管理器的 `provided` 探测（apt `dpkg -L`、dnf/yum/zypper `rpm -ql`、
+            pacman `pacman -Ql`），取输出里落在 /bin|/sbin 下的文件 basename。
+    bindirs 可注入（测试用）。找到返回命令名；找不到 / 无管理器 / 异常返回 None。
     """
     pm = detect_pkg_manager()
-    if not pm or pm["name"] != "brew":
+    if not pm:
         return None
-    # 首选：`brew list {pkg}` 输出里形如 `/<bin>/<name> -> .../<pkg>/...` 的可执行链接。
-    # brew 把这些归在 "==> Binary" 段，但直接按「-> 指向本包安装目录」匹配更稳，不依赖段标题。
-    try:
-        proc = subprocess.run(
-            ["brew", "list", pkg], stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, text=True, timeout=10,
-        )
-        if proc.returncode == 0 and proc.stdout:
-            direct = None      # 包名本身就是命令（/usr/local/bin/git -> .../git/...）
-            provided = None    # 包名≠命令名（/usr/local/bin/conda -> .../miniconda/...）
-            for line in proc.stdout.splitlines():
-                line = line.strip()
-                if "->" not in line:
-                    continue
-                link_path, _, target = line.partition("->")
-                link_path, target = link_path.strip(), target.strip()
-                if f"/{pkg}/" not in target and not target.endswith(f"/{pkg}"):
-                    continue
-                name = os.path.basename(link_path)
-                if not name:
-                    continue
-                if name == pkg:
-                    direct = pkg
-                elif provided is None:
-                    provided = name
-            if direct:
-                return direct
-            if provided:
-                return provided
-    except (OSError, subprocess.TimeoutExpired):
-        pass
-    # 回退：扫 bin 目录里指向本包的符号链接（逻辑同前，供 brew list 不可用时兜底）。
-    try:
-        import glob
-        # 包名本身就是个可执行（git、wget 这种）→ 就是它，别去多可执行里瞎挑
-        # （git 会提供 git-receive-pack 等一堆，任挑一个会误报）。
-        for bindir in bindirs:
-            direct = os.path.join(bindir, pkg)
-            if os.path.islink(direct):
-                target = os.readlink(direct)
-                if f"/{pkg}/" in target or target.endswith(f"/{pkg}"):
-                    return pkg
-        # 包名≠命令名（miniconda→conda）：扫 bin 里指向本包安装目录的链接取命令名
-        for bindir in bindirs:
-            for link in sorted(glob.glob(os.path.join(bindir, "*"))):
-                try:
-                    if not os.path.islink(link):
+
+    if pm["name"] == "brew":
+        # 扫 bin 目录符号链接：target 指向本包安装目录的链接名即命令名。
+        try:
+            import glob
+            # 包名本身就是个可执行（git、wget 这种）→ 就是它，别去多可执行里瞎挑
+            # （git 会提供 git-receive-pack 等一堆，任挑一个会误报）。
+            for bindir in bindirs:
+                direct = os.path.join(bindir, pkg)
+                if os.path.islink(direct):
+                    target = os.readlink(direct)
+                    if f"/{pkg}/" in target or target.endswith(f"/{pkg}"):
+                        return pkg
+            # 包名≠命令名（miniconda→conda）：扫 bin 里指向本包安装目录的链接取命令名
+            for bindir in bindirs:
+                for link in sorted(glob.glob(os.path.join(bindir, "*"))):
+                    try:
+                        if not os.path.islink(link):
+                            continue
+                        target = os.readlink(link)
+                    except OSError:
                         continue
-                    target = os.readlink(link)
-                except OSError:
-                    continue
-                # 链接目标指向本包的安装目录（Caskroom/Cellar 下的 <pkg>）
-                if f"/{pkg}/" in target or target.endswith(f"/{pkg}"):
-                    return os.path.basename(link)
-    except Exception:
-        pass
+                    if f"/{pkg}/" in target or target.endswith(f"/{pkg}"):
+                        return os.path.basename(link)
+        except Exception:
+            pass
+        return None
+
+    # 非 brew（apt/dnf/yum/zypper/pacman）：跑 provided 探测，取 /bin|/sbin 下的文件名。
+    for probe in pm.get("provided", []):
+        argv = [part.format(pkg=pkg) for part in probe]
+        try:
+            proc = subprocess.run(
+                argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                text=True, timeout=10,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if proc.returncode != 0 or not proc.stdout:
+            continue
+        direct = None          # 包名本身就是命令
+        provided = None        # 第一个筛到的可执行名
+        for line in proc.stdout.splitlines():
+            line = line.strip()
+            # pacman -Ql 输出带包名前缀 "net-tools /usr/bin/ifconfig"，取最后一段
+            path = line.split()[-1] if line.split() else ""
+            if not re.search(r"/(s?bin)/[^/]+$", path):
+                continue
+            name = os.path.basename(path)
+            if name == pkg:
+                direct = pkg
+            elif provided is None:
+                provided = name
+        if direct:
+            return direct
+        if provided:
+            return provided
     return None
 
 

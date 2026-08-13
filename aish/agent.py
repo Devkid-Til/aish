@@ -58,7 +58,17 @@ def _explain_installed_pkg(cmd_name: str, cfg: BackendConfig,
         if real and real != cmd_name:
             print(f"{C.GRAY}`{cmd_name}` 不是命令名——它提供的命令是 {C.BOLD}{real}{C.RESET}{C.GRAY}，直接用 `{real}` 即可。{C.RESET}")
         else:
-            print(f"{C.GRAY}`{cmd_name}` 本身不是命令名；用 `brew list {cmd_name}` 看它提供的命令。{C.RESET}")
+            # 「看包提供哪些命令」的查询按当前管理器选，不硬编码 brew。
+            list_cmd = {
+                "brew": f"brew list {cmd_name}",
+                "apt": f"dpkg -L {cmd_name}",
+                "dnf": f"rpm -ql {cmd_name}",
+                "yum": f"rpm -ql {cmd_name}",
+                "zypper": f"rpm -ql {cmd_name}",
+                "pacman": f"pacman -Ql {cmd_name}",
+                "apk": f"apk info -L {cmd_name}",
+            }.get(pm_name, f"brew list {cmd_name}")
+            print(f"{C.GRAY}`{cmd_name}` 本身不是命令名；用 `{list_cmd}` 看它提供的命令。{C.RESET}")
         if memory is not None:
             _rec.record_answer(memory, cmd_name,
                 f"`{cmd_name}` 已安装（包名≠命令名），真实命令是 `{real or '未知'}`。已如实告知，未重复安装。")

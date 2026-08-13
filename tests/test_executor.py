@@ -195,7 +195,8 @@ def brew_pm(monkeypatch):
     monkeypatch.setattr("aish.executor.detect_pkg_manager",
                         lambda: {"name": "brew",
                                  "install": "brew install {pkg}",
-                                 "check": ["brew", "info", "{pkg}"]})
+                                 "check": ["brew", "info", "{pkg}"],
+                                 "provided": [["brew", "list", "{pkg}"]]})
 
 
 def _bindir_with(tmp_path, links):
@@ -327,32 +328,64 @@ def test_installable_false_when_pkg_installed_but_cmd_not_on_path(monkeypatch):
 
 # ---- package_provided_command：解析 brew list 输出取真实命令名 ----
 
-_BREW_LIST_MINICONDA = """==> Binary
-/usr/local/bin/conda -> /usr/local/Caskroom/miniconda/base/condabin/conda (535B)
-==> Postflight Steps
-2 install steps (Postflight Steps)
-"""
+def test_pkg_command_brew_symlink_scan_pkgname_is_command(tmp_path, brew_pm):
+    """brew：扫 bin 目录符号链接——包名本身是命令（git→git）：优先返回包名。"""
+    bindirs = _bindir_with(tmp_path, {
+        "git": "/usr/local/Cellar/git/2.43/bin/git",
+        "git-receive-pack": "/usr/local/Cellar/git/2.43/bin/git-receive-pack",
+    })
+    assert package_provided_command("git", bindirs) == "git"
 
 
-def test_pkg_command_from_brew_list_output(monkeypatch, brew_pm):
-    """优先解析 brew list 输出的「链接 -> 目标」取真实命令名（miniconda→conda）。"""
-    monkeypatch.setattr("aish.executor.subprocess.run",
-                        lambda *a, **k: _cp(0, _BREW_LIST_MINICONDA))
-    assert package_provided_command("miniconda") == "conda"
-
-
-def test_pkg_command_brew_list_pkgname_is_command(monkeypatch, brew_pm):
-    """brew list 输出里包名本身是命令（git→git）：优先返回包名。"""
-    out = "/usr/local/bin/git -> /usr/local/Cellar/git/2.43/bin/git\n" \
-          "/usr/local/bin/git-receive-pack -> /usr/local/Cellar/git/2.43/bin/git-receive-pack\n"
-    monkeypatch.setattr("aish.executor.subprocess.run", lambda *a, **k: _cp(0, out))
-    assert package_provided_command("git") == "git"
-
-
-def test_pkg_command_falls_back_to_symlink_scan(monkeypatch, tmp_path, brew_pm):
-    """brew list 无输出/失败 → 回退扫 bin 目录符号链接。"""
-    monkeypatch.setattr("aish.executor.subprocess.run", lambda *a, **k: _cp(1, ""))  # brew list 失败
+def test_pkg_command_brew_symlink_scan_cask(tmp_path, brew_pm):
+    """brew：cask 包名≠命令名（miniconda→conda）——扫到指向本包安装目录的链接取命令名。"""
     bindirs = _bindir_with(tmp_path, {
         "conda": "/usr/local/Caskroom/miniconda/base/condabin/conda",
     })
     assert package_provided_command("miniconda", bindirs) == "conda"
+
+
+# ---- apt（Ubuntu）兼容：installed 用输出正则判定、provided 用 dpkg -L ----
+
+_APT_PM = {
+    "name": "apt",
+    "install": "sudo apt install {pkg}",
+    "check": ["apt", "show", "{pkg}"],
+    "installed": [{"argv": ["apt", "list", "--installed", "{pkg}"], "match": "^{pkg}/"}],
+    "provided": [["dpkg", "-L", "{pkg}"]],
+}
+
+
+def test_pkg_installed_apt_match_output(monkeypatch):
+    """apt list --installed 退出码不可靠（已装/未装都 rc=0）→ 用输出正则判定。
+
+    已装：输出含 `python3-requests/... [installed]` 行 → 命中 ^python3-requests/ → True。
+    未装：输出仅 "Listing..." 无包行 → False。（Ubuntu 26.04 实测）
+    """
+    monkeypatch.setattr("aish.executor.detect_pkg_manager", lambda: _APT_PM)
+    installed_out = "Listing...\npython3-requests/resolute,now 2.32.5+dfsg-1ubuntu1 all [installed,automatic]\n"
+    monkeypatch.setattr("aish.executor.subprocess.run", lambda *a, **k: _cp(0, installed_out))
+    assert is_pkg_installed("python3-requests") is True
+    not_installed_out = "Listing...\n"
+    monkeypatch.setattr("aish.executor.subprocess.run", lambda *a, **k: _cp(0, not_installed_out))
+    assert is_pkg_installed("nosuchpkg-xyz") is False
+
+
+def test_pkg_command_apt_dpkg_list(monkeypatch):
+    """apt：provided 用 dpkg -L 列包文件，取 /bin|/sbin 下的 basename（net-tools→ifconfig）。
+
+    包名≠命令名（net-tools 提供 ifconfig/netstat 等）。包名本身不是命令，
+    返回第一个筛到的可执行名（按 dpkg -L 输出顺序，netstat 在前）。
+    """
+    monkeypatch.setattr("aish.executor.detect_pkg_manager", lambda: _APT_PM)
+    dpkg_out = "/.\n/usr\n/usr/bin\n/usr/bin/netstat\n/usr/sbin\n/usr/sbin/ifconfig\n"
+    monkeypatch.setattr("aish.executor.subprocess.run", lambda *a, **k: _cp(0, dpkg_out))
+    assert package_provided_command("net-tools") in ("netstat", "ifconfig")
+
+
+def test_pkg_command_apt_no_command(monkeypatch):
+    """apt：包不提供任何 /bin|/sbin 可执行（如 python3-requests 纯库）→ None。"""
+    monkeypatch.setattr("aish.executor.detect_pkg_manager", lambda: _APT_PM)
+    dpkg_out = "/.\n/usr\n/usr/lib\n/usr/lib/python3/dist-packages/requests/__init__.py\n"
+    monkeypatch.setattr("aish.executor.subprocess.run", lambda *a, **k: _cp(0, dpkg_out))
+    assert package_provided_command("python3-requests") is None
