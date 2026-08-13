@@ -207,6 +207,8 @@ def test_loads_user_zshrc(backend, monkeypatch, tmp_path):
     用临时 HOME 隔离，不碰真实用户配置。zsh 用 $HOME 定位 .zshrc，故 monkeypatch HOME。
     AISH_NO_USER_RC 不能设（否则跳过加载）。
     """
+    if backend._shell_kind != "zsh":
+        pytest.skip("zsh 专属（wrapper ZDOTDIR）——bash 由 test_loads_user_bashrc 覆盖")
     (tmp_path / ".zshrc").write_text(
         "alias aish_ll='ls -l'\n"
         "aish_myfn() { echo fn-loaded; }\n"
@@ -230,9 +232,38 @@ def test_loads_user_zshrc(backend, monkeypatch, tmp_path):
     assert code == 0 and "rc_loaded_abc" in out
 
 
+def test_loads_user_bashrc(backend, monkeypatch, tmp_path):
+    """「认识你」的 bash 版（Linux 默认 shell）：常驻 bash 加载用户 ~/.bashrc（wrapper rcfile）。
+
+    关键：shopt -s expand_aliases 必须先于 source 打开，否则别名不展开、type 查不到。
+    """
+    if backend._shell_kind != "bash":
+        pytest.skip("bash 专属（wrapper rcfile）——zsh 由 test_loads_user_zshrc 覆盖")
+    (tmp_path / ".bashrc").write_text(
+        "alias aish_ll='ls -l'\n"
+        "aish_myfn() { echo fn-loaded; }\n"
+        "export AISH_USER_RC_MARK=rc_loaded_abc\n"
+    )
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("AISH_NO_USER_RC", raising=False)
+
+    backend._spawn()
+    assert backend.available is True
+    # 别名被识别（type 报 aliased）
+    code, out = backend.run("type aish_ll", echo=False)
+    assert code == 0 and "aliased" in out
+    # 函数可用
+    code, out = backend.run("aish_myfn", echo=False)
+    assert code == 0 and "fn-loaded" in out
+    # 环境变量生效
+    code, out = backend.run("echo $AISH_USER_RC_MARK", echo=False)
+    assert code == 0 and "rc_loaded_abc" in out
+
+
 def test_user_rc_disabled_by_env(backend, monkeypatch, tmp_path):
-    """AISH_NO_USER_RC=1 跳过加载用户 zshrc（排查「是不是我的配置搞乱了分帧」用）。"""
-    (tmp_path / ".zshrc").write_text("export AISH_USER_RC_MARK=should_not_load\n")
+    """AISH_NO_USER_RC=1 跳过加载用户 rc（排查「是不是我的配置搞乱了分帧」用）。"""
+    rc = ".zshrc" if backend._shell_kind == "zsh" else ".bashrc"
+    (tmp_path / rc).write_text("export AISH_USER_RC_MARK=should_not_load\n")
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("AISH_NO_USER_RC", "1")
     backend._spawn()

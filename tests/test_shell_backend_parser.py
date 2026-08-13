@@ -184,3 +184,43 @@ def test_color_ansi_in_output_preserved_in_echo():
     echo, captured, _ = _run_full(p, f"{C}\x1b[33myellow\x1b[0m{D0}")
     assert "\x1b[33m" in echo                    # 颜色码进回显
     assert "\x1b[33m" in captured                # 也进捕获（剥 ANSI 是上层 strip_ansi 的事）
+
+
+# ---- _parse_whence：词身份解析（zsh whence -w / bash type）----
+
+from aish.shell_backend import _parse_whence
+
+
+def test_parse_whence_zsh_kinds():
+    assert _parse_whence("ll", "ll: alias", "zsh") == "alias"
+    assert _parse_whence("ls", "ls: command", "zsh") == "command"
+    assert _parse_whence("cd", "cd: builtin", "zsh") == "builtin"
+    assert _parse_whence("myfn", "myfn: function", "zsh") == "function"
+    assert _parse_whence("foo", "foo: none", "zsh") == "none"
+    assert _parse_whence("x", "x: hashed", "zsh") == "command"   # hashed 归一为 command
+
+
+def test_parse_whence_bash_alias():
+    assert _parse_whence("ll", "ll is aliased to `ls -l'", "bash") == "alias"
+
+
+def test_parse_whence_bash_function():
+    assert _parse_whence("myfn", "myfn is a function\nmyfn () \n{ \n    echo x\n}", "bash") == "function"
+
+
+def test_parse_whence_bash_builtin():
+    assert _parse_whence("cd", "cd is a shell builtin", "bash") == "builtin"
+
+
+def test_parse_whence_bash_command():
+    assert _parse_whence("ls", "ls is /usr/bin/ls", "bash") == "command"
+    assert _parse_whence("ls", "ls is hashed (/usr/bin/ls)", "bash") == "command"
+
+
+def test_parse_whence_bash_not_found():
+    assert _parse_whence("foo", "bash: type: foo: not found", "bash") == "none"
+
+
+def test_parse_whence_empty():
+    assert _parse_whence("x", "", "zsh") == "none"
+    assert _parse_whence("x", "", "bash") == "none"

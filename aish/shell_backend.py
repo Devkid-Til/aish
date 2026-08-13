@@ -337,6 +337,17 @@ __aish_prompt() {
 PROMPT_COMMAND='__aish_prompt'
 '''
 
+# bash wrapper rc 的用户配置引导段：先加载用户真实 ~/.bashrc（若存在）。
+# 与 zsh 的 _ZSH_USER_RC 同义。关键差异：bash 非交互默认不展开别名——
+# `shopt -s expand_aliases` 必须在 source 用户 bashrc **之前**打开，否则用户别名
+# 既不被展开、type/resolve 也查不到（Bug：bash 下「认识你」失效）。
+_BASH_USER_RC = r'''
+shopt -s expand_aliases
+if [[ -z "$AISH_NO_USER_RC" && -r "$HOME/.bashrc" ]]; then
+  source "$HOME/.bashrc" 2>/dev/null || true
+fi
+'''
+
 # 握手探针：起 shell 后送这条命令，期待 2s 内见 C→输出→D;0 三者齐全 → 注入成功。
 _PROBE = "__AISH_PROBE_OK__"
 _HANDSHAKE_TIMEOUT = 3.0
@@ -415,8 +426,13 @@ class ShellBackend:
             self._tmp_paths.append(zdir)
             argv_env = ("zsh", ["zsh", "-i"], {"ZDOTDIR": zdir})
         else:
+            # bash：--rcfile 完全取代用户 ~/.bashrc——故建一个 wrapper rc：先 source 用户
+            # 真实 ~/.bashrc（别名/函数全生效，「认识你」），再叠加 _BASH_INJECT（OSC 注入）。
+            # 与 zsh 的 wrapper ZDOTDIR 同构。注入在后 → 压掉用户 PS1/echo 对分帧的干扰。
+            # 必须 shopt -s expand_aliases：非交互 bash 默认不展开别名，source 进来的
+            # 用户别名不认、type 也查不到（Bug：bash 下「认识你」与 resolve 全失效）。
             rc = tempfile.NamedTemporaryFile("w", suffix=".bashrc", delete=False)
-            rc.write(inject)
+            rc.write(_BASH_USER_RC + inject)
             rc.close()
             self._tmp_paths.append(rc.name)
             argv_env = ("bash", ["bash", "--rcfile", rc.name, "-i"], {})
@@ -708,10 +724,18 @@ class ShellBackend:
             r, _, _ = select.select([self._fd], [], [], 0.05)
             if self._fd in r:
                 try:
-                    if not os.read(self._fd, 65536):
+                    chunk = os.read(self._fd, 65536)
+                    if not chunk:
                         break
                 except OSError:
                     break
+                # 尾帧字节别白吞：D 之后、A 之前可能夹一个 OSC7（cd 后的真实 cwd，
+                # 实测 bash 顺序正是 D→OSC7→A）。feed 给解析器接 cwd 事件（不回显），
+                # 否则 cd 一条无输出命令后 backend.cwd 停在旧目录（bash 下必现）。
+                _, events = self._parser.feed(chunk.decode("utf-8", "replace"))
+                for kind, val in events:
+                    if kind == "cwd":
+                        self._cwd = str(val)
             else:
                 break
 
@@ -855,10 +879,12 @@ def resolve_in_shell(word: str) -> str:
     try:
         # 直接用模块级 run_persistent：内部惰性 spawn（首调即起后端），无需预先 available。
         kind_zsh = ShellBackend.get()._shell_kind != "bash"
+        # zsh 用 whence -w（输出 "word: kind"）；bash 用 type（输出 "word is ..." 描述句）。
+        # 不用 bash 的 type -t：它输出裸类别但不稳定区分「无定义」，且别名需 expand_aliases。
         cmd = (f"whence -w -- {word}" if kind_zsh
-               else f"type -t -- {word} 2>/dev/null")
+               else f"type -- {word} 2>&1")
         code, out = run_persistent(cmd, capture=True, echo=False)
-        if code == 0 and out:
+        if out:
             kind = _parse_whence(word, out, "zsh" if kind_zsh else "bash")
     except Exception:
         kind = "none"
@@ -868,21 +894,36 @@ def resolve_in_shell(word: str) -> str:
 
 
 def _parse_whence(word: str, out: str, shell_kind: str) -> str:
-    """解析 whence -w / type -t 的输出为归一化类别。纯函数，便于测试。
+    """解析 whence -w（zsh）/ type（bash）的输出为归一化类别。纯函数，便于测试。
 
-    zsh `whence -w ll`   → "ll: alias"
-    zsh `whence -w ls`   → "ls: command"
-    zsh `whence -w cd`   → "cd: builtin"
-    zsh `whence -w foo`  → "foo: none"
-    bash `type -t ll`    → "alias"（裸类别，无 "word:" 前缀）
+    zsh `whence -w ll`   → "ll: alias" / "ls: command" / "cd: builtin" / "foo: none"
+    bash `type ll`       → "ll is aliased to 'ls -l'"
+    bash `type myfn`     → "myfn is a function"
+    bash `type cd`       → "cd is a shell builtin"
+    bash `type ls`       → "ls is /usr/bin/ls"（或 "ls is hashed (/usr/bin/ls)"）
+    bash `type foo`      → "bash: type: foo: not found"
     """
     text = (out or "").strip()
     if not text:
         return "none"
-    # 取第一行最后一个字段：zsh "ll: alias" → "alias"；bash "alias" → "alias"。
     first_line = text.splitlines()[0].strip()
+
+    if shell_kind == "bash":
+        low = first_line.lower()
+        if "not found" in low:
+            return "none"
+        if "aliased" in low:
+            return "alias"
+        if "is a function" in low:
+            return "function"
+        if "is a shell builtin" in low or "is a special builtin" in low:
+            return "builtin"
+        if "is hashed" in low or " is /" in low or "is /" in low:
+            return "command"                    # type ls → "ls is /usr/bin/ls"
+        return "none"
+
+    # zsh：取第一行最后一个字段："ll: alias" → "alias"
     token = first_line.split()[-1].strip() if first_line.split() else ""
-    # 归一化：hashed 视作 command（已哈希的可执行文件）
     if token == "hashed":
         return "command"
     if token in _WHENCE_KINDS:
