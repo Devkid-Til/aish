@@ -421,14 +421,13 @@ class _StatusCfg:
 
 
 def test_cmd_status_output(cfg_tmp, capfd):
-    """/status 输出含版本、后端、记忆、shell 集成字段。"""
+    """/status 输出含版本、后端、记忆字段。"""
     _, _, mt, _ = cfg_tmp
     mt._cmd_status(_StatusCfg(), Memory())
     out = capfd.readouterr().out
     assert "aish 状态" in out
     assert "claude-haiku-4-5" in out
     assert "记忆" in out and "轮" in out
-    assert "shell" in out
 
 
 def test_cmd_status_command_only_mode(cfg_tmp, capfd):

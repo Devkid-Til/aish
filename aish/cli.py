@@ -82,7 +82,7 @@ def repl(cfg: BackendConfig) -> None:
 
 
 def _cmd_route(text: str) -> None:
-    """只输出路由结果（command/natural/unknown/not_installed/undefined），供 shell hook 用。"""
+    """只输出路由结果（command/natural/unknown/not_installed/undefined）。"""
     route = classify(text)
     # 命令直通 / 未安装 / 未定义 都视为「命令类」由 shell 正常执行（未安装/未定义由执行兜底）
     if route in (Route.COMMAND, Route.NOT_INSTALLED, Route.UNDEFINED):
@@ -92,41 +92,25 @@ def _cmd_route(text: str) -> None:
 
 
 def _cmd_translate(text: str) -> None:
-    """只翻译不执行：把自然语言翻成命令并打印，供 shell hook 填回命令行。"""
+    """只翻译不执行：把自然语言翻成命令并打印。"""
     cfg = load_saved()
     # 无需 api_key 即可用的来源：ollama（本地）、local_proxy（代理自鉴权，如 cc-switch）
     keyless_sources = ("ollama", "local_proxy")
     if not cfg or (not cfg.api_key and cfg.source not in keyless_sources and cfg.provider != "ollama"):
-        # 没配置后端：静默失败（输出空），由 hook 决定 fallback
+        # 没配置后端：静默失败（输出空）
         return
     try:
         cmd = translate_to_command(text, cfg)
         if cmd:
             print(cmd)
     except LLMError:
-        return  # 失败输出空，hook 会原样交给 shell
+        return  # 失败输出空，交给调用方决定 fallback
 
 
 def main() -> None:
     args = sys.argv[1:]
 
     # ---- 子命令：不触发后端选择交互，先分流 ----
-    if args and args[0] == "shell-init":
-        from .shell import zsh_init
-        shell = args[1] if len(args) > 1 else "zsh"
-        if shell != "zsh":
-            print("目前仅支持 zsh。", file=sys.stderr)
-            sys.exit(2)
-        print(zsh_init())
-        return
-    if args and args[0] == "shell-install":
-        from .shell import install
-        print(install())
-        return
-    if args and args[0] == "shell-uninstall":
-        from .shell import uninstall
-        print(uninstall())
-        return
     if args and args[0] == "route":
         text = " ".join(a for a in args[1:] if a != "--")
         _cmd_route(text)
@@ -138,7 +122,7 @@ def main() -> None:
 
     # ---- 常规：选择后端 → 单条 / REPL ----
     force_config = "--config" in args
-    args = [a for a in args if a not in ("--config", "--")]  # -- 是 hook 的分隔符，剥掉
+    args = [a for a in args if a not in ("--config", "--")]  # 剥掉 -- 分隔符
 
     cfg = choose_backend(force=force_config)
     if not cfg:

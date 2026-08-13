@@ -30,7 +30,7 @@ if [[ "${1:-}" == "--uninstall" ]]; then
     "$UV_BIN" tool uninstall aish 2>/dev/null && ok "已移除 aish 命令" || warn "aish 未通过 uv 安装"
   fi
   rm -f "$LOCAL_BIN/aish" 2>/dev/null || true
-  say "已尽量移除。配置目录 ~/.config/aish 与 shell 集成块需手动清理（aish shell-uninstall）。"
+  say "已尽量移除。配置目录 ~/.config/aish 需手动清理。"
   exit 0
 fi
 
@@ -80,5 +80,5 @@ case ":$PATH:" in
 esac
 
 say ""
-ok "安装完成。运行 aish 进入交互终端；aish shell-install 可装 zsh 回车集成。"
+ok "安装完成。运行 aish 进入交互终端。"
 say "  首次运行会引导配置 AI 后端（也可 export DEEPSEEK_API_KEY=…）。"

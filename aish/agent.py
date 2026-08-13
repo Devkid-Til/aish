@@ -363,7 +363,7 @@ def handle_input(user_input: str, cfg: BackendConfig,
     history = memory.to_messages() if memory is not None else []
     history = list(history)          # 拷贝，loop 内的探查结果只进这份临时历史
     if memory is None:
-        # 即时/无记忆模式（shell hook 单条调用）：把「无记忆、可用 LOOK 主动查」的
+        # 即时/无记忆模式（单条调用）：把「无记忆、可用 LOOK 主动查」的
         # 情境指引并入当前这条输入（而不是单独一条 user 消息）——否则 history 为空时
         # 会出现「情境(user) + 输入(user)」两条相连，破坏 Anthropic 的角色交替约束。
         text = f"{_EPHEMERAL_CONTEXT}\n\n【用户的提问】\n{text}"

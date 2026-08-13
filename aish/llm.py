@@ -72,8 +72,8 @@ _SYSTEM_PROMPT = """# 角色
 """
 
 
-# 即时/无记忆模式（shell hook 单条调用）的情境指引。
-# hook 每次是独立新进程、没有跨命令记忆——用户说「刚才/那个/这」时，
+# 即时/无记忆模式（单条调用 `aish 查磁盘`，无 REPL）的情境指引。
+# 单条调用是独立新进程、没有跨命令记忆——用户说「刚才/那个/这」时，
 # AI 看不到所指的上下文。此时唯一出路是「主动用 LOOK 重新看一眼」，
 # 或坦诚说明并引导用户进有记忆的 REPL。作为一条 user 消息注入 history 开头。
 _EPHEMERAL_CONTEXT = """【当前情境】你正运行在 shell 即时模式：用户直接在终端里随手问你，这是一个全新会话，你看不到这次提问之前任何命令或输出——没有任何记忆。
@@ -219,7 +219,7 @@ def _chat(text: str, cfg: BackendConfig, system: str | None = None,
     """按 provider 分发一次对话请求，返回原始文本。system 缺省用翻译 prompt。
 
     history 是「问→答→执行结果」的完整闭环摊平成的 messages，插在 system 之后、
-    当前输入之前，给模型上下文（记忆）。缺省 None = 无状态（hook/verify 用）。
+    当前输入之前，给模型上下文（记忆）。缺省 None = 无状态（单条调用/verify 探活用）。
     """
     if cfg.provider in ("openai_compat",) and not cfg.api_key:
         raise LLMError(f"后端「{cfg.name}」缺少 API Key。")
@@ -295,11 +295,11 @@ def interpret(natural_text: str, cfg: BackendConfig,
 
 
 def translate_to_command(natural_text: str, cfg: BackendConfig) -> str:
-    """只取命令（供 hook 填回命令行 / verify 探活）。
+    """只取命令（`aish translate` 子命令 / verify 探活用）。
 
-    **保持无状态**（不带 history）：hook 每次是独立新进程，verify 只是探活。
-    look 和 command 对 hook 而言都是「该填回命令行的命令」，故都取其文本；
-    仅当 AI 判定为纯对话（answer）时返回空串——由 hook 决定如何兜底。
+    **保持无状态**（不带 history）：单条调用是独立新进程，verify 只是探活。
+    look 和 command 都是「该执行的命令」，故都取其文本；
+    仅当 AI 判定为纯对话（answer）时返回空串——由调用方决定如何兜底。
     """
     r = interpret(natural_text, cfg)   # 不传 history → 无状态
     return r.text if r.kind in ("command", "look") else ""

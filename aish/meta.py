@@ -24,7 +24,7 @@ def _print_meta_help() -> None:
     print(f"{C.BOLD}可用命令：{C.RESET}")
     print(f"  {C.GREEN}/config{C.RESET}  管理 AI 后端：list / use <名> / add / del <名> / model [模型]")
     print(f"  {C.GREEN}/clear{C.RESET}   清空当前对话记忆")
-    print(f"  {C.GREEN}/status{C.RESET}  查看 aish 当前状态（后端 / 记忆 / shell 集成）")
+    print(f"  {C.GREEN}/status{C.RESET}  查看 aish 当前状态（后端 / 记忆）")
     print(f"  {C.GREEN}/o{C.RESET}      回看最近一次命令的完整输出（进分页器，q 退出）")
     print(f"  {C.GREEN}/remember <事实>{C.RESET}  记一条跨会话偏好/事实（注入 AI 背景）")
     print(f"  {C.GREEN}/facts{C.RESET}   查看持久事实（/facts clear 清空）")
@@ -99,7 +99,6 @@ def _dispatch_meta(text: str, cfg: BackendConfig,
 def _cmd_status(cfg: BackendConfig, memory: Memory | None = None) -> None:
     """`/status`：展示 aish 当前运行状态。纯本地字段，不联网、不探活（探活会阻塞+烧 token）。"""
     from . import __version__
-    from .shell import is_installed
 
     print(f"{C.BOLD}aish 状态{C.RESET}  {C.GRAY}v{__version__}{C.RESET}")
 
@@ -119,12 +118,6 @@ def _cmd_status(cfg: BackendConfig, memory: Memory | None = None) -> None:
               f"{memory.total_chars()}/{memory.max_total_chars} 字符")
     else:
         print(f"  {C.GRAY}记忆{C.RESET}    无（即时/单条模式）")
-
-    # shell 集成
-    if is_installed():
-        print(f"  {C.GRAY}shell{C.RESET}   {C.GREEN}✓{C.RESET} zsh 集成已安装")
-    else:
-        print(f"  {C.GRAY}shell{C.RESET}   {C.RED}✗{C.RESET} zsh 集成未安装（aish shell-install 可安装）")
 
 
 def _cmd_config(args: list, cfg: BackendConfig) -> BackendConfig:
