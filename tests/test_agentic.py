@@ -118,6 +118,48 @@ def test_loop_look_then_answer(cfg_tmp, monkeypatch):
     assert mem.turns[-1].kind == "answer"
 
 
+def test_loop_ask_then_command(cfg_tmp, monkeypatch):
+    """ASK（意图模糊）→ 问用户 → 用户答 → AI 据澄清给 CMD。
+
+    回归（「我想 scp 那个文件」空转）：此前 AI 缺关键参数只能反复 LOOK 猜，
+    撞硬刹车。现在应 ASK 澄清，用户答后一次给对命令。
+    """
+    _, ag, _, _ = cfg_tmp
+    from aish.llm import Interpretation
+    captured_histories = []
+    def interp_stub(text, cfg, history=None):
+        captured_histories.append([m["content"] for m in (history or [])])
+        # 第二轮（history 已带用户澄清）→ CMD；否则 → ASK
+        if any("我的回答" in c for c in captured_histories[-1]):
+            return Interpretation("command", "scp test.a jiaqi@10.211.55.32:~/")
+        return Interpretation("ask", "要 scp 哪个文件？目标主机是哪台？")
+    monkeypatch.setattr(ag, "interpret", interp_stub)
+    monkeypatch.setattr(ag, "_ask", lambda prompt: "就 test.a，到 10.211.55.32")
+    monkeypatch.setattr(ag, "confirm", lambda *a, **k: True)         # 用户同意执行
+    executed = []
+    monkeypatch.setattr(ag, "_execute_checked",
+                        lambda cmd, cfg=None, display=None, memory=None: executed.append(cmd) or (0, "ok"))
+    ag.handle_input("我想 scp 那个文件", _FakeCfg(), Memory())
+    # 澄清链路：ASK 后第二轮的 history 带了用户的回答
+    assert any("我的回答" in c and "test.a" in c for c in captured_histories[-1])
+    # 据澄清给出了正确命令并被执行
+    assert executed == ["scp test.a jiaqi@10.211.55.32:~/"]
+
+
+def test_loop_ask_user_aborts(cfg_tmp, monkeypatch):
+    """ASK 时用户中断（_ask 返回 None）→ 取消本轮，不强行继续 loop。"""
+    _, ag, _, _ = cfg_tmp
+    from aish.llm import Interpretation
+    calls = []
+    def interp_stub(text, cfg, history=None):
+        calls.append(1)
+        return Interpretation("ask", "要哪个？")
+    monkeypatch.setattr(ag, "interpret", interp_stub)
+    monkeypatch.setattr(ag, "_ask", lambda prompt: None)             # 用户 Ctrl+C
+    ag.handle_input("模糊请求", _FakeCfg(), Memory())
+    assert len(calls) == 1                          # 只问了一轮即中断，没继续
+
+
 def test_loop_look_unsafe_degrades_to_confirm(cfg_tmp, monkeypatch):
     """LOOK 但不安全（find -delete）→ 降级为 CMD，必须用户确认。"""
     _, ag, _, _ = cfg_tmp

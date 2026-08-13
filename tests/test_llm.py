@@ -126,6 +126,28 @@ def test_interpret_look_case_insensitive():
     assert r.is_look and r.text == "pwd"
 
 
+# ---- ASK 前缀（agentic loop 的「澄清问用户」）----
+
+def test_interpret_ask_prefix():
+    from aish.llm import parse_interpretation
+    r = parse_interpretation("ASK: 要 scp 哪个文件？目标主机是哪台？")
+    assert r.kind == "ask"
+    assert r.text == "要 scp 哪个文件？目标主机是哪台？"
+
+
+def test_interpret_ask_case_insensitive():
+    from aish.llm import parse_interpretation
+    r = parse_interpretation("ask: 你指哪个？")
+    assert r.kind == "ask" and r.text == "你指哪个？"
+
+
+def test_interpret_ask_after_explanation():
+    """解释在前、ASK 在后：逐行扫到 ASK（与 LOOK/CMD 同样容错）。"""
+    from aish.llm import parse_interpretation
+    r = parse_interpretation("让我想想……\nASK: 是哪个文件？")
+    assert r.kind == "ask" and r.text == "是哪个文件？"
+
+
 # ---- 解释在前、动作在后（模型不守「开头即前缀」格式）----
 
 def test_interpret_explanation_then_look():

@@ -510,6 +510,24 @@ def handle_input(user_input: str, cfg: BackendConfig,
                 print(f"{C.RED}❌ AI 没有给出回应，换个说法试试。{C.RESET}")
             return
 
+        # A0) ASK：意图模糊、缺只有用户才知道的关键参数（要哪个文件/去哪台/确认歧义），
+        #    AI 主动澄清。把问题抛给用户、回答喂回 loop 继续——不再靠反复 LOOK 猜。
+        #    ASK 不计入空转（它是有效推进），但仍受 MAX_TOTAL_ACTIONS 总闸兜底。
+        if result.kind == "ask":
+            question = result.text
+            if not question:
+                return
+            ans = _ask(f"{C.BLUE}🤖 {question}{C.RESET} ")
+            if ans is None:
+                # 用户中断（Ctrl+C/Ctrl+D）→ 取消本轮，不强行继续
+                print(f"{C.GRAY}已取消。{C.RESET}")
+                return
+            # 把「AI 问了什么 + 用户答了什么」都喂回历史，AI 据此继续（该给 CMD 了）。
+            history.append({"role": "assistant", "content": f"ASK: {question}"})
+            history.append({"role": "user", "content": f"[我的回答] {ans}"})
+            actions_used += 1
+            continue
+
         # A) LOOK：AI 想先「看一眼」。仅当双重把关（白名单前缀 + 风险=SAFE）通过
         #    才自动执行；否则降级为 CMD 走用户确认。
         if result.kind == "look":

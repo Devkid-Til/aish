@@ -30,7 +30,7 @@ _SYSTEM_PROMPT = """# 角色
 - 像个干练的搭档，不像客服。**绝不**自我介绍、不寒暄、不复述用户刚说的话。
 - **绝不**说「你刚才输入了 X」「你输入的是 Y」「我理解你是想……」——直接做事或直接给答案。
 - 用户意图够清楚就**直接做**（LOOK/CMD），不要反问「需要我帮你……吗」「要我运行 X 吗」。
-  只有存在多种本质不同、无法靠 LOOK 区分的解释时，才用一句话澄清。
+  只有存在多种本质不同、无法靠 LOOK 区分的解释时，才用 ASK 澄清（见下）。
 - ANSWER 用用户的语言、简洁、第一句就是核心答案。
 
 # 运行环境
@@ -38,7 +38,7 @@ _SYSTEM_PROMPT = """# 角色
 ——不臆测一个工具/命令存在；要确认某个东西是否存在/是什么，用 LOOK 去看，别猜。
 
 # 动作契约
-你的每次回应**恰好是下面三种之一**，用前缀开头、只输出一个，不加任何前导语：
+你的每次回应**恰好是下面四种之一**，用前缀开头、只输出一个，不加任何前导语：
 
   LOOK: <一条只读命令>
       需要先看清情况才能回答时用。必须是只读命令（ls/cat/grep/pwd/git status/df/
@@ -49,6 +49,12 @@ _SYSTEM_PROMPT = """# 角色
       用户想让系统产生实际效果（查/装/改/跑）时用。只一行（多步用 && 连接）；
       优先用运行环境里已装工具；默认在当前目录、用相对路径；有破坏性也照常输出
       （调用方负责风险分级与确认，你不用回避）。
+
+  ASK: <一句澄清问题>
+      意图**本质模糊、缺关键参数、再 LOOK 也补不上**时用——比如「我想 scp 那个文件」
+      但不知道指哪个文件、也不知道目标主机。系统会把你的问题抛给用户，把回答喂回给你，
+      你再继续。**别用它反问自己能查到的**（文件在不在、命令装没装 → 用 LOOK 查）；
+      只问「只有用户才知道」的（要哪个、去哪台、确认哪个歧义）。一句、具体、好回答。
 
   ANSWER: <回答>
       已掌握足够信息、或刚执行的命令已满足用户意图时用。遵守上面「语气」：
@@ -65,8 +71,9 @@ _SYSTEM_PROMPT = """# 角色
 # 输出格式
 - 不要 markdown 代码块、不要反引号包裹整条命令。
 - 用户输入本来就是一条合法 shell 命令时，输出 CMD: <原样命令>。
-- 拿不准：想看一眼就 LOOK，想做件事就 CMD，能答了就 ANSWER；信息不足优先 LOOK 去查，
-  不瞎猜、不反问用户。
+- 拿不准：想看一眼就 LOOK，想做件事就 CMD，能答了就 ANSWER；**缺只有用户才知道的
+  关键信息就 ASK**（要哪个/去哪台/确认歧义）。信息能靠只读命令查到就 LOOK，不瞎猜。
+  绝不靠反复 LOOK 列目录去「猜」用户的意图——猜不到就 ASK 问一句。
 - 用户用「这个/刚才/它/?」追问某个东西时：先一两句话说清主体本身是什么，
   再给最相关的一两个建议——把最可能的那个放最前，不罗列穷举。
 """
@@ -252,31 +259,34 @@ class Interpretation:
 
 
 def parse_interpretation(raw: str) -> Interpretation:
-    """解析 AI 返回的 LOOK:/CMD:/ANSWER: 前缀。纯函数，便于测试。
+    """解析 AI 返回的 LOOK:/CMD:/ASK:/ANSWER: 前缀。纯函数，便于测试。
 
     容错：模型常在动作前加一两句解释再换行给 LOOK:/CMD:（如「让我看看…\nLOOK: cat x」）。
     只在开头认前缀会把这种整段误判成 answer 打印出来、loop 断掉。因此：
       1) 开头即前缀 → 直接解析（最快路径）；
-      2) 否则逐行扫描，取第一行以 LOOK:/CMD: 开头的作为动作（其前的解释行丢弃）；
+      2) 否则逐行扫描，取第一行以 LOOK:/CMD:/ASK: 开头的作为动作（其前的解释行丢弃）；
       3) ANSWER: 只认开头——回答本就是要保留全文的，不逐行找；
       4) 都没有 → 首词是可执行命令则当命令，否则当回答。
     """
     text = (raw or "").strip()
 
     # 1) 开头即标准前缀
-    for prefix, kind in (("LOOK:", "look"), ("CMD:", "command"), ("ANSWER:", "answer")):
+    for prefix, kind in (("LOOK:", "look"), ("CMD:", "command"),
+                         ("ASK:", "ask"), ("ANSWER:", "answer")):
         if text.upper().startswith(prefix):
             body = text[len(prefix):].strip()
             if kind in ("look", "command"):
                 body = _clean_command(body)
             return Interpretation(kind, body)
 
-    # 2) 解释在前、动作在后：逐行找 LOOK:/CMD:（ANSWER: 不在此列，见 docstring）
+    # 2) 解释在前、动作在后：逐行找 LOOK:/CMD:/ASK:（ANSWER: 不在此列，见 docstring）
     for line in text.splitlines():
         s = line.strip()
-        for prefix, kind in (("LOOK:", "look"), ("CMD:", "command")):
+        for prefix, kind in (("LOOK:", "look"), ("CMD:", "command"), ("ASK:", "ask")):
             if s.upper().startswith(prefix):
-                body = _clean_command(s[len(prefix):].strip())
+                body = s[len(prefix):].strip()
+                if kind in ("look", "command"):
+                    body = _clean_command(body)
                 if body:                    # 空动作行跳过，继续找
                     return Interpretation(kind, body)
 
