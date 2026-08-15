@@ -496,7 +496,7 @@ def run_captured(command: str, display=None, use_tty: bool = True) -> Tuple[int,
     try:
         proc = subprocess.run(
             command, shell=True,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
         )
     except KeyboardInterrupt:
         print()
@@ -700,7 +700,7 @@ def is_pkg_installed(pkg: str, timeout: int = 8) -> bool:
         try:
             proc = subprocess.run(
                 argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                text=True, timeout=timeout,
+                text=True, errors="replace", timeout=timeout,
             )
         except (OSError, subprocess.TimeoutExpired):
             continue                        # 这路探测失败 → 试下一路
@@ -745,7 +745,7 @@ def is_installable(pkg: str, timeout: int = 8) -> bool:
         if match_re is not None:
             proc = subprocess.run(
                 argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                text=True, timeout=timeout,
+                text=True, errors="replace", timeout=timeout,
             )
         else:
             proc = subprocess.run(
@@ -813,7 +813,7 @@ def package_provided_command(pkg: str,
         try:
             proc = subprocess.run(
                 argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                text=True, timeout=10,
+                text=True, errors="replace", timeout=10,
             )
         except (OSError, subprocess.TimeoutExpired):
             continue

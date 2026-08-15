@@ -109,7 +109,7 @@ def _run_captured_pipe(command: str) -> Tuple[int, str]:
     try:
         proc = subprocess.run(
             command, shell=True,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
         )
     except KeyboardInterrupt:
         print()

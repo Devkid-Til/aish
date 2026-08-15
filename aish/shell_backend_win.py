@@ -162,8 +162,12 @@ class WindowsShellBackend:
                 ["pwsh", "-NoLogo", "-NoExit", "-EncodedCommand", encoded],
                 dimensions=(rows, cols),
             )
-        except Exception:
+        except Exception as e:
             self._proc = None
+            # 别静默吞掉：让用户知道常驻 pwsh 后端没起来、为什么，以及怎么修。
+            print(f"⚠️  Windows 常驻 shell 后端启动失败（{e}）。"
+                  f"请确认已安装 PowerShell 7：winget install Microsoft.PowerShell。"
+                  f"当前降级为 cmd.exe（PowerShell cmdlet 将不可用）。")
             return
 
         # 常驻读线程：ConPTY 的 read() 阻塞，用一个线程持续读入队列，供握手/命令消费。
@@ -390,7 +394,7 @@ class WindowsShellBackend:
         try:
             proc = subprocess.run(
                 command, shell=True,
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
             )
         except KeyboardInterrupt:
             print()

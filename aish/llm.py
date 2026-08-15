@@ -175,7 +175,11 @@ def _post(url: str, payload: dict, headers: dict, timeout: int = 30) -> dict:
     cmd += ["-d", data, "-w", "\n%{http_code}"]
 
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 5)
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True,
+            encoding="utf-8", errors="replace",   # 显式 UTF-8：API 响应是 UTF-8，中文 Windows 默认 GBK 会崩
+            timeout=timeout + 5,
+        )
     except FileNotFoundError:
         # curl 缺失（个别精简 Windows 镜像 / 无 curl）：退回 urllib 标准库发同一请求。
         # 语义与 curl 路径一致：POST JSON、带鉴权头、超时、按 HTTP 状态判错、返回解析后 body。
