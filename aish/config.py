@@ -16,6 +16,12 @@ CONFIG_DIR = Path(os.environ.get("AISH_CONFIG_DIR", Path.home() / ".config" / "a
 CONFIG_FILE = CONFIG_DIR / "config.json"
 READONLY_FILE = CONFIG_DIR / "readonly_commands.json"
 FACTS_FILE = CONFIG_DIR / "facts.json"
+SETTINGS_FILE = CONFIG_DIR / "settings.json"
+BRAKES_LOG = CONFIG_DIR / "brakes.jsonl"
+SESSIONS_DIR = CONFIG_DIR / "sessions"
+HISTORY_DIR = CONFIG_DIR / "history"
+COMMAND_HISTORY_FILE = CONFIG_DIR / "command_history"   # aish REPL 命令历史（脱敏后落盘）
+CMD_INDEX_FILE = CONFIG_DIR / "cmd_index.json"          # $PATH 命令名索引缓存（指纹失效）
 
 
 @dataclass
@@ -73,13 +79,26 @@ def _cfg_to_store_dict(cfg: BackendConfig, persist_key: bool) -> dict:
 
 
 def _refill_from_env(cfg: BackendConfig) -> BackendConfig:
-    """env 引用的敏感/可变字段从环境变量实时回填（cc-switch 切换 base_url/端口后能跟上）。"""
+    """env / Claude Code settings 引用的敏感/可变字段实时回填。
+
+    env：从环境变量回填（cc-switch 切换 base_url/端口后能跟上）。
+    claude_code：key 存在 Claude Code 的 settings.json 里、不在 aish 配置里——每次从那边
+    实时回读（用户改 Claude Code 的 key/base_url/model，aish 跟上）。
+    """
     if cfg.source == "env":
         if cfg.provider == "anthropic":
             cfg.api_key = os.environ.get("ANTHROPIC_API_KEY", cfg.api_key)
             cfg.base_url = os.environ.get("ANTHROPIC_BASE_URL", cfg.base_url)
         elif cfg.provider == "openai_compat" and not cfg.api_key:
             cfg.api_key = os.environ.get("OPENAI_API_KEY", cfg.api_key)
+    elif cfg.source == "claude_code":
+        from . import discovery  # 延迟导入，避免 discovery→config 循环依赖
+        env = discovery._claude_env(Path.home())
+        cfg.api_key = discovery._claude_reusable_key(Path.home()) or cfg.api_key
+        if env.get("ANTHROPIC_BASE_URL"):
+            cfg.base_url = str(env["ANTHROPIC_BASE_URL"]).strip()
+        if env.get("ANTHROPIC_MODEL"):
+            cfg.model = str(env["ANTHROPIC_MODEL"]).strip()
     return cfg
 
 
@@ -314,3 +333,154 @@ def clear_facts() -> int:
     except OSError:
         pass
     return n
+
+
+# ---- 可调参数（agentic loop 刹车阈值等）----
+# 与白名单同一套三态：缺失→写默认自举（方便用户直接改）；损坏→回退默认+警告，
+# 绝不因配置坏而崩、也绝不退化成无上限。撞闸频率见 brakes.jsonl——
+# 撞闸率 >5% 说明阈值太紧或模型收尾欲太差，再调这里。
+_DEFAULT_SETTINGS = {
+    "max_look_rounds": 5,      # 单轮自动 LOOK（只读探查）上限
+    "max_total_actions": 10,   # 单轮自主动作总闸（LOOK + CMD + ASK 合计）
+    "auto_diagnose": True,     # 命令以错误码(≥2)退出时自动触发 AI 诊断，不等用户按 ?
+    "persist_history": True,   # 命令历史脱敏后落盘（跨会话 ↑/频次）；False=纯内存（原行为）
+    # ---- 记忆分层阈值（热窗口）。超出走 摘要/本地归档，不硬顶 256k ----
+    "mem_max_turns": 20,        # 热窗口轮数上限
+    "mem_max_total_chars": 16000,  # 热窗口总字符上限（≈4K tokens）
+    "mem_max_output_chars": 8000,  # 单条输出上限（超过 offload 完整版到本地）
+    "mem_full_turns": 4,        # 最近 N 轮给全量；更早的折叠成一行摘要（新近度分层）
+}
+
+
+def _merge_settings(data: dict) -> dict:
+    """把用户 settings 叠到默认上。按默认值的类型校验覆盖值：bool 只收 bool、
+    int 只收正 int（注意 bool 是 int 子类，须显式排除）；类型不符/越界的键忽略，
+    保留默认——绝不因一个键写错而拖垮整份配置。"""
+    out = dict(_DEFAULT_SETTINGS)
+    for k, v in data.items():
+        if k not in out:
+            continue                              # 未知键忽略（默认里也没有）
+        default = out[k]
+        if isinstance(default, bool):
+            if isinstance(v, bool):
+                out[k] = v
+        elif isinstance(default, int):
+            if isinstance(v, int) and not isinstance(v, bool) and v > 0:
+                out[k] = v
+    return out
+
+
+def load_settings() -> dict:
+    """加载可调参数（刹车阈值/记忆阈值等）。键缺失补默认值，坏值忽略回退默认。"""
+    if not SETTINGS_FILE.exists():
+        _write_default_settings()
+        return dict(_DEFAULT_SETTINGS)
+    try:
+        data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("settings 必须是 JSON 对象")
+        return _merge_settings(data)
+    except (json.JSONDecodeError, ValueError, OSError) as e:
+        print(f"⚠️  可调参数 {SETTINGS_FILE} 损坏（{e}），已回退内置默认。")
+        return dict(_DEFAULT_SETTINGS)
+
+
+def _write_default_settings() -> None:
+    """把内置默认参数写入文件（自举），失败静默（不阻断主流程）。"""
+    try:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        SETTINGS_FILE.write_text(
+            json.dumps(_DEFAULT_SETTINGS, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+
+
+# ---- 交互会话日志（无界会话的全量输出落盘；记忆里只留尾部）----
+# 设计（双轨捕获）：全量只落本地磁盘（0600，永不自动上传），记忆/LLM 默认只见到
+# 尾部环形缓冲；追问需要更多上下文时 AI 用 LOOK grep/tail 日志文件按需拉取。
+# 轮转保留最近 N 个，防无限堆积；单文件大小上限在 shell_backend 写入侧执行。
+_KEEP_SESSION_LOGS = 20
+
+
+def new_session_log(command: str) -> Optional[Path]:
+    """为无界交互会话创建全量日志文件（0600），返回路径；失败返回 None（静默降级）。
+
+    文件名带时间戳与命令梗概（ssh user@host → …-ssh-user-host.log），便于人查。
+    顺手轮转：按文件名（时间戳序）保留最近 _KEEP_SESSION_LOGS 个，更旧的删掉。
+    """
+    import re as _re
+    from datetime import datetime as _dt
+    try:
+        SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
+        slug = _re.sub(r"[^A-Za-z0-9_.+-]+", "-", command.strip())[:48].strip("-")
+        path = SESSIONS_DIR / f"{_dt.now():%Y%m%d-%H%M%S}-{slug or 'session'}.log"
+        path.touch(mode=0o600)
+        # 轮转：时间戳文件名天然按名字排序
+        logs = sorted(SESSIONS_DIR.glob("*.log"))
+        for old in logs[: max(0, len(logs) - _KEEP_SESSION_LOGS)]:
+            try:
+                old.unlink()
+            except OSError:
+                pass
+        return path
+    except OSError:
+        return None
+
+
+# ---- 对话历史归档（分层上下文的「冷层」：全量 JSONL 落本地，永不自动上传）----
+# 热窗口（记忆）只留最近几轮+摘要；完整对话逐轮追加到 history/*.jsonl。
+# 需要更早上下文时，AI 用 LOOK grep/tail 归档文件按需拉回——不占每次请求的 token。
+# 与会话日志同一哲学：0600、轮转保留最近 N 个、失败静默降级（绝不因归档崩主流程）。
+_KEEP_HISTORY_FILES = 30
+
+
+def new_history_file() -> Optional[Path]:
+    """为一次 REPL 会话创建历史归档文件（0600），返回路径；失败返回 None（静默降级）。
+
+    文件名即时间戳（history-YYYYMMDD-HHMMSS.jsonl），天然按名字排序，便于轮转。
+    """
+    from datetime import datetime as _dt
+    try:
+        HISTORY_DIR.mkdir(parents=True, exist_ok=True)
+        path = HISTORY_DIR / f"history-{_dt.now():%Y%m%d-%H%M%S}.jsonl"
+        path.touch(mode=0o600)
+        # 轮转：保留最近 N 个
+        files = sorted(HISTORY_DIR.glob("*.jsonl"))
+        for old in files[: max(0, len(files) - _KEEP_HISTORY_FILES)]:
+            try:
+                old.unlink()
+            except OSError:
+                pass
+        return path
+    except OSError:
+        return None
+
+
+def append_history(path: Optional[Path], record: dict) -> None:
+    """把一轮对话以一行 JSON 追加进归档文件。best-effort：任何失败都静默，
+    绝不让归档问题影响主流程。path 为 None（未启用归档）时直接返回。"""
+    if path is None:
+        return
+    try:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def latest_history_file(exclude: Optional[Path] = None) -> Optional[Path]:
+    """最近一份**非空**历史归档。exclude 传本会话刚建的空文件（跳过它）。
+
+    用于重启续上下文：新会话从上一份归档把尾巴预热回热窗口。
+    """
+    try:
+        for p in sorted(HISTORY_DIR.glob("*.jsonl"), reverse=True):
+            if exclude is not None and p == exclude:
+                continue
+            if p.stat().st_size > 0:
+                return p
+    except OSError:
+        pass
+    return None

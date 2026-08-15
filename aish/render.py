@@ -18,7 +18,8 @@ Console.pager（其内部用 pydoc.pager，尊重 $PAGER/less），不与输入�
 from __future__ import annotations
 
 import sys
-from typing import Dict, Optional
+from collections import deque
+from typing import Dict, List, Optional
 
 # 命令输出超过此行数即折叠为一行摘要（完整版进暂存，/o 随时回看）。
 COLLAPSE_THRESHOLD = 8
@@ -34,17 +35,40 @@ _LAST: Dict[str, Optional[str]] = {"command": None, "output": None}
 # （含用户自己敲的直通命令）——因为 ? 的语义是「解读刚才那条」，无论那条是谁发起的。
 _LAST_CMD: Dict[str, Optional[object]] = {"command": None, "code": None, "output": None}
 
+# 最近若干条被执行的命令（含直通与 AI 生成），供 ? 诊断看到「级联失败的命令链」：
+# 失败常是前几条埋的雷（cd 错目录→后续全炸），只看最后一条会误诊。
+_RECENT_CMDS: deque = deque(maxlen=5)
+
+# 最近一次 AI 的自然语言回答暂存（供 /copy 复制）。模块级单例同 _LAST。
+_LAST_ANSWER: List[str] = [""]
+
 
 def record_last_command(command: str, code: int, output: str) -> None:
     """登记最近一条被执行的命令（用户直通或 AI 生成），供裸 ? 解读/诊断。"""
     _LAST_CMD["command"] = command
     _LAST_CMD["code"] = code
     _LAST_CMD["output"] = output
+    _RECENT_CMDS.append({"command": command, "code": code, "output": output})
 
 
 def last_command() -> Dict[str, Optional[object]]:
     """取最近一条被执行的命令 {command, code, output}；没有则 command 为 None。"""
     return dict(_LAST_CMD)
+
+
+def recent_commands() -> List[Dict[str, Optional[object]]]:
+    """取最近若干条被执行的命令（旧→新）。供诊断看到级联失败的命令链。"""
+    return list(_RECENT_CMDS)
+
+
+def record_last_answer(text: str) -> None:
+    """登记最近一次 AI 的自然语言回答，供 /copy 复制。"""
+    _LAST_ANSWER[0] = text
+
+
+def last_answer() -> str:
+    """取最近一次 AI 的自然语言回答；没有则空串。"""
+    return _LAST_ANSWER[0]
 
 
 def _get_console():
@@ -72,12 +96,16 @@ def render_markdown(text: str) -> None:
     """
     if not text:
         return
+    record_last_answer(text)         # 暂存供 /copy 复制（无论 TTY 与否都记）
     if not _is_tty():
         print(text)
         return
     try:
         from rich.markdown import Markdown
-        _get_console().print(Markdown(text))
+        from rich.panel import Panel
+        _get_console().print(
+            Panel(Markdown(text), border_style="grey50", padding=(0, 1))
+        )
     except Exception:
         print(text)
 
@@ -87,6 +115,32 @@ def _first_line(text: str) -> str:
         if ln.strip():
             return ln.strip()
     return ""
+
+
+def copy_to_clipboard(text: str) -> bool:
+    """把文本复制进系统剪贴板。按平台探测可用工具，都没有返回 False（调用方提示）。
+
+    探测顺序：macOS pbcopy → Wayland wl-copy → X11 xclip → xsel。
+    任一可用即用它；都没有（无 GUI 的纯终端/服务器）返回 False。
+    """
+    import shutil
+    import subprocess
+    candidates = (
+        ["pbcopy"],                                  # macOS
+        ["wl-copy"],                                 # Wayland
+        ["xclip", "-selection", "clipboard"],        # X11
+        ["xsel", "--clipboard", "--input"],          # X11 备选
+    )
+    for argv in candidates:
+        if shutil.which(argv[0]):
+            try:
+                proc = subprocess.run(argv, input=text,
+                                      capture_output=True, text=True, timeout=5)
+                if proc.returncode == 0:
+                    return True
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+    return False
 
 
 def record_last(command: str, output: str) -> None:
@@ -123,7 +177,7 @@ def show_last_output() -> None:
     from .ui import C
     cmd, out = _LAST["command"], _LAST["output"]
     if not out:
-        print(f"{C.GRAY}（还没有可回看的输出——模型执行命令后会在这里留一份。）{C.RESET}")
+        print(f"{C.GRAY}还没有可回看的命令输出。执行命令后再试。{C.RESET}")
         return
     header = f"{C.BOLD}{cmd}{C.RESET}\n{'─' * max(10, min(60, len(cmd)))}\n"
     if not _is_tty():

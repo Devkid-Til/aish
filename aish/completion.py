@@ -16,9 +16,13 @@ input 模块的 prompt_toolkit 历史（InMemoryHistory），不再是 readline�
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import shutil
 from typing import Dict, List, Optional
+
+from .config import CMD_INDEX_FILE
 
 # shell 内建命令（不全在 $PATH，但应可补全）。与 router 的 _SHELL_BUILTINS 呼应，
 # 这里只列「用户会敲」的常见内建，保持补全候选干净。
@@ -62,6 +66,7 @@ class _Trie:
 
 
 _trie: Optional[_Trie] = None          # 命令名 Trie（懒构建 + 缓存）
+_trie_fp: Optional[str] = None         # 构建 Trie 时的 $PATH 指纹（变了就重建）
 _freq_cache: Optional[Dict[str, int]] = None   # 命令频次（懒统计 + 缓存）
 
 
@@ -108,12 +113,26 @@ def _sort_by_freq(names: List[str]) -> List[str]:
     return sorted(names, key=lambda n: (-freq.get(n, 0), n))
 
 
-def _build_trie() -> _Trie:
-    """扫 $PATH 可执行文件 + 内建命令，构建命令名 Trie。只构建一次（缓存）。"""
-    global _trie
-    if _trie is not None:
-        return _trie
-    t = _Trie()
+def _path_fingerprint() -> str:
+    """当前 $PATH 的指纹：目录集合 + 各目录 mtime。PATH 变了/装了新命令（目录
+    mtime 变）指纹就变——它就是「变化检测器」，不用另起线程轮询。hash 用 md5
+    （跨进程稳定；内置 hash() 每次进程随机盐，不能当持久指纹）。"""
+    h = hashlib.md5()
+    for d in sorted(os.environ.get("PATH", "").split(os.pathsep)):
+        if not d:
+            continue
+        h.update(d.encode("utf-8", "replace"))
+        try:
+            st = os.stat(d)
+            h.update(str(int(st.st_mtime_ns)).encode())
+        except OSError:
+            h.update(b"?")          # 目录消失也算一种状态
+    return h.hexdigest()
+
+
+def _scan_path_names() -> List[str]:
+    """扫 $PATH 拿可执行命令名列表（不含内建）。构建 Trie 的原始数据源。"""
+    names: List[str] = []
     seen = set()
     for d in os.environ.get("PATH", "").split(os.pathsep):
         if not d or not os.path.isdir(d):
@@ -125,12 +144,61 @@ def _build_trie() -> _Trie:
                 full = os.path.join(d, name)
                 if os.path.isfile(full) and os.access(full, os.X_OK):
                     seen.add(name)
-                    t.insert(name)
+                    names.append(name)
         except OSError:
             continue
+    return names
+
+
+def _load_cmd_index(fp: str) -> Optional[List[str]]:
+    """读命令名索引缓存；文件缺失/损坏/指纹不符 → None（回退真扫）。"""
+    try:
+        data = json.loads(CMD_INDEX_FILE.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict) or data.get("fp") != fp:
+        return None
+    names = data.get("names")
+    if isinstance(names, list) and all(isinstance(x, str) for x in names):
+        return names
+    return None
+
+
+def _save_cmd_index(fp: str, names: List[str]) -> None:
+    """把扫出的命令名列表落盘缓存（best-effort，失败静默——缓存只是提速，非正确性）。"""
+    try:
+        CMD_INDEX_FILE.parent.mkdir(parents=True, exist_ok=True)
+        CMD_INDEX_FILE.write_text(
+            json.dumps({"fp": fp, "names": names}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+
+
+def _build_trie() -> _Trie:
+    """构建命令名 Trie（$PATH 可执行文件 + 内建命令）。
+
+    每次调用先算 $PATH 指纹：没变就复用内存里的 _trie（每按键 O(1) 命中）；变了
+    （PATH 变/装新命令/首建）→ 先试磁盘缓存（指纹命中直接读列表，省 ~240ms 的
+    os.listdir 冷扫），失配才真扫 $PATH 并回写缓存。这样「刷新」由指纹变化触发，
+    不需要常驻后台线程——正是「每次变化时触发一次刷新」。
+    """
+    global _trie, _trie_fp
+    fp = _path_fingerprint()
+    if _trie is not None and _trie_fp == fp:
+        return _trie
+    names = _load_cmd_index(fp)
+    if names is None:
+        names = _scan_path_names()
+        _save_cmd_index(fp, names)
+    t = _Trie()
+    for n in names:
+        t.insert(n)
     for b in _BUILTINS:
         t.insert(b)
     _trie = t
+    _trie_fp = fp
     return t
 
 

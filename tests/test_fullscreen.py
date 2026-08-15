@@ -66,6 +66,32 @@ def test_python_bare_is_line_interactive(mods):
     assert ex.is_line_interactive_command("node app.js") is False
 
 
+def test_ssh_batch_vs_interactive(mods):
+    """ssh 双轴分类：stdin 转发（行式）与捕获策略（无界会话）是两件事。
+
+    批处理 ssh（ssh host 'cmd'）也要转发 stdin（密码/host-key 提示从 /dev/tty 读，
+    不转发会永久挂起），但它有终点、输出有限 → 非无界会话，走全量捕获。
+    裸 ssh host（登录 shell）才是无界会话 → 尾部环形缓冲 + 全量日志。
+    """
+    ex, _ = mods
+    # 行式（stdin 转发）：裸登录与批处理都算
+    assert ex.is_line_interactive_command("ssh user@host") is True
+    assert ex.is_line_interactive_command("ssh host ls") is True
+    assert ex.is_line_interactive_command("ssh -p 2222 user@host uptime") is True
+    # 无界会话判定：裸登录 True，批处理 False
+    assert ex.is_unbounded_session_command("ssh user@host") is True
+    assert ex.is_unbounded_session_command("ssh -p 2222 user@host") is True
+    assert ex.is_unbounded_session_command("ssh -i ~/.ssh/id_ed25519 -p 22 host") is True
+    assert ex.is_unbounded_session_command("ssh -tt host") is True          # 连体旗标
+    assert ex.is_unbounded_session_command("ssh host ls") is False
+    assert ex.is_unbounded_session_command("ssh host 'ls -la'") is False
+    assert ex.is_unbounded_session_command("ssh -p 2222 user@host uptime") is False
+    assert ex.is_unbounded_session_command("ssh -- host cmd") is False
+    # 其它行式交互不受影响（都是无界会话）
+    assert ex.is_unbounded_session_command("telnet host 23") is True
+    assert ex.is_unbounded_session_command("sftp host") is True
+
+
 def test_normal_commands_not_fullscreen(mods):
     ex, _ = mods
     for cmd in ("ls", "git status", "pwd", "cat file", "grep x y", "echo hi"):
@@ -93,25 +119,55 @@ def test_run_captured_fullscreen_via_persistent_shell(mods):
 
 
 def test_run_captured_line_interactive_not_fullscreen(mods):
-    """行式交互（ssh）走常驻 shell：interactive_stdin 转发 + capture=False，
-    但 fullscreen=False（不进 pyte 内存屏）——区别于 vim 的全屏通路。"""
+    """无界会话（裸 ssh）走常驻 shell：stdin 转发 + 尾部捕获 + 全量日志，不进内存屏。
+
+    双轨捕获：capture=True（尾部环形缓冲进记忆）+ tail_capture=True +
+    log_file=<会话日志>（全量落盘）；fullscreen=False（行式不进 pyte 内存屏）。
+    """
     ex, _ = mods
     seen = {}
     import aish.shell_backend as sb
     orig = sb.run_persistent
     def fake(command, capture=True, interactive_stdin=False, echo=True,
-             fullscreen=True, **kw):
+             fullscreen=True, tail_capture=False, log_file=None, **kw):
         seen.update(command=command, capture=capture,
-                    interactive_stdin=interactive_stdin, fullscreen=fullscreen)
+                    interactive_stdin=interactive_stdin, fullscreen=fullscreen,
+                    tail_capture=tail_capture, log_file=log_file)
         return 0, ""
     sb.run_persistent = fake
     try:
         code, out = ex.run_captured("ssh user@host")
     finally:
         sb.run_persistent = orig
-    assert seen == {"command": "ssh user@host", "capture": False,
-                    "interactive_stdin": True, "fullscreen": False}
-    assert code == 0 and out == ""
+    assert seen["command"] == "ssh user@host"
+    assert seen["interactive_stdin"] is True and seen["fullscreen"] is False
+    assert seen["capture"] is True and seen["tail_capture"] is True
+    assert seen["log_file"] is not None          # 无界会话：全量日志落盘
+    assert code == 0
+    # new_session_log 已 touch 出文件 → out 附「尾部 + 日志路径」指针（诊断/记忆可见）
+    assert "交互会话" in out and "全量日志" in out
+
+
+def test_run_captured_batch_ssh_full_capture(mods):
+    """批处理 ssh（ssh host 'cmd'）：stdin 转发（密码提示要按键）+ 全量捕获，
+    不开尾部/日志（输出有界，天然适合全量进记忆）。"""
+    ex, _ = mods
+    seen = {}
+    import aish.shell_backend as sb
+    orig = sb.run_persistent
+    def fake(command, capture=True, interactive_stdin=False, echo=True,
+             fullscreen=True, tail_capture=False, log_file=None, **kw):
+        seen.update(capture=capture, interactive_stdin=interactive_stdin,
+                    fullscreen=fullscreen, tail_capture=tail_capture, log_file=log_file)
+        return 0, "remote output"
+    sb.run_persistent = fake
+    try:
+        code, out = ex.run_captured("ssh host 'ls -la'")
+    finally:
+        sb.run_persistent = orig
+    assert seen == {"capture": True, "interactive_stdin": True,
+                    "fullscreen": False, "tail_capture": False, "log_file": None}
+    assert out == "remote output"               # 全量进返回（进记忆/? 诊断）
 
 
 def test_run_captured_normal_captures_no_stdin(mods):

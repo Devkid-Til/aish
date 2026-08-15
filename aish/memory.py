@@ -165,12 +165,20 @@ class Memory:
     def __init__(self,
                  max_turns: int = MAX_TURNS,
                  max_total_chars: int = MAX_TOTAL_CHARS,
-                 max_output_chars: int = MAX_OUTPUT_CHARS):
+                 max_output_chars: int = MAX_OUTPUT_CHARS,
+                 full_turns: int = 4,
+                 archive_path=None):
         self.turns: List[Turn] = []
         self.summaries: List[str] = []   # 高价值轮滚动淘汰后的一行摘要（指代余迹）
         self.max_turns = max_turns
         self.max_total_chars = max_total_chars
         self.max_output_chars = max_output_chars
+        # 新近度分层：最近 full_turns 轮给全量；更早的（即便还没被滚动淘汰）在
+        # to_messages 里折叠成一行摘要——防旧历史淹没当前输入、诱导 AI 主动回顾。
+        self.full_turns = full_turns
+        # 冷层归档：完整对话逐轮 JSONL 落本地（永不自动上传）。热窗口滚动淘汰的轮，
+        # 在这里仍有全量可查；AI 需要更早上下文时用 LOOK grep/tail 该文件按需拉回。
+        self.archive_path = archive_path
 
     # ---- 写入 ----
 
@@ -199,9 +207,72 @@ class Memory:
             turn.output = compress_output(turn.full_output) or turn.full_output
 
     def add(self, turn: Turn) -> None:
-        """新增一整轮，然后做阈值收缩（整轮滚动 + 程序性降级）。"""
+        """新增一整轮：先归档全量到本地冷层，再做热窗口阈值收缩（整轮滚动+降级）。
+
+        归档在收缩之前——被热窗口淘汰的轮，在归档里仍留有完整一份，不丢信息。
+        """
+        self._archive(turn)
         self.turns.append(turn)
         self._shrink_to_fit()
+
+    def warm_from_archive(self, path, limit: Optional[int] = None) -> int:
+        """从一份历史归档把「上一份会话的尾巴」预热进来（重启续上下文）。返回加载条数。
+
+        关键设计：跨会话的轮**本质是「早前」，进摘要区（一行梗概），不当全量最近轮**。
+        否则上次会话的 ssh 失败/长输出会以全量细节紧邻当前输入，诱导 AI 把旧话题当
+        正在进行的事主动复述（nihao 惨案）。梗概里有「执行过什么+结果头一行」，足够
+        支撑「那个/刚才」追问的指代；要细节 AI 用 LOOK grep 归档拉全量（分层召回）。
+        归档损坏/缺字段的行跳过，绝不让一份脏归档阻碍启动。
+        """
+        import json
+        from pathlib import Path
+        try:
+            lines = Path(path).read_text(encoding="utf-8").splitlines()
+        except (OSError, TypeError):
+            return 0
+        records = []
+        for ln in lines:
+            ln = ln.strip()
+            if not ln:
+                continue
+            try:
+                rec = json.loads(ln)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(rec, dict) and (rec.get("user") or rec.get("ai")):
+                records.append(rec)
+        for rec in records[-(limit or self.max_turns):]:
+            turn = Turn(user_text=rec.get("user", ""),
+                        ai_response=rec.get("ai", ""),
+                        kind=rec.get("kind", "answer"))
+            if rec.get("command"):
+                turn.command = rec["command"]
+                turn.exit_code = rec.get("exit_code")
+                turn.output = rec.get("output", "")    # to_summary 只取首行做梗概
+            turn.timestamp = rec.get("ts", turn.timestamp)
+            # 进摘要区（一行），不进全量 turns
+            self.summaries.append(turn.to_summary())
+        return len(records[-(limit or self.max_turns):])
+
+    def _archive(self, turn: Turn) -> None:
+        """把一整轮（问/答/命令/输出全量）追加进本地归档。仅在有 archive_path 时启用。"""
+        if not self.archive_path:
+            return
+        from .config import append_history
+        record = {
+            "ts": turn.timestamp or datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "kind": turn.kind,
+            "user": turn.user_text,
+            "ai": turn.ai_response,
+        }
+        if turn.command:
+            record["command"] = turn.command
+            record["exit_code"] = turn.exit_code
+            # 归档存全量（full_output），不是发给 LLM 的截断版
+            record["output"] = turn.full_output or turn.output
+        if turn.looks:
+            record["looks"] = list(turn.looks)
+        append_history(self.archive_path, record)
 
     # ---- 收缩：先降字符（程序性降级），再控轮数 ----
 
@@ -250,21 +321,30 @@ class Memory:
     def to_messages(self) -> List[dict]:
         """把历史摊平成 messages 数组（不含当前轮输入——由调用方追加）。
 
-        每轮映射为：
+        新近度分层：最近 full_turns 轮给全量（保多步任务线索）；更早的轮折叠成一行
+        摘要，与滚动淘汰留下的 summaries 一起作为「早前摘要」放最前——让旧历史只留
+        指代余迹，不整段占上下文、不诱导 AI 主动回顾。每轮全量映射为：
           user:      用户输入
           assistant: AI 回应（命令或回答）
           （操作轮追加）user: [执行结果] 命令 X，退出码 N，输出…
         执行结果以 user 角色喂回（标准的 tool-result 回喂），让 AI 看到现实反馈。
         """
         msgs: List[dict] = []
-        # 滚动淘汰的高价值轮摘要：作为一条 user 背景消息放最前（指代余迹），
-        # 让 AI 在整轮被弹后仍知道「早前发生过 X」。只在有内容时注入，且与
-        # 后续首条 user 相邻会被 _merge_adjacent_same_role 合并，不破坏角色交替。
-        if self.summaries:
+        # 新近度切分：前段（较早）折叠成摘要，后段（最近 full_turns 轮）给全量。
+        n_full = max(1, self.full_turns)
+        cutoff = max(0, len(self.turns) - n_full)
+        old_turns, recent_turns = self.turns[:cutoff], self.turns[cutoff:]
+
+        # 早前摘要 = 滚动淘汰的高价值轮摘要 + 本轮仍在但已折叠的较早轮摘要。
+        # 作为一条 user 背景消息放最前（指代余迹），让 AI 知道「更早前发生过 X」。
+        # 只在有内容时注入；与后续首条 user 相邻会被 _merge_adjacent_same_role 合并。
+        background = list(self.summaries) + [t.to_summary() for t in old_turns]
+        if background:
             msgs.append({"role": "user", "content":
-                         "【早前摘要】会话较久，这些关键事发生在更早前：\n"
-                         + "\n".join(self.summaries)})
-        for t in self.turns:
+                         "【早前摘要】这些发生在更早前（细节可按需查本地归档）：\n"
+                         + "\n".join(background)})
+
+        for t in recent_turns:
             # 时间维度：每轮标注发生时刻，让 AI 对「刚才/之前/那次」等时间指代有据可依。
             # 空间维度（当时所在目录）由 system prompt 的「当前目录」+ 执行结果的 cwd 提供。
             if t.user_text:

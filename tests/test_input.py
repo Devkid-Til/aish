@@ -11,6 +11,7 @@ import pytest
 import aish.input as inp
 import aish.completion as comp
 from prompt_toolkit.document import Document
+from prompt_toolkit.history import InMemoryHistory
 
 
 def _comps(text: str):
@@ -146,10 +147,10 @@ def test_history_strings_returns_list():
 
 def test_remove_last_history_pops_exit(monkeypatch):
     """exit/quit 刚记进历史后被摘掉；末条非 exit 时不误删真实命令。"""
-    h = inp._history
-    saved = list(getattr(h, "_loaded_strings", [])), list(getattr(h, "_storage", []))
+    monkeypatch.setattr(inp, "load_settings", lambda: {"persist_history": False})
+    inp._history = None
     try:
-        h._loaded_strings.clear(); h._storage.clear()
+        h = inp._get_history()          # InMemoryHistory
         h.append_string("ls"); h.append_string("git status"); h.append_string("exit")
         assert "exit" in inp.history_strings()
         inp.remove_last_history()
@@ -162,8 +163,66 @@ def test_remove_last_history_pops_exit(monkeypatch):
         inp.remove_last_history()
         assert inp.history_strings() == ["ls", "git status"]
     finally:
-        # 还原，不污染其它测试（共享的模块级历史）
-        h._loaded_strings[:] = saved[0]; h._storage[:] = saved[1]
+        inp._history = None
+
+
+# ---- 历史落盘 + 脱敏门禁（persist_history）----
+
+def test_get_history_persist_false_is_inmemory(monkeypatch):
+    """persist_history=False → 纯内存历史（原行为，零落盘）。"""
+    monkeypatch.setattr(inp, "load_settings", lambda: {"persist_history": False})
+    inp._history = None
+    try:
+        assert isinstance(inp._get_history(), InMemoryHistory)
+    finally:
+        inp._history = None
+
+
+def test_redacting_history_disk_redacted_memory_raw(monkeypatch, tmp_path):
+    """persist_history=True：内存留原文，写盘那一刻过 redact 门禁（密钥变占位符）。"""
+    monkeypatch.setattr(inp, "load_settings", lambda: {"persist_history": True})
+    monkeypatch.setattr(inp, "COMMAND_HISTORY_FILE", tmp_path / "cmd_hist")
+    inp._history = None
+    try:
+        tok = "ghp_1234567890abcdefghijklmnopqrstuvwxyz"
+        raw = f"git push https://{tok}@github.com/o/r.git"
+        inp._get_history().append_string(raw)
+        # 内存：原文（同会话 ↑ 翻得出完整命令）
+        assert raw in inp.history_strings()
+        # 盘上：脱敏（无 tok，有占位符）
+        disk = (tmp_path / "cmd_hist").read_text(encoding="utf-8")
+        assert tok not in disk
+        assert "[GH_TOKEN]" in disk
+    finally:
+        inp._history = None
+
+
+def test_redacting_history_skips_exit_quit_on_disk(monkeypatch, tmp_path):
+    """exit/quit 控制词不落盘（也不进内存——由 remove_last_history 摘）。"""
+    monkeypatch.setattr(inp, "load_settings", lambda: {"persist_history": True})
+    monkeypatch.setattr(inp, "COMMAND_HISTORY_FILE", tmp_path / "cmd_hist")
+    inp._history = None
+    try:
+        h = inp._get_history()
+        h.append_string("exit")
+        h.append_string("quit")
+        h.append_string("ls")
+        disk = (tmp_path / "cmd_hist").read_text(encoding="utf-8")
+        assert "exit" not in disk and "quit" not in disk
+        assert "ls" in disk
+    finally:
+        inp._history = None
+
+
+def test_redacting_history_reload_reads_redacted(monkeypatch, tmp_path):
+    """跨会话重读（新实例 load_history_strings）拿到的是脱敏版——秘密已从盘上消失。"""
+    monkeypatch.setattr(inp, "COMMAND_HISTORY_FILE", tmp_path / "cmd_hist")
+    h = inp._RedactingFileHistory(str(tmp_path / "cmd_hist"))
+    h.append_string("AWS_SECRET_ACCESS_KEY=supersecret123")
+    h2 = inp._RedactingFileHistory(str(tmp_path / "cmd_hist"))
+    loaded = list(h2.load_history_strings())   # 新→旧
+    assert any("supersecret123" not in s and "AWS_SECRET_ACCESS_KEY=[REDACTED]" in s
+               for s in loaded)
 
 
 def test_graceful_exit_closes_backend_and_prints(monkeypatch, capsys):

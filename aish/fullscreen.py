@@ -108,6 +108,26 @@ class FullscreenOverlay:
         self._stream = None
         self._painted = []
 
+    def resize(self, rows: int, cols: int) -> None:
+        """窗口尺寸变化时，把内存屏与渲染基准调整到新尺寸（pyte 保留已有内容）。
+
+        由 shell_backend 在读循环里轮询真终端尺寸变化时调用（刻意不用 SIGWINCH
+        handler——避免与 prompt_toolkit 的 handler 互相覆盖）。内存屏尺寸必须与 pty
+        新尺寸一致，否则全屏程序（vim/top 收到内核转来的 SIGWINCH 后）重排的字节
+        会在旧网格里错位。尺寸变了就重置已绘缓存，强制下次整屏重绘。
+        """
+        if rows == self._rows and cols == self._cols:
+            return
+        self._rows = rows
+        self._cols = cols
+        if self._screen is not None:
+            try:
+                self._screen.resize(lines=rows, columns=cols)
+            except Exception:
+                pass
+        # 尺寸变了，逐行内容对不齐，重置已绘缓存强制下次全量重绘
+        self._painted = [""] * rows
+
     # ---- 喂字节 + 渲染 ----
 
     def feed(self, data: bytes) -> None:
@@ -167,7 +187,10 @@ class FullscreenOverlay:
             if ch is None:
                 data, sig = " ", ("", "", False, False, False, False, False, False)
             else:
-                data = ch.data or " "
+                # 宽字符（中文等占 2 列）在 pyte 里是「主格 + 后一格空 stub（data=""）」。
+                # stub 必须补成空串（不写任何字节）——宽字符本身已占满 2 列；若像空格
+                # 那样补 " "，每多一个中文就把后续内容整体右移一列，光标与实际显示错位。
+                data = ch.data
                 sig = (ch.fg, ch.bg, ch.bold, ch.italics, ch.underscore,
                        ch.strikethrough, ch.reverse, ch.blink)
             if sig != prev_sig:
@@ -175,7 +198,10 @@ class FullscreenOverlay:
                         (ch is not None and self._is_default(ch)):
                     parts.append("\x1b[0m")     # 默认属性段：复位即可
                 else:
-                    parts.append(self._sgr_for(ch))
+                    # 非默认属性段：先 \x1b[0m 全复位再设新属性。否则上一段的
+                    # reverse/bold 等属性会漏到下一段——vim 的状态行是反向/粗体，紧邻的
+                    # 正文若只发 \x1b[31m（设前景色）不清 reverse，整屏会被「选中式」高亮。
+                    parts.append("\x1b[0m" + self._sgr_for(ch))
                 prev_sig = sig
             parts.append(data)
         return "".join(parts)

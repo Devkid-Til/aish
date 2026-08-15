@@ -27,9 +27,9 @@ class Route(Enum):
 
 
 # 常见 shell 内建/符号开头，基本可断定是命令。
-# 注意：不含裸 "/"——它会把 /status、/foo 这类「aish 元命令形状」误判成绝对路径
-# 直通执行（brew install /status 之荒谬）。真实绝对路径 /usr/bin/ls 由规则 0 的
-# shutil.which 独立直通（见 classify），不依赖此前缀。保留 "./"（相对路径）与 "~"。
+# 注意：不含裸 "/"——绝对路径由 classify 里专门的 first_token.startswith("/") 分支
+# 直通（存在与否都算），无需进此前缀表；元命令 /config /status 已在 meta 层按有限
+# 白名单拦下。保留 "./"（相对路径）与 "~"。
 _COMMAND_PREFIXES = (
     "cd ", "ls", "pwd", "echo ", "cat ", "grep ", "find ", "rm ", "cp ",
     "mv ", "mkdir ", "touch ", "chmod ", "chown ", "sudo ", "git ", "npm ",
@@ -77,16 +77,21 @@ def _has_non_ascii(text: str) -> bool:
 #
 # 判定要**保守**：只在「明确指向 aish 自身」时命中，绝不误伤正常命令与操作提问。
 # 两类命中：
-#   1. 直呼其名：句里出现 aish（你能…吗 / aish 怎么用 / 什么是 aish）。
+#   1. 直呼其名：aish 作主语（句首）或显式「什么是/啥是 aish」提问。
 #      注意 aish 恰是本机可执行文件——这条必须排在「首词是命令直通」之前，
 #      否则「aish 能干嘛」会被当命令执行掉。
+#      但**绝不能**全句搜 \baish\b：aish 常是别的命令的参数（cd aish、
+#      ls aish-x、echo aish、grep aish），全句搜会把它们误判成自我介绍。
 #   2. 「你…」元问句：以「你」为主语、问**能力/身份/用法**——
 #      「你会/能 + 什么/哪些/啥」（你会什么、你能做哪些）、「你是谁/你是什么」、
 #      「怎么 + 使用/用 + 你」。aish 是本工具的第一人称，用户对它说话。
 # 不命中（仍走正常路由）：「你会 + 具体动词短语」是真实求助（你会帮我写代码吗 →
 # NATURAL 交给 AI 做），不是问能力；「怎么压缩文件」「git 怎么用」含具体宾语，
 # 同样 NATURAL。宁可漏判成 NATURAL，不误伤真实意图。
-_ABOUT_NAME_RE = re.compile(r"\baish\b", re.IGNORECASE)
+_ABOUT_NAME_RE = re.compile(
+    r"(?:^\s*aish\b|(?:什么|啥)\s*(?:是|叫)\s*aish\b)",
+    re.IGNORECASE,
+)
 # 「你 + (会/能/可以) + 可选单动词(做/干) + 什么/哪些/啥」→ 问能力。
 # 「做/干」只允许单个，否则「你能帮我做什么」这类真实求助（带宾语）会被误吞——
 # 后面跟「我」的排除掉（帮我/给我），那才是请求协助而非问能力。
@@ -152,13 +157,18 @@ def classify(text: str) -> Route:
         if not _is_question_about(rest):
             return Route.COMMAND
     elif first_token.startswith("/"):
-        # 绝对路径：仅当首 token 真实存在（是个可执行/文件路径）才算命令直通。
-        # 不能凭「以 / 开头」就直通——/status、/foo 这类 aish 元命令形状会被误判成
-        # 路径执行（brew install /status 之荒谬）。用 os.path.exists 而非 which：
-        # which 对含斜杠路径要求可执行且受沙箱限制，真路径也查不到。
-        if os.path.exists(first_token) and not _is_question_about(rest):
+        # 绝对路径分两类，别把「元命令意图」当路径直通给 shell 烧 127：
+        #   · 多段路径（/a/b，含后续 /）或真实存在的单段路径（/tmp /etc）→ 直通 shell
+        #     （存在就执行，不存在由 shell 报 no such file / is a directory）。
+        #   · 单段 /word 且**不存在**（如 /usage）→ 既非已知元命令（meta 层已按有限
+        #     白名单拦下），也非真实路径，是「想敲 /xxx 元命令但敲错了」→ 与 ll 这类
+        #     未知词一致，落 UNDEFINED 带证据交 LLM 兜底，而不是 shell 报 127。
+        if _is_question_about(rest):
+            pass                          # 提问（/foo 怎么用）→ 落后面：含中文 NATURAL
+        elif "/" in first_token[1:] or os.path.exists(first_token):
             return Route.COMMAND
-        # 不存在的 /xxx（元命令/未知）：不直通，落到后面（最终 UNKNOWN 交上层处理）
+        else:
+            return Route.UNDEFINED
     elif stripped.startswith(_COMMAND_PREFIXES):
         return Route.COMMAND                        # 内建/路径/符号开头
 

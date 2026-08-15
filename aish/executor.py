@@ -325,12 +325,16 @@ def is_fullscreen_command(command: str) -> bool:
 
 
 def is_line_interactive_command(command: str) -> bool:
-    """判断命令是否是行式交互（ssh/telnet/REPL…），需转发 stdin 但不进内存屏。
+    """判断命令是否需要**行式 stdin 转发**（ssh/telnet/REPL…），但不进内存屏。
 
     与 is_fullscreen_command 互补：全屏重绘整个屏幕（进 pyte 内存屏），
     行式只是逐行读写（直接回显 + stdin 转发）。命中 → interactive_stdin=True、
-    capture=False（行式会话的输出不适合折叠捕获）、不进 alt-screen。
-    剥掉包装器取真实命令；python/node 仅无参时是交互 REPL。
+    不进 alt-screen。剥掉包装器取真实命令；python/node 仅无参时是交互 REPL。
+
+    注意这里**只判「要不要转发按键」**，不判捕获策略——批处理 ssh
+    （`ssh host 'cmd'`）也算行式（密码/host-key 提示需要按键能进 pty，
+    ssh 从 /dev/tty 读密码，stdin 不转发会永久挂起）。捕获策略看
+    is_unbounded_session_command。
     """
     tokens = _unwrap(command.strip().split())
     if not tokens:
@@ -339,6 +343,58 @@ def is_line_interactive_command(command: str) -> bool:
     if first in ("python", "python3", "node", "irb", "lua"):
         return len(tokens) == 1                 # 仅无参才是交互 REPL
     return first in _LINE_INTERACTIVE_COMMANDS
+
+
+def is_unbounded_session_command(command: str) -> bool:
+    """判断命令是否是「无自然终点的真交互会话」（裸 ssh 登录、telnet、REPL…）。
+
+    与 is_line_interactive_command 的差别就在 ssh：`ssh host 'cmd'` 是**批处理**
+    （有终点、输出有限、从不进交互）→ False，走正常全量捕获；裸 `ssh host`
+    （登录 shell）→ True，走「尾部环形缓冲进记忆 + 全量会话日志落盘」双轨。
+    不分这两者会让 ? 诊断对批处理 ssh 的快速失败（Could not resolve /
+    Permission denied）完全失明（真机惨案）。
+    """
+    tokens = _unwrap(command.strip().split())
+    if not tokens:
+        return False
+    first = tokens[0]
+    if first in ("python", "python3", "node", "irb", "lua"):
+        return len(tokens) == 1                 # 仅无参 REPL 才是无界会话
+    if first == "ssh":
+        return not _ssh_has_remote_command(tokens)
+    return first in _LINE_INTERACTIVE_COMMANDS
+
+
+# ssh 的「值旗标」（后跟一个独立参数的选项）——解析「host 之后还有没有远程命令」
+# 时要连值一起跳过。连体形式（-p2222）不在此列：直接整词跳过即可。
+_SSH_VALUE_FLAGS = {"-B", "-b", "-c", "-D", "-E", "-F", "-I", "-i", "-J",
+                    "-L", "-l", "-m", "-O", "-o", "-p", "-Q", "-R", "-S",
+                    "-W", "-w"}
+
+
+def _ssh_has_remote_command(tokens: list) -> bool:
+    """ssh 参数里「host 之后还有非旗标词」→ 批处理（ssh host 'cmd'），非无界会话。
+
+    跳过旗标（值旗标连值一起跳），第一个非旗标词是 host；其后还有词即远程命令。
+    保守：认不出（没有 host / 全是旗标）→ False（按无界会话处理，是安全侧——
+    顶多全量日志多记一点，反过来才会让批处理丢捕获）。
+    """
+    args = tokens[1:]
+    i = 0
+    host_seen = False
+    while i < len(args):
+        t = args[i]
+        if t == "--":
+            i += 1
+            continue
+        if t.startswith("-") and not host_seen:
+            i += 2 if t in _SSH_VALUE_FLAGS else 1
+            continue
+        if host_seen:
+            return True                          # host 之后还有词 → 远程命令
+        host_seen = True
+        i += 1
+    return False
 
 
 # 会触发「交互式密码提示」的命令：首词是 sudo/su/doas，或经这些包装器套了别的命令。
@@ -376,10 +432,12 @@ def run_captured(command: str, display=None, use_tty: bool = True) -> Tuple[int,
     """
     if use_tty:
         # 优先：常驻真 shell 后端（OSC 133 分帧）。交互命令分三类，各走各的通路：
-        #   真·全屏（vim/top）：进 pyte alt-screen 内存屏渲染（fullscreen=True）。
+        #   真·全屏（vim/top）：进 pyte alt-screen 内存屏渲染（fullscreen=True），不捕获。
         #   行式交互（ssh/telnet/REPL）：interactive_stdin 转发按键 + 直接回显，
         #       但 fullscreen=False 不进内存屏——行式输出在字符网格里错位会卡死
-        #       （macOS 上 ssh 连上后输不进即被误当全屏）。
+        #       （macOS 上 ssh 连上后输不进即被误当全屏）。捕获再分两种：
+        #       批处理 ssh（有终点）→ 全量捕获；无界会话（裸 ssh 登录）→
+        #       尾部环形缓冲进记忆 + 全量会话日志落盘（双轨，见 shell_backend）。
         #   密码提示（sudo/su/doas）：行式交互 + mask_output 遮罩（密码不留痕）。
         # display 非空 → echo=False 走 display 折叠（AI 探查）。
         import os as _os
@@ -388,18 +446,32 @@ def run_captured(command: str, display=None, use_tty: bool = True) -> Tuple[int,
                 from .shell_backend import run_persistent
                 fullscreen = is_fullscreen_command(command)
                 line_interactive = is_line_interactive_command(command)
+                unbounded = is_unbounded_session_command(command)
                 password = needs_password_prompt(command) and not (fullscreen or line_interactive)
                 interactive = fullscreen or line_interactive or password
+                log_path = None
+                if unbounded:
+                    from .config import new_session_log
+                    log_path = new_session_log(command)     # 全量落盘（0600），失败静默
                 code, out = run_persistent(
                     command,
-                    capture=not (fullscreen or line_interactive),
+                    capture=not fullscreen,     # 全屏的 alt-screen 涂鸦无捕获价值；其余都捕获
                     interactive_stdin=interactive,
                     echo=(display is None),
                     mask_output=password,
                     fullscreen=fullscreen,        # 只有真·全屏才进 pyte 内存屏
+                    tail_capture=unbounded,       # 无界会话：记忆只留尾部，全量在日志文件
+                    log_file=log_path,
                 )
                 if display is not None and out:
                     display(out)
+                # 无界会话：输出里附上「这是尾部 + 全量日志路径」——? 诊断与记忆据此
+                # 知道数据边界（尾部不够可 LOOK grep/tail 日志文件），不再失明。
+                # 后端回落（log 没写出来）时不附注，防指向不存在的文件。
+                if unbounded and log_path is not None and _os.path.exists(log_path):
+                    pointer = (f"\n[交互会话] 以上为输出尾部；全量日志：{log_path}"
+                               f"（需要更多上下文可 grep/tail 该文件）")
+                    out = (out + pointer) if out.strip() else pointer.lstrip("\n")
                 return code, out
             except Exception:
                 pass                            # 后端异常 → 回落独立 pty

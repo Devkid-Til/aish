@@ -195,16 +195,20 @@ def test_real_absolute_path_is_command():
     assert classify("/etc/hosts extra") == Route.COMMAND
 
 
-def test_meta_command_shape_not_command():
-    # /status、/foo 这类「aish 元命令形状」（不存在的 /xxx）→ 不再误判 COMMAND
-    assert classify("/status") != Route.COMMAND
-    assert classify("/foo") != Route.COMMAND
-    assert classify("/nonexistent-xyz-123") != Route.COMMAND
+def test_absolute_path_routing():
+    # 多段路径（含后续 /）→ 直通 shell（存在与否都算，shell 报 no such file / is a directory）
+    assert classify("/etc/hosts") == Route.COMMAND
+    assert classify("/path/to/nonexistent-xyz-123.sh") == Route.COMMAND
+    # 单段 /word 且真实存在 → 执行该路径（/tmp 一定存在）
+    assert classify("/tmp") == Route.COMMAND
+    # 单段 /word 且不存在 → 元命令意图，与 ll 这类未知词一致落 UNDEFINED 交 LLM 兜底
+    assert classify("/usage") == Route.UNDEFINED
+    assert classify("/nonexistent-xyz-123") == Route.UNDEFINED
 
 
-def test_nonexistent_absolute_path_not_command():
-    # 不存在的绝对路径也不直通（已知代价：落 UNKNOWN 交上层）
-    assert classify("/path/to/nonexistent-xyz-123.sh") != Route.COMMAND
+def test_slash_word_question_is_natural():
+    # /word 后面是疑问 → 用户在「问」它，不是执行它，落 NATURAL 交 AI
+    assert classify("/usage 怎么用") == Route.NATURAL
 
 
 # ---- 问 aish 自身 → ABOUT（能力/是什么/怎么用，走自我介绍不翻成命令）----
@@ -233,3 +237,13 @@ def test_aish_executable_still_about_when_asked(monkeypatch):
     # 这里即便 which 能找到 aish，问句也不该被直通成「执行 aish」。
     assert classify("aish 能干嘛") == Route.ABOUT
     assert classify("什么是 aish") == Route.ABOUT
+
+
+def test_aish_as_command_argument_is_not_about():
+    # aish 是别的命令的参数/操作数时，是正常命令直通，不是「问 aish 自身」。
+    # 回归：早期 \baish\b 全句搜，把 echo aish / cd aish / ls aish-x 全误判成自我介绍。
+    assert classify("echo aish") == Route.COMMAND
+    assert classify("echo aish-smoke-12345") == Route.COMMAND
+    assert classify("cd aish") == Route.COMMAND
+    assert classify("ls aish-x") == Route.COMMAND
+    assert classify("grep aish config") == Route.COMMAND

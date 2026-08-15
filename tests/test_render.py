@@ -92,7 +92,7 @@ def test_show_last_output_empty(monkeypatch, capsys):
     _tty(monkeypatch, True)
     R.record_last("", "")          # 清空暂存
     R.show_last_output()
-    assert "还没有可回看的输出" in capsys.readouterr().out
+    assert "还没有可回看的命令输出" in capsys.readouterr().out
 
 
 def test_output_non_tty_passthrough(monkeypatch, capsys):

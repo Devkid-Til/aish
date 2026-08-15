@@ -42,6 +42,9 @@ IN_PROMPT = "prompt"     # A→B：shell 自己的提示符段——不回显不
 IN_CMD = "cmd"           # B→C：命令回显/行编辑控制序列——回显但不进干净输出
 IN_OUTPUT = "output"     # C→D：干净输出——回显 + 捕获
 
+# 窗口尺寸变化信号（仅 POSIX；Windows 无此信号）。命令运行期间用它即时同步 pty 尺寸。
+_SIGWINCH = getattr(_signal, "SIGWINCH", None)
+
 
 def _real_tty_size() -> Tuple[int, int]:
     """读真终端 (rows, cols)。非 TTY 时给一个合理兜底（80×24），绝不返回 0×0。
@@ -70,6 +73,22 @@ def _set_winsize(fd: int, rows: int, cols: int) -> None:
         fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
     except Exception:
         pass
+
+
+def _wrap_line_interactive(command: str) -> str:
+    """行式交互命令（ssh/telnet/REPL）执行包装：临时开回显，再保原退出码。
+
+    常驻 shell 的注入脚本里有 `stty -echo`（压掉 aish 写的命令被 pty 回显、二次显示）。
+    但 ssh 会把它当成本地终端模式写进 pty-req 传给远端 → 远端也关回显，出现「登录
+    成功但敲字不回显」。故执行前 `stty echo` 临时开回显、结束后 `stty -echo` 关回。
+
+    整行仍在同一 `-echo` 下读入（一次 os.write 成行），不产生命令回显污染。关键是
+    保住原命令的退出码：末条 `stty -echo` 返回 0 会盖掉 ssh 的真实退出码，破坏失败
+    诊断/记忆标记，故 `__aish_rc=$?` 存下后用 `(exit $__aish_rc)` 把它还原为整行的
+    最终状态（precmd 据此发 D;<code>）。
+    """
+    return (f"stty echo 2>/dev/null; {command}; __aish_rc=$?; "
+            f"stty -echo 2>/dev/null; (exit $__aish_rc)")
 
 
 class OscParser:
@@ -288,6 +307,9 @@ unset HISTFILE
 SAVEHIST=0
 HISTSIZE=1000
 setopt NO_INC_APPEND_HISTORY NO_SHARE_HISTORY 2>/dev/null
+# 内部维护命令（探活 echo __AISH_PROBE_OK__、whence 解析）带前导空格发送，
+# 配 HIST_IGNORE_SPACE 不进内存历史——用户跑 history/fc 不该看到这些噪音。
+setopt HIST_IGNORE_SPACE 2>/dev/null
 __aish_seq=0
 __aish_precmd() {
   local st=$?
@@ -320,6 +342,8 @@ stty -echo 2>/dev/null
 unset HISTFILE
 HISTSIZE=1000
 HISTFILESIZE=0
+# 内部维护命令带前导空格发送，配 ignorespace 不进内存历史（同 zsh 的 HIST_IGNORE_SPACE）。
+HISTCONTROL=ignorespace
 __aish_seq=0
 __aish_osc7() { printf '\033]7;file://%s%s\a' "$(hostname -s 2>/dev/null || hostname)" "$PWD"; }
 __aish_preexec() {
@@ -385,7 +409,9 @@ class ShellBackend:
         self._cwd: Optional[str] = None       # 后端持有的 shell cwd（OSC7 更新，跨命令存活）
         self._seq = 0
         self._booted = False
+        self._spawn_lock = threading.Lock()    # 串行化 _spawn（预热线程 vs 首条命令）
         self._tmp_paths: List[str] = []        # spawn 产生的临时 rc 路径，close 时清理
+        self._overlay = None                   # 当前活跃的全屏内存屏（SIGWINCH 时同步 resize）
 
     @classmethod
     def get(cls) -> "ShellBackend":
@@ -406,10 +432,20 @@ class ShellBackend:
     # ---- 生命周期 ----
 
     def _spawn(self) -> None:
-        """起常驻 shell：pty.fork + exec zsh/bash，注入脚本写入临时 rc。"""
-        if self._booted:
-            return
-        self._booted = True
+        """起常驻 shell：pty.fork + exec zsh/bash，注入脚本写入临时 rc。
+
+        用锁串行化并发 _spawn：预热线程与首条命令可能同时触发 spawn，锁保证后者
+        等前者跑完（拿到 _available 一致状态），不会出现「_booted 已置、_available
+        还没握手完」就误判 fallback 的竞态。
+        """
+        with self._spawn_lock:
+            if self._booted:
+                return
+            self._booted = True
+            self._spawn_locked()
+
+    def _spawn_locked(self) -> None:
+        """spawn 主体（调用方须已持有 _spawn_lock）。"""
         if self._shell_kind is None:
             return
         # 父进程先建好注入 rc（fork 前），这样临时路径留在父进程、close 时能清理。
@@ -499,8 +535,9 @@ class ShellBackend:
             return False
         self._parser = OscParser()
         self._parser.begin_command()   # 干净起一帧
+        # 前导空格：配 rc 里的 HIST_IGNORE_SPACE/ignorespace，探活命令不进内存历史。
         try:
-            os.write(self._fd, f"echo {_PROBE}\n".encode())
+            os.write(self._fd, f" echo {_PROBE}\n".encode())
         except OSError:
             return False
         deadline = time.time() + _HANDSHAKE_TIMEOUT
@@ -527,12 +564,18 @@ class ShellBackend:
     def run(self, command: str, capture: bool = True,
             interactive_stdin: bool = False, echo: bool = True,
             output_tap=None, mask_output: bool = False,
-            fullscreen: bool = True) -> Tuple[int, str]:
+            fullscreen: bool = True, tail_capture: bool = False,
+            log_file=None) -> Tuple[int, str]:
         """在常驻 shell 里跑一条命令，返回 (退出码, 剥 ANSI 的干净输出)。
 
-        capture=False（全屏/行式交互）：丢弃捕获、out 返回 ""，但仍实时回显。
+        capture=False（真·全屏）：丢弃捕获、out 返回 ""，但仍实时回显。
         echo=False（AI LOOK）：不实时回显（外层 display 折叠处理）。
         注入不可用时回落 run_fallback。
+
+        tail_capture=True（无界交互会话：裸 ssh 登录/telnet/REPL）：捕获只留尾部
+        环形缓冲（_TAIL_CAPTURE_CHARS），防长会话 transcript 撑爆内存；
+        log_file 给定时全量输出同时落盘（本地 0600，追问时 AI 可 grep/tail
+        按需拉取——双轨捕获，记忆只见尾部）。log_file 与 tail_capture 正交。
 
         mask_output=True（sudo/su/doas 等密码提示命令）：stdin 已转发（用户的按键能进
         pty 作密码输入），但 pty 的输出**不透明显示**（隐形渲染）——密码提示这类命令
@@ -555,12 +598,14 @@ class ShellBackend:
             return self.run_fallback(command, echo=echo)
         return self._run_persistent(command, capture, interactive_stdin, echo,
                                     output_tap=output_tap, mask_output=mask_output,
-                                    fullscreen=fullscreen)
+                                    fullscreen=fullscreen, tail_capture=tail_capture,
+                                    log_file=log_file)
 
     def _run_persistent(self, command: str, capture: bool,
                         interactive_stdin: bool, echo: bool,
                         output_tap=None, mask_output: bool = False,
-                        fullscreen: bool = True) -> Tuple[int, str]:
+                        fullscreen: bool = True, tail_capture: bool = False,
+                        log_file=None) -> Tuple[int, str]:
         """常驻 shell 执行：写命令→按 OSC 133 切帧→收退出码。带卡死兜底。
 
         interactive_stdin=True（全屏命令 vim/top）：起后台线程把 aish 的 stdin 转发
@@ -583,6 +628,18 @@ class ShellBackend:
         self._parser = OscParser()
         self._parser.begin_command()
         captured: List[str] = []
+        captured_chars = 0                     # tail_capture 的运行计数（避免每段 O(n) 求和）
+
+        # 全量会话日志（无界交互会话双轨捕获的「全量轨」）：主循环已剥好 OSC 的可见
+        # 文本按段追加，单文件封顶 _SESSION_LOG_MAX_BYTES。写盘失败静默降级（只影响
+        # 追问时的深挖能力，不影响会话本身）。0600 由 config.new_session_log 建好。
+        log_fh = None
+        log_written = 0
+        if log_file:
+            try:
+                log_fh = open(log_file, "a", encoding="utf-8", errors="replace")
+            except OSError:
+                log_fh = None
 
         # 全屏命令：改走「内存屏渲染」通路——pty 字节不直泼真终端，而是喂给 pyte 的
         # Screen（一块 cols×lines 内存字符网格），aish 把它差量渲染到真终端、光标永远
@@ -612,12 +669,28 @@ class ShellBackend:
             fwd_thread.start()
 
         try:
-            os.write(self._fd, command.encode() + b"\n")
+            to_send = command
+            if interactive_stdin and not fullscreen and not mask_output:
+                # 行式交互（ssh/telnet/REPL，非全屏非密码遮罩）：临时开回显，否则 ssh
+                # 把常驻 shell 的 -echo 传进远端 pty-req，登录成功后敲字不回显。见
+                # _wrap_line_interactive 的完整说明。
+                to_send = _wrap_line_interactive(command)
+            os.write(self._fd, to_send.encode() + b"\n")
         except OSError:
             if overlay is not None:
                 overlay.exit()
             self._teardown_fullscreen(stop_fwd, fwd_thread, old_termios)
             return self.run_fallback(command, echo=echo)
+
+        # SIGWINCH：命令运行期间拖窗口即时生效。不装成全局常驻 handler——prompt_toolkit
+        # 用 asyncio loop 的 add_signal_handler 接管 SIGWINCH、退出时 remove 成 SIG_DFL
+        # （会抹掉 aish 用 signal.signal 装的 handler），所以每条命令执行前重装、结束
+        # 恢复旧 handler：保证只在命令运行期间接管、绝不与输入层的 handler 抢同一个开关。
+        self._overlay = overlay
+        prev_winch = None
+        if _SIGWINCH is not None:
+            prev_winch = _signal.getsignal(_SIGWINCH)
+            _signal.signal(_SIGWINCH, self._on_winch)
 
         deadline = time.time() + 3600          # 长命令兜底上限；正常命令远早于此
         try:
@@ -651,6 +724,17 @@ class ShellBackend:
                         visible, events = self._parser.feed(chunk.decode("utf-8", "replace"))
                     if output_tap is not None:
                         output_tap(chunk)   # 就绪检测等观察用；复用主循环字节流
+                    if log_fh is not None and visible:
+                        # 全量轨：按段写日志，超封顶即截断标记一次后停笔
+                        if log_written < _SESSION_LOG_MAX_BYTES:
+                            try:
+                                log_fh.write(visible)
+                                log_fh.flush()
+                                log_written += len(visible)
+                                if log_written >= _SESSION_LOG_MAX_BYTES:
+                                    log_fh.write("\n[日志已达单文件上限，后续输出未记录]\n")
+                            except OSError:
+                                log_fh = None
                     if echo and visible:
                         os.write(1, visible.encode("utf-8", "replace"))
                     for kind, val in events:
@@ -658,6 +742,13 @@ class ShellBackend:
                             self._cwd = str(val)          # OSC7 读回 shell 当前目录
                         elif kind == "output" and capture:
                             captured.append(str(val))
+                            captured_chars += len(str(val))
+                            if tail_capture and captured_chars > _TAIL_CAPTURE_CHARS * 2:
+                                # 尾部环形缓冲：超两倍界即重建只留尾部（摊还 O(1)）
+                                tail = "".join(captured)[-_TAIL_CAPTURE_CHARS:]
+                                captured.clear()
+                                captured.append(tail)
+                                captured_chars = len(tail)
                     if self._parser.frame_done:
                         break
                 if time.time() > deadline:
@@ -668,23 +759,59 @@ class ShellBackend:
             # 终端直接把 SIGINT 给了 aish（边角）：转发进 pty 前台组
             self.interrupt()
         finally:
+            if _SIGWINCH is not None:
+                _signal.signal(_SIGWINCH, prev_winch)   # 恢复旧 handler（通常 SIG_DFL）
+            self._overlay = None
             if overlay is not None:
                 overlay.exit()                 # aish 主动离开 alt-screen，回提示符画面
             self._teardown_fullscreen(stop_fwd, fwd_thread, old_termios)
+            if log_fh is not None:
+                try:
+                    log_fh.close()
+                except OSError:
+                    pass
         code = self._parser.exit_code if self._parser.exit_code is not None else 0
         from .prompt import _strip_ansi
-        return code, _strip_ansi("".join(captured)) if capture else ""
+        out = _strip_ansi("".join(captured)) if capture else ""
+        if tail_capture and len(out) > _TAIL_CAPTURE_CHARS:
+            out = out[-_TAIL_CAPTURE_CHARS:]
+        return code, out
+
+    def _on_winch(self, signum, frame) -> None:
+        """SIGWINCH handler：命令运行期间把真终端新尺寸写进 pty + 全屏内存屏同步 resize。
+
+        只做两件安全的小事：_set_winsize（TIOCSWINSZ，内核转 SIGWINCH 给 pty 前台进程
+        vim/top/ssh 自行重排）+ overlay.resize（调 pyte Screen.resize）。handler 在主
+        线程、于 select 被信号打断时执行，与读循环同线程，不会与 overlay.feed 真正并发
+        重入；即便撞上也只是下一帧重绘，不崩。装/卸见 _run_persistent。
+        """
+        if self._fd is None:
+            return
+        rows, cols = _real_tty_size()
+        _set_winsize(self._fd, rows, cols)
+        if self._overlay is not None:
+            self._overlay.resize(rows, cols)
 
     # ---- 全屏：stdin 转发 + 主进程终端 raw ----
 
     def _enter_raw_stdin(self):
-        """把主进程终端(fd 0)设为 raw，返回原 termios 供恢复。非 TTY 返回 None。"""
+        """把主进程终端(fd 0)设为 raw，返回原 termios 供恢复。非 TTY 返回 None。
+
+        关键点：tty.setraw 会连 OPOST（输出后处理）一起关掉——那会让远端发来的裸
+        \\n 不再翻成 \\r\\n，交互程序退出时的清屏换行（screen/tmux 结束会滚一屏空行）
+        被画成「光标只下移不回车」的错位。键盘转发只需要关 ECHO（别重复回显）和
+        ICANON（逐键转发、别等回车），不需要关 OPOST，故 setraw 后把 OPOST+ONLCR
+        重新打开：输出照常翻译换行，输入侧 raw 语义不变。
+        """
         try:
             import termios, tty
             if not os.isatty(0):
                 return None
             old = termios.tcgetattr(0)
             tty.setraw(0)
+            attrs = termios.tcgetattr(0)
+            attrs[1] |= termios.OPOST | termios.ONLCR   # 恢复输出后处理（\\n → \\r\\n）
+            termios.tcsetattr(0, termios.TCSANOW, attrs)
             return old
         except Exception:
             return None
@@ -822,7 +949,16 @@ class ShellBackend:
         注入的非交互环境（unsetopt zle / stty -echo / ZDOTDIR 临时 rc）下不一定让 shell
         退出，子进程一直活着，主进程便永久卡死在 waitpid。现在先把子进程正当终止
         （确认它真死，必要时才升级信号），主进程再收尾，绝不无限等一个没退的子进程。
+
+        用 _spawn_lock 与后台预热的 _spawn 串行化：堵掉「启动 2.3s 内就退出」时 close
+        与 _spawn_locked 并发触碰 _pid/_fd/_tmp_paths 的竞态（临时 rc 泄漏 / fd 泄漏）。
+        代价：这个极端边角下退出最多等 spawn 跑完（~2.3s）；正常退出锁无争用、零延迟。
         """
+        with self._spawn_lock:
+            self._close_locked()
+
+    def _close_locked(self) -> None:
+        """close 主体（调用方须已持有 _spawn_lock）。"""
         self._terminate_child()
         self._pid = None
         if self._fd is not None:
@@ -846,15 +982,40 @@ class ShellBackend:
 
 # ---- 模块级便捷接口（供 executor 调，测试可 patch）----
 
+# 双轨捕获的两个界：
+#   尾部环形缓冲——无界交互会话（裸 ssh 登录等）进记忆的输出上限，防长会话撑爆内存；
+#   会话日志单文件上限——全量落盘也不能无限写（防磁盘被打爆），超过即截断并标记。
+_TAIL_CAPTURE_CHARS = 8192
+_SESSION_LOG_MAX_BYTES = 4 * 1024 * 1024
+
+
 def run_persistent(command: str, capture: bool = True,
                    interactive_stdin: bool = False, echo: bool = True,
-                   mask_output: bool = False, fullscreen: bool = True) -> Tuple[int, str]:
+                   mask_output: bool = False, fullscreen: bool = True,
+                   tail_capture: bool = False,
+                   log_file=None) -> Tuple[int, str]:
     return ShellBackend.get().run(command, capture, interactive_stdin, echo,
-                                  mask_output=mask_output, fullscreen=fullscreen)
+                                  mask_output=mask_output, fullscreen=fullscreen,
+                                  tail_capture=tail_capture, log_file=log_file)
 
 
 def backend_cwd() -> str:
     return ShellBackend.get().cwd
+
+
+def prewarm() -> None:
+    """后台预热常驻 shell：一次性把 spawn + 握手做完，供 REPL 启动时丢进 daemon 线程，
+    把「source ~/.zshrc + 握手」的 ~2s 启动成本从第一条命令挪到后台（用户敲第一条
+    命令的几秒里 shell 已就绪）。幂等 + 失败静默——预热只是优化，不影响正确性。
+
+    注意：这里会在非主线程里 forkpty（多线程进程 fork）。子进程 fork 后立即 exec
+    zsh/bash、不触碰任何 Python 锁（只做 os.environ 赋值 + execvp），死锁风险可忽略；
+    Python 会对此发 DeprecationWarning（默认对用户不可见，仅测试/告警模式可见）。
+    """
+    try:
+        ShellBackend.get()._spawn()
+    except Exception:
+        pass
 
 
 # ---- 词法解析：这个词在这个 shell 里到底是什么（三层递进的第一层）----
@@ -891,8 +1052,9 @@ def resolve_in_shell(word: str) -> str:
         kind_zsh = ShellBackend.get()._shell_kind != "bash"
         # zsh 用 whence -w（输出 "word: kind"）；bash 用 type（输出 "word is ..." 描述句）。
         # 不用 bash 的 type -t：它输出裸类别但不稳定区分「无定义」，且别名需 expand_aliases。
-        cmd = (f"whence -w -- {word}" if kind_zsh
-               else f"type -- {word} 2>&1")
+        # 前导空格：配 HIST_IGNORE_SPACE/ignorespace，解析命令不进内存历史。
+        cmd = (f" whence -w -- {word}" if kind_zsh
+               else f" type -- {word} 2>&1")
         code, out = run_persistent(cmd, capture=True, echo=False)
         if out:
             kind = _parse_whence(word, out, "zsh" if kind_zsh else "bash")

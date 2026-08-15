@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from aish.llm import _clean_command
 
 
@@ -178,3 +180,129 @@ def test_interpret_explanation_then_empty_action_falls_through():
     r = parse_interpretation("我想想。\nLOOK:")
     # 空 LOOK 行被跳过；整段非命令 → answer
     assert r.kind == "answer"
+
+
+# ---- 用量统计（_record_usage / usage_stats）----
+
+@pytest.fixture(autouse=True)
+def reset_usage(monkeypatch):
+    """每个测试前清空 llm 模块级用量累加器，避免跨测试串味。"""
+    from aish import llm as llm_mod
+    monkeypatch.setattr(llm_mod, "_USAGE",
+                        {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0})
+    monkeypatch.setattr(llm_mod, "_last_prompt_tokens", 0)
+    yield
+
+
+def test_record_usage_openai_compat():
+    from aish import llm as llm_mod
+    llm_mod._record_usage({"usage": {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120}})
+    assert llm_mod.usage_stats() == {
+        "calls": 1, "prompt_tokens": 100, "completion_tokens": 20,
+        "total_tokens": 120, "last_prompt_tokens": 100,
+    }
+
+
+def test_record_usage_anthropic_shape():
+    from aish import llm as llm_mod
+    llm_mod._record_usage({"usage": {"input_tokens": 80, "output_tokens": 15}})
+    s = llm_mod.usage_stats()
+    assert s["prompt_tokens"] == 80
+    assert s["completion_tokens"] == 15
+    assert s["total_tokens"] == 95        # 无 total_tokens 时用 input+output 兜底
+
+
+def test_record_usage_ollama_shape():
+    from aish import llm as llm_mod
+    llm_mod._record_usage({"prompt_eval_count": 70, "eval_count": 10})
+    s = llm_mod.usage_stats()
+    assert s["prompt_tokens"] == 70
+    assert s["completion_tokens"] == 10
+    assert s["total_tokens"] == 80
+
+
+def test_record_usage_skips_empty():
+    from aish import llm as llm_mod
+    llm_mod._record_usage({})
+    llm_mod._record_usage({"usage": {}})
+    assert llm_mod.usage_stats()["calls"] == 0
+
+
+def test_record_usage_accumulates():
+    from aish import llm as llm_mod
+    llm_mod._record_usage({"usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}})
+    llm_mod._record_usage({"usage": {"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10}})
+    s = llm_mod.usage_stats()
+    assert s["calls"] == 2
+    assert s["total_tokens"] == 25
+    assert s["last_prompt_tokens"] == 7   # 最近一次
+
+
+# ---- 后端探活（probe_backend / LLMError.status）----
+
+def _anthropic_cfg(api_key="k"):
+    from aish.config import BackendConfig
+    return BackendConfig("x", "anthropic", api_key, "https://h", "m", "manual")
+
+
+def test_llmerror_status_default_none():
+    from aish.llm import LLMError
+    assert LLMError("x").status is None
+    assert LLMError("x", status=401).status == 401
+
+
+def test_probe_backend_ok(monkeypatch):
+    from aish import llm as llm_mod
+    monkeypatch.setattr(llm_mod, "_post", lambda *a, **k: {})
+    verdict, msg = llm_mod.probe_backend(_anthropic_cfg())
+    assert verdict == "ok"
+
+
+def test_probe_backend_bad_key(monkeypatch):
+    from aish import llm as llm_mod
+    from aish.llm import LLMError
+    def boom(*a, **k):
+        raise LLMError("HTTP 401", status=401)
+    monkeypatch.setattr(llm_mod, "_post", boom)
+    verdict, msg = llm_mod.probe_backend(_anthropic_cfg())
+    assert verdict == "bad_key"
+    assert "401" in msg
+
+
+def test_probe_backend_400_is_ok(monkeypatch):
+    # 认证先于 body 校验：400 说明 key 已过认证，不能当作失败丢弃
+    from aish import llm as llm_mod
+    from aish.llm import LLMError
+    def boom(*a, **k):
+        raise LLMError("HTTP 400", status=400)
+    monkeypatch.setattr(llm_mod, "_post", boom)
+    verdict, msg = llm_mod.probe_backend(_anthropic_cfg())
+    assert verdict == "ok"
+
+
+def test_probe_backend_unreachable_connection(monkeypatch):
+    from aish import llm as llm_mod
+    from aish.llm import LLMError
+    def boom(*a, **k):
+        raise LLMError("AI 后端请求失败：Connection refused")   # 无 status → 连接类
+    monkeypatch.setattr(llm_mod, "_post", boom)
+    verdict, msg = llm_mod.probe_backend(_anthropic_cfg())
+    assert verdict == "unreachable"
+
+
+def test_probe_backend_server_error(monkeypatch):
+    from aish import llm as llm_mod
+    from aish.llm import LLMError
+    def boom(*a, **k):
+        raise LLMError("HTTP 500", status=500)
+    monkeypatch.setattr(llm_mod, "_post", boom)
+    verdict, msg = llm_mod.probe_backend(_anthropic_cfg())
+    assert verdict == "unreachable"
+
+
+def test_probe_backend_ollama_no_key():
+    from aish import llm as llm_mod
+    from aish.config import BackendConfig
+    verdict, msg = llm_mod.probe_backend(
+        BackendConfig("o", "ollama", "", "http://localhost:11434", "m", "ollama"))
+    assert verdict == "ok"

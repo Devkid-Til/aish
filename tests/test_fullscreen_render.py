@@ -74,6 +74,29 @@ def test_exit_emits_show_cursor_and_leave_alt_screen(overlay):
     assert not overlay._active
 
 
+def test_resize_updates_screen_and_forces_repaint(overlay):
+    """窗口尺寸变化：内存屏调到新尺寸 + 已绘缓存重置（强制下次全量重绘）。"""
+    overlay.enter()
+    overlay.feed(b"\x1b[1;1Hfirst")
+    overlay._captured.clear()
+    overlay.resize(rows=10, cols=40)
+    assert overlay._rows == 10 and overlay._cols == 40
+    assert overlay._screen is not None
+    assert overlay._screen.columns == 40 and overlay._screen.lines == 10
+    # 已绘缓存重置为新行数：尺寸变了旧行内容对不齐，必须全量重绘
+    assert len(overlay._painted) == 10
+    # 新尺寸下再喂字节不越界、光标仍在屏幕内
+    overlay.feed(b"\x1b[1;1Hresized")
+    assert overlay.cursor[0] < 10 and overlay.cursor[1] < 40
+
+
+def test_resize_same_size_is_noop(overlay):
+    overlay.enter()
+    overlay._painted[0] = "dirty-marker"
+    overlay.resize(rows=6, cols=30)        # 与构造尺寸相同
+    assert overlay._painted[0] == "dirty-marker"   # 未被重置
+
+
 # ---- 内存屏内容 + 光标精确 ----
 
 def test_feed_paints_screen_content(overlay):
@@ -86,6 +109,38 @@ def test_feed_paints_screen_content(overlay):
     assert lines[2][4:8] == "MARK"
     # 光标在 \x1b[6;1H 之后 = 第 6 行第 1 列 → (0, 5)
     assert overlay.cursor == (0, 5)
+
+
+def test_render_wide_char_does_not_pad_stub(overlay):
+    """宽字符（中文占 2 列）的 stub 格不能补成空格，否则光标与实际显示错位。
+
+    pyte 存「中」为：主格 data='中' + 后一格 stub data=''。渲染时 stub 必须不写
+    字节（宽字符本身已占满 2 列）；老实现 `ch.data or " "` 把它补成空格，导致
+    「中a」被画成「中 a」，后续每多一个中文就整体右移一列。
+    """
+    overlay.enter()
+    overlay.feed("中a好".encode("utf-8"))
+    line = overlay._render_row(0)
+    assert "中a好" in line                      # 连续无空格
+    assert "中 a" not in line                   # 没有被补成「中 a」
+    assert overlay.cursor == (5, 0)             # 中(2列)+a(1)+好(2列) → x=5
+
+
+def test_render_row_resets_before_attribute_change(overlay):
+    """反向视频段 → 相邻彩色段：必须在彩色段前发 \\x1b[0m 复位，否则 reverse 漏到后面。
+
+    vim 状态行/选区是反向(7)或粗体(1)，紧邻的正文若只发 \\x1b[31m（设前景色）不清
+    reverse，整屏会被「选中式」高亮。回归：非默认→非默认的属性切换必须先全复位再设新
+    属性，不能只发新属性（旧实现漏发复位）。
+    """
+    overlay.enter()
+    # 同一行：反向 "A" → 复位 → 红色 "B"（reverse 关、前景红）
+    overlay.feed(b"\x1b[1;1H\x1b[7mA\x1b[0m\x1b[31mB")
+    line = overlay._render_row(0)
+    assert "A" in line and "B" in line
+    # 红色段前必须有复位（\x1b[0m 紧跟 \x1b[31…），且不能出现「反向+红」合体 SGR
+    assert "\x1b[0m\x1b[31" in line
+    assert "\x1b[7;31" not in line
 
 
 def test_render_emits_cup_and_cursor_home(overlay):

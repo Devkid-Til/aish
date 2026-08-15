@@ -11,7 +11,7 @@ import getpass
 from typing import Optional
 
 from .config import BackendConfig, load_saved, save_selected
-from .discovery import discover
+from .discovery import discover, verify_claude_candidates
 from .executor import _ask
 from .ui import C
 
@@ -48,11 +48,12 @@ def _interactive_add_inner() -> Optional[BackendConfig]:
         return BackendConfig(f"OpenAI 兼容 ({base})", "openai_compat", key,
                              base, model or "gpt-4o-mini", "manual")
     if choice == "3":
-        key = getpass.getpass("Anthropic API Key (sk-ant-...): ").strip()
+        base = _ask("base_url (默认 https://api.anthropic.com，路由到 DeepSeek 可填 https://api.deepseek.com/anthropic): ") or "https://api.anthropic.com"
+        model = _ask("model (如 claude-haiku-4-5-20251001 / deepseek-v4-pro[1m]): ") or "claude-haiku-4-5-20251001"
+        key = getpass.getpass("API Key (sk-...): ").strip()
         if not key:
             return None
-        return BackendConfig("Anthropic", "anthropic", key,
-                             "https://api.anthropic.com", "claude-haiku-4-5-20251001", "manual")
+        return BackendConfig("Anthropic", "anthropic", key, base, model, "manual")
     if choice == "4":
         base = _ask("Ollama 地址 [http://localhost:11434]: ") or "http://localhost:11434"
         model = _ask("模型名 [qwen2.5:3b]: ") or "qwen2.5:3b"
@@ -85,7 +86,18 @@ def choose_backend(force: bool = False) -> Optional[BackendConfig]:
             print(f"  {C.GRAY}· {h}{C.RESET}")
         print()
 
-    options = list(usable)
+    # Claude Code 来源（claude.json 候选 → settings env）逐个真实探活：
+    # 通过的排最前，失败（hash/无效 key/连不上）丢弃并提示。其余来源（env/本地服务/代理）
+    # 保持原样。顺序即用户要求：先复用 Claude Code 已验证的，再其它，最后手动兜底。
+    claude = [c for c in usable if c.source in ("claude_json", "claude_code")]
+    rest = [c for c in usable if c.source not in ("claude_json", "claude_code")]
+    verified, dropped = verify_claude_candidates(claude)
+    for h in dropped:
+        print(f"{C.GRAY}· {h}{C.RESET}")
+    if dropped:
+        print()
+
+    options = verified + rest
     # 末尾追加两个固定选项：手动配置 / 仅命令模式
     idx_manual = len(options) + 1
     idx_cmdonly = len(options) + 2
@@ -136,7 +148,8 @@ def choose_backend(force: bool = False) -> Optional[BackendConfig]:
         # 验证通过后转为正式后端来源
         chosen.source = "local_proxy"
 
-    # 持久化：手动录入的 Key 询问是否保存；env/ollama/代理 直接存引用
+    # 持久化：手动录入的 Key 询问是否保存；claude.json 已验证的 key 直接落盘（本就来自用户
+    # 自己的 claude.json，0600 同权限，无需再问）；env/ollama/claude_code/代理 存引用。
     if chosen.source == "manual" and chosen.api_key:
         keep = _ask("保存该配置到 ~/.config/aish/config.json 以便下次使用？[Y/n] ")
         persist = keep is not None and keep.lower() in ("", "y", "yes")
@@ -145,6 +158,9 @@ def choose_backend(force: bool = False) -> Optional[BackendConfig]:
             print(f"{C.YELLOW}未保存 Key，仅本次会话有效。{C.RESET}")
         else:
             print(f"{C.GRAY}已保存到 {path}{C.RESET}")
+    elif chosen.source == "claude_json" and chosen.api_key:
+        path = save_selected(chosen, persist_key=True)
+        print(f"{C.GRAY}已保存（含已验证 key）到 {path}{C.RESET}")
     else:
         path = save_selected(chosen, persist_key=False)
         print(f"{C.GRAY}已保存选择到 {path}{C.RESET}")

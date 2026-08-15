@@ -164,3 +164,46 @@ def test_clear():
     m.clear()
     assert len(m) == 0
     assert m.to_messages() == []
+
+
+# ---- 新近度分层：最近 full_turns 轮全量，更早的折叠成摘要 ----
+
+def test_recency_tiering_collapses_old_turns():
+    """超过最近 full_turns 轮的旧轮 → 折叠成一行摘要进「早前摘要」，不再全量摊平。"""
+    m = Memory(full_turns=2)
+    for i in range(5):
+        m.add(Turn(user_text=f"问{i}", ai_response=f"答{i}", kind="answer"))
+    msgs = m.to_messages()
+    # 首条含「早前摘要」（注意：它与相邻的「问3」同为 user，会被合并进同一条）
+    assert msgs[0]["role"] == "user" and "早前摘要" in msgs[0]["content"]
+    joined = "\n".join(x["content"] for x in msgs)
+    # 最早的 3 轮（问0/1/2）只在首条的摘要区，不作为独立全量消息出现
+    assert "问0" in msgs[0]["content"]
+    first = msgs[0]["content"]
+    rest = "\n".join(x["content"] for x in msgs[1:])
+    assert "问0" not in rest and "问2" not in rest
+    # 最近 2 轮（问3/问4）全量保留（问3 因合并落在首条，问4 在后续）
+    assert "问3" in joined and "问4" in joined
+    assert "答3" in joined and "答4" in joined
+
+
+def test_recency_tiering_within_limit_all_full():
+    """轮数 ≤ full_turns 时全部全量，不产生「早前摘要」。"""
+    m = Memory(full_turns=4)
+    for i in range(3):
+        m.add(Turn(user_text=f"问{i}", ai_response=f"答{i}", kind="answer"))
+    msgs = m.to_messages()
+    assert not any("早前摘要" in x["content"] for x in msgs)
+    assert [x["content"] for x in msgs if x["role"] == "user"] == ["问0", "问1", "问2"]
+
+
+def test_recency_summary_preserves_reference_gist():
+    """被折叠的旧命令轮在摘要里留「执行了什么+结果梗概」，指代余迹不断。"""
+    m = Memory(full_turns=1)
+    t = Turn(user_text="连服务器", ai_response="CMD: ssh h", kind="command")
+    m.record_execution(t, "ssh jiaqi@h", 255, "Permission denied (publickey)")
+    m.add(t)
+    m.add(Turn(user_text="你好", ai_response="你好", kind="answer"))   # 把上面那轮挤进折叠区
+    msgs = m.to_messages()
+    assert "早前摘要" in msgs[0]["content"]
+    assert "ssh jiaqi@h" in msgs[0]["content"]    # 旧轮的命令梗概仍可见

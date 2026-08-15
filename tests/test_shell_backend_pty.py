@@ -36,6 +36,75 @@ def test_handshake_succeeds_and_available(backend):
     assert backend.available is True
 
 
+@pytest.mark.filterwarnings(
+    "ignore:This process .* is multi-threaded, use of forkpty:DeprecationWarning"
+)
+def test_spawn_idempotent_and_threadsafe(backend):
+    """预热线程与主线程并发 _spawn：锁保证只 spawn 一次、双方都拿到 available=True。
+
+    没有锁时会有竞态：主线程见 _booted 已置就提前返回、读到 available=False 而误判
+    fallback（首条命令丢常驻状态）。锁让并发 _spawn 串行化、后者等前者握手完。
+
+    这里故意从非主线程 forkpty（复现预热线程场景）——Python 会因此发 DeprecationWarning，
+    但子进程 fork 后立即 exec、不触碰锁，死锁风险可忽略（见 shell_backend.prewarm 说明）。
+    """
+    results = []
+
+    def warm():
+        backend._spawn()
+        results.append(backend.available)
+
+    t = threading.Thread(target=warm)
+    t.start()
+    backend._spawn()                       # 主线程同时 spawn（走锁等待）
+    t.join(timeout=30)
+    results.append(backend.available)
+    assert results == [True, True]
+    assert backend.available is True
+
+
+def test_prewarm_spawns_singleton_idempotent(backend, monkeypatch):
+    """prewarm() 触发 spawn 且幂等（二次调用不重复 spawn）。"""
+    monkeypatch.setattr(sb.ShellBackend, "_instance", backend)
+    sb.prewarm()
+    assert backend.available is True
+    sb.prewarm()                           # 幂等：_booted 已置，不再 spawn
+    assert backend.available is True
+
+
+def test_close_waits_for_inflight_spawn(backend, monkeypatch):
+    """close() 与后台 spawn 并发：锁保证 close 等 spawn 跑完、不竞态（不泄漏临时 rc）。
+
+    「启动 2.3s 内就退出」的极端边角：预热线程正 spawn 到一半，主线程 close()——
+    没有锁会并发触碰 _pid/_fd/_tmp_paths。这里用事件把 _spawn_locked 钉住、验证 close
+    阻塞在锁上直到 spawn 放行。
+    """
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow_spawn_locked():
+        entered.set()
+        release.wait(timeout=5)            # 钉住「spawn 进行中」
+
+    monkeypatch.setattr(backend, "_spawn_locked", slow_spawn_locked)
+
+    t = threading.Thread(target=backend._spawn)
+    t.start()
+    assert entered.wait(timeout=5)
+
+    done = []
+    ct = threading.Thread(target=lambda: (backend.close(), done.append(True)))
+    ct.start()
+    import time as _t
+    _t.sleep(0.2)
+    assert done == []                      # close 仍阻塞在锁上（spawn 没放行）
+
+    release.set()
+    t.join(timeout=5)
+    ct.join(timeout=5)
+    assert done == [True]                  # spawn 完成后 close 才得以执行
+
+
 def test_simple_command_exit_code_and_output(backend):
     """普通命令：退出码正确、拿到干净输出。"""
     code, out = backend.run("echo hello-aish", echo=False)
@@ -173,6 +242,89 @@ def test_interactive_stdin_via_output_tap(backend):
     assert "GOT:typed-line-xyz" in out             # input() 从转发的 stdin 读到了那行
 
 
+def test_line_interactive_preserves_exit_code(backend):
+    """行式交互（interactive_stdin 且非全屏非遮罩）走回显包装：退出码须是原命令的
+    真实退出码，不能被末条 stty -echo 的 0 盖掉——否则 ssh 连不上(255)会被误判成
+    成功(0)，失败诊断/记忆标记全错。"""
+    backend._spawn()
+    code, _ = backend.run("(exit 7)", interactive_stdin=True,
+                          fullscreen=False, echo=False)
+    assert code == 7
+
+
+def test_line_interactive_success_exit_code_zero(backend):
+    """回显包装下，成功命令退出码仍是 0（(exit $__aish_rc) 不引入非零副作用）。"""
+    backend._spawn()
+    code, out = backend.run("printf 'ok-line-interactive'", interactive_stdin=True,
+                            fullscreen=False, echo=False)
+    assert code == 0
+    assert "ok-line-interactive" in out
+
+
+def test_wrap_line_interactive_structure():
+    """_wrap_line_interactive：开/关回显夹住原命令，并用 (exit $__aish_rc) 保退出码。"""
+    w = sb._wrap_line_interactive("ssh cc-jiaqi")
+    assert w.startswith("stty echo 2>/dev/null; ")
+    assert "ssh cc-jiaqi" in w
+    assert "__aish_rc=$?" in w
+    assert w.endswith("stty -echo 2>/dev/null; (exit $__aish_rc)")
+
+
+def test_on_winch_syncs_pty_and_overlay(backend, monkeypatch):
+    """_on_winch（SIGWINCH handler）：把真终端新尺寸写进 pty + 全屏 overlay 同步 resize。
+
+    这是「命令运行中拖窗口即时生效」的核心逻辑，handler 只做这两件事。用 monkeypatch
+    固定真终端尺寸，直接调 handler 验证效果（不走真信号，确定性）。
+    """
+    backend._spawn()
+    import fcntl
+    import struct
+    import termios
+
+    import aish.fullscreen as fs
+    ov = fs.FullscreenOverlay(rows=6, cols=30)
+    backend._overlay = ov
+    monkeypatch.setattr(sb, "_real_tty_size", lambda: (40, 120))
+
+    backend._on_winch(None, None)
+
+    # 1) 全屏内存屏已同步到新尺寸
+    assert ov._rows == 40 and ov._cols == 120
+    # 2) pty master 的 winsize 已被写为 40×120（TIOCGWINSZ 读回验证）
+    res = fcntl.ioctl(backend._fd, termios.TIOCGWINSZ, struct.pack("HHHH", 0, 0, 0, 0))
+    rows, cols, _, _ = struct.unpack("HHHH", res)
+    assert (rows, cols) == (40, 120)
+
+
+def test_enter_raw_stdin_keeps_output_postprocessing(backend):
+    """_enter_raw_stdin：raw 语义只关输入侧（echo/icanon），输出后处理 OPOST/ONLCR 保留。
+
+    否则远端裸 \\n 不翻 \\r\\n，交互程序（screen/tmux 退出时的清屏换行）会错位成一堆
+    空行。回归：tty.setraw 会连 OPOST 一起关，这里必须把它加回来。
+    """
+    import pty
+    import termios
+    master, slave = pty.openpty()
+    old0 = os.dup(0)
+    try:
+        os.dup2(slave, 0)                        # fd0 指向真 tty，触发 raw 分支
+        old = backend._enter_raw_stdin()
+        try:
+            attrs = termios.tcgetattr(0)
+            assert not (attrs[3] & termios.ECHO)      # 关回显（别重复回显）
+            assert not (attrs[3] & termios.ICANON)    # 关 canonical（逐键转发）
+            assert attrs[1] & termios.OPOST           # 输出后处理仍开
+            assert attrs[1] & termios.ONLCR           # \n → \r\n 仍开
+        finally:
+            if old is not None:
+                termios.tcsetattr(0, termios.TCSANOW, old)
+    finally:
+        os.dup2(old0, 0)
+        os.close(old0)
+        os.close(master)
+        os.close(slave)
+
+
 def test_rapid_commands_no_aid_desync_hang(backend):
     """连续快速命令不挂死、退出码正确（Finding 1 回归：aid 失同步曾让帧永不结束）。
 
@@ -270,3 +422,24 @@ def test_user_rc_disabled_by_env(backend, monkeypatch, tmp_path):
     assert backend.available is True               # 不加载也能起（干净注入）
     code, out = backend.run("echo mark=$AISH_USER_RC_MARK", echo=False)
     assert code == 0 and "should_not_load" not in out
+
+
+def test_tail_capture_and_log_file(backend, tmp_path):
+    """双轨捕获（无界交互会话）：返回值只有尾部环形缓冲，全量在日志文件。
+
+    真 pty 跑一条产出 >8KB 的命令：头部标记应被尾部缓冲挤掉（返回值里没有），
+    但日志文件里头尾标记都在（全量轨）。0600 由 config.new_session_log 负责，
+    这里模拟其 touch。
+    """
+    log = tmp_path / "session.log"
+    log.touch(mode=0o600)
+    cmd = ("echo HEAD-MARKER; "
+           "for i in {1..400}; do echo padding-line-$i-xxxxxxxxxxxxxxxxxxxxxxxxxx; done; "
+           "echo TAIL-MARKER")
+    code, out = backend.run(cmd, echo=False, tail_capture=True, log_file=str(log))
+    assert code == 0
+    assert "TAIL-MARKER" in out                 # 尾部在
+    assert "HEAD-MARKER" not in out             # 头部被环形缓冲挤掉（>8KB 输出）
+    content = log.read_text(encoding="utf-8")
+    assert "HEAD-MARKER" in content             # 全量轨：头部在日志里
+    assert "TAIL-MARKER" in content

@@ -91,6 +91,17 @@ def collect() -> str:
     except Exception:
         pass
 
+    # 冷层归档位置：一句话告诉 AI 完整对话落在哪里——需要「更早前」的上下文时
+    # 用 LOOK grep/tail 按需拉回，而非把全量历史塞进每次请求。目录无文件则跳过。
+    try:
+        from .config import HISTORY_DIR
+        if HISTORY_DIR.is_dir() and any(HISTORY_DIR.glob("*.jsonl")):
+            lines.append(
+                f"更早的完整对话归档在 {HISTORY_DIR}/（每行一轮的 JSONL）；"
+                f"需要热窗口之外的历史上下文时，用 LOOK grep/tail 这些文件按需取。")
+    except Exception:
+        pass
+
     return "\n".join(lines)
 
 

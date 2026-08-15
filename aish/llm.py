@@ -13,13 +13,54 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 from .config import BackendConfig
 
 
 class LLMError(Exception):
-    pass
+    def __init__(self, msg: str = "", status: Optional[int] = None):
+        super().__init__(msg)
+        self.status = status    # HTTP 状态码；连接/超时/解析类失败为 None
+
+
+# ---- 用量统计（跨本进程存活，供 /status 展示真实消耗）----
+# 每次 LLM 调用都从响应体的 usage 字段回填 token 数并累加。这是**真实用量**
+# （provider 返回的精确值），不是字符估算。进程退出即清零：REPL 里就是「本次会话」，
+# 单条调用（aish 查磁盘）无意义。字段名因 provider 而异：openai_compat →
+# prompt_tokens/completion_tokens/total_tokens；anthropic → input_tokens/output_tokens；
+# ollama 原生 → prompt_eval_count/eval_count。
+_USAGE = {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+_last_prompt_tokens = 0   # 最近一次请求的 prompt token（≈ 当前拼装进上下文的体积）
+
+
+def _record_usage(body: dict) -> None:
+    """从一次 LLM 响应里抽出 token 用量并累加。字段缺失/非标准形状时静默跳过。"""
+    u = body.get("usage") or {}
+    if u:                       # OpenAI 兼容 / Anthropic 的 usage 对象
+        pt = u.get("prompt_tokens") or u.get("input_tokens") or 0
+        ct = u.get("completion_tokens") or u.get("output_tokens") or 0
+        tt = u.get("total_tokens") or 0
+    else:                       # Ollama 原生 /api/chat：无 usage 键，字段名不同
+        pt = body.get("prompt_eval_count") or 0
+        ct = body.get("eval_count") or 0
+        tt = 0
+    pt, ct, tt = int(pt or 0), int(ct or 0), int(tt or 0)
+    if not tt:
+        tt = pt + ct
+    if not (pt or ct):          # 一个都没拿到 → 别虚增一次调用
+        return
+    global _last_prompt_tokens
+    _USAGE["calls"] += 1
+    _USAGE["prompt_tokens"] += pt
+    _USAGE["completion_tokens"] += ct
+    _USAGE["total_tokens"] += tt
+    _last_prompt_tokens = pt
+
+
+def usage_stats() -> dict:
+    """当前进程累计的 token 用量 + 最近一次请求的 prompt token 数（供 /status）。"""
+    return {**_USAGE, "last_prompt_tokens": _last_prompt_tokens}
 
 
 _SYSTEM_PROMPT = """# 角色
@@ -29,6 +70,9 @@ _SYSTEM_PROMPT = """# 角色
 # 语气（贯穿所有回应）
 - 像个干练的搭档，不像客服。**绝不**自我介绍、不寒暄、不复述用户刚说的话。
 - **绝不**说「你刚才输入了 X」「你输入的是 Y」「我理解你是想……」——直接做事或直接给答案。
+- **历史是背景，不是任务**。当前输入是新话题（问候、换一个不相关的问题）时，直接回答它本身，
+  **绝不主动回顾/总结之前的命令或对话**（不要「你之前跑了 ls…」「回到那条失败的 ssh…」）。
+  只有当当前输入**明显在追问**（这个/刚才/它/为什么/还有那台）时，才引用相关历史来回答。
 - 用户意图够清楚就**直接做**（LOOK/CMD），不要反问「需要我帮你……吗」「要我运行 X 吗」。
   只有存在多种本质不同、无法靠 LOOK 区分的解释时，才用 ASK 澄清（见下）。
 - ANSWER 用用户的语言、简洁、第一句就是核心答案。
@@ -135,10 +179,14 @@ def _post(url: str, payload: dict, headers: dict, timeout: int = 30) -> dict:
     except FileNotFoundError as e:
         raise LLMError("未找到 curl 命令。") from e
     except subprocess.TimeoutExpired as e:
-        raise LLMError(f"请求超时（{timeout}s）: {url}") from e
+        raise LLMError(f"AI 后端请求超时（{timeout}s 无响应）: {url}") from e
 
     if proc.returncode != 0:
-        raise LLMError(f"curl 请求失败: {proc.stderr.strip()[:300]}")
+        # 标明归属：这是 aish 自己调 LLM API 的网络请求失败，不是执行了 shell 命令——
+        # 裸抛 curl stderr 会让用户以为「AI 刚才跑了一条 curl」（真机发生过）。
+        raise LLMError(
+            f"AI 后端请求失败（aish 经 curl 调用 LLM API，非 shell 命令）: "
+            f"{proc.stderr.strip()[:300]}")
 
     # 分离 body 与末尾的状态码
     out = proc.stdout
@@ -150,12 +198,56 @@ def _post(url: str, payload: dict, headers: dict, timeout: int = 30) -> dict:
         raise LLMError(f"无法解析响应状态: {out[-200:]}")
 
     if status >= 400:
-        raise LLMError(f"LLM 请求失败 HTTP {status}: {body_text[:300]}")
+        raise LLMError(f"LLM 请求失败 HTTP {status}: {body_text[:300]}", status=status)
 
     try:
         return json.loads(body_text)
     except json.JSONDecodeError as e:
         raise LLMError(f"LLM 返回非 JSON: {body_text[:300]}") from e
+
+
+def probe_backend(cfg: BackendConfig, timeout: int = 8) -> Tuple[str, str]:
+    """最小探活：发一条 max_tokens=1 的最小请求，判定 key 是否有效。
+
+    返回 (verdict, msg)，verdict ∈ {"ok", "bad_key", "unreachable", "bad_response"}：
+      ok           key 有效（含 400——认证先于 body 校验，400 说明 key 已过认证）
+      bad_key      HTTP 401/403：key 无效或未授权（端点可达）
+      unreachable  连接/超时/端点路径不存在/服务端错误
+      bad_response 其它解析类失败
+
+    用于首次配置时的后端验证：不构建大 system prompt、不触发完整翻译，只是「这条 key
+    能不能访问通」的最小代价探测。timeout 会真正透传到 _post（默认 8s，而非 30s）。
+    """
+    if cfg.provider == "ollama":
+        return "ok", "本地 Ollama，无需 key"
+    base = cfg.base_url.rstrip("/")
+    if cfg.provider == "anthropic":
+        base = base or "https://api.anthropic.com"
+        url = base + "/v1/messages"
+        payload = {"model": cfg.model, "max_tokens": 1,
+                   "messages": [{"role": "user", "content": "hi"}]}
+        headers = {"x-api-key": cfg.api_key, "anthropic-version": "2023-06-01"}
+    else:  # openai_compat
+        url = base + "/v1/chat/completions"
+        payload = {"model": cfg.model, "max_tokens": 1,
+                   "messages": [{"role": "user", "content": "hi"}]}
+        headers = {"Authorization": f"Bearer {cfg.api_key}"}
+    try:
+        _post(url, payload, headers, timeout=timeout)
+        return "ok", "连接成功"
+    except LLMError as e:
+        if e.status is None:
+            return "unreachable", str(e)
+        if e.status in (401, 403):
+            return "bad_key", f"HTTP {e.status}：key 无效或未授权"
+        if e.status == 400:
+            # 认证先于 body 校验：能返回 400 说明 key 已通过认证，只是参数/模型有问题
+            return "ok", "key 有效（服务端返回 400 参数错误，认证已通过）"
+        if e.status == 404:
+            return "unreachable", "HTTP 404：端点路径不存在，base_url 可能不对"
+        if e.status >= 500:
+            return "unreachable", f"HTTP {e.status}：服务端错误"
+        return "bad_response", str(e)
 
 
 def _translate_openai_compat(text: str, cfg: BackendConfig, system: str | None = None,
@@ -173,6 +265,7 @@ def _translate_openai_compat(text: str, cfg: BackendConfig, system: str | None =
         "temperature": 0.1,
         "stream": False,
     }, {"Authorization": f"Bearer {cfg.api_key}"})
+    _record_usage(body)
     try:
         return body["choices"][0]["message"]["content"]
     except (KeyError, IndexError) as e:
@@ -192,6 +285,7 @@ def _translate_anthropic(text: str, cfg: BackendConfig, system: str | None = Non
         "x-api-key": cfg.api_key,
         "anthropic-version": "2023-06-01",
     })
+    _record_usage(body)
     # content 里可能混有 thinking / text 等多种 block，只取 text 类型拼接，
     # 跳过 thinking（开了扩展思考的代理/模型会先返回 thinking block）。
     try:
@@ -215,6 +309,7 @@ def _translate_ollama(text: str, cfg: BackendConfig, system: str | None = None,
         "stream": False,
         "options": {"temperature": 0.1},
     }, {})
+    _record_usage(body)
     try:
         return body["message"]["content"]
     except (KeyError, TypeError) as e:
@@ -327,7 +422,8 @@ _ABOUT_PROMPT = """# 角色
 - 命令直接执行：用户敲的命令在一个**加载了真实 ~/.zshrc / ~/.bashrc 的常驻真 shell** 里跑，
   别名、函数、conda/nvm 环境全生效（「认识你」）。命令/自然语言混着用都行。
 - 三层递进的命令定性：一个词先查常驻 shell（别名/函数/内建/命令）、再查包管理器、
-  最后才如实说「未定义」——绝不把没装的命令瞎编一条安装命令糊弄人。
+  最后带着查证结论按自然语言兜底理解（可能是拼音或打错的命令名）——
+  绝不把没装的命令瞎编一条安装命令糊弄人。
 - 自然语言交互：用户用大白话描述想做什么，你先「看一眼」环境（只读探查）再作答或生成命令；
   有会话记忆，能「这个/刚才那条」地追问。
 - 智能安装引导：命令没装时给出对应包管理器的安装命令，装完自动 rehash 让新命令立即可用；
@@ -412,6 +508,18 @@ _DIAGNOSE_PROMPT = """你是一个终端命令诊断助手。用户执行了一�
 **利用「已查证的事实」**：若输入里附带了【已查证的事实】（系统对命令词身份的权威结论，
 如「ll 在当前 shell 无定义、brew 也无此包」），**必须把它当作既定前提**，诊断与修复都不得
 违背它。事实说某词「根本不存在」时，绝不能再建议安装它或它的名字变体（如把 ll 编成 lla）。
+
+**识别死锁，但先查本机凭据，别无钥匙空谈带外**：若输出显示服务器/对端只接受某种认证
+（典型：`Permission denied (publickey)` 表示只收公钥、没开密码登录），**先看输入里是否附了
+「本机 SSH 凭据现状」**（可用公钥、~/.ssh/config 里已配的 Host）。
+  - 若 config 里有对应 Host 或本机有别的可用密钥 → 修复就是 `ssh <Host别名>` 或
+    `ssh -i <密钥> user@host`，**这不是死锁**，直接给这条修复。
+  - 只有确认本机**没有任何**能对该主机通过认证的凭据（无对应 config、无可用密钥），
+    且修复动作又依赖那个前提（如 ssh-copy-id 要先能登录才能装公钥）时，才是**死锁**——
+    此时把死锁说明和带外途径（控制台/面板粘公钥、让管理员加、或对端先临时开密码登录）
+    **都写进「原因：」**（可多行）；**「修复：」只放一条真正能执行的命令，没有就整行不写**。
+**绝不开降安全的后门**：不要靠叠加 `-o StrictHostKeyChecking=no`、`curl -k` 这类
+**关闭安全校验**的旗标来假装能绕过——那是用安全换通畅，且往往仍解决不了问题。
 
 输出格式（严格遵守）：
 1. 第一行用「原因：」开头，一句话说明真正失败原因（对应上面的类别，别臆测命令不存在）。

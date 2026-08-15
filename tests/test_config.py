@@ -136,3 +136,59 @@ def test_env_source_refills_key_on_load(monkeypatch, tmp_path):
         persist_key=False)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-from-env")
     assert m.load_saved().api_key == "sk-from-env"
+
+
+# ---- 交互会话日志（双轨捕获的全量轨）----
+
+def test_new_session_log_creates_0600_and_slug(monkeypatch, tmp_path):
+    """会话日志：0600 权限、文件名带命令梗概、返回路径存在。"""
+    m = _reload_with_tmp(monkeypatch, tmp_path)
+    p = m.new_session_log("ssh user@host")
+    assert p is not None and p.exists()
+    assert "ssh-user-host" in p.name
+    assert (p.stat().st_mode & 0o777) == 0o600
+
+
+def test_new_session_log_rotation(monkeypatch, tmp_path):
+    """轮转：超过 _KEEP_SESSION_LOGS 个旧日志被清掉，最新的保留。"""
+    m = _reload_with_tmp(monkeypatch, tmp_path)
+    m.SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
+    # 先造 25 个旧日志（时间戳序文件名）
+    for i in range(25):
+        (m.SESSIONS_DIR / f"202601{i:02d}-000000-old.log").touch()
+    p = m.new_session_log("ssh host")
+    remaining = sorted(m.SESSIONS_DIR.glob("*.log"))
+    assert len(remaining) == m._KEEP_SESSION_LOGS
+    assert remaining[-1] == p                    # 最新的还在
+    assert not (m.SESSIONS_DIR / "20260100-000000-old.log").exists()  # 最旧的已删
+
+
+def test_load_settings_defaults_and_override(monkeypatch, tmp_path):
+    """settings.json：缺失自举默认；用户覆盖生效；坏值忽略回退默认。"""
+    m = _reload_with_tmp(monkeypatch, tmp_path)
+    s = m.load_settings()
+    assert s == {
+        "max_look_rounds": 5, "max_total_actions": 10, "auto_diagnose": True,
+        "persist_history": True,
+        "mem_max_turns": 20, "mem_max_total_chars": 16000, "mem_max_output_chars": 8000,
+        "mem_full_turns": 4,
+    }
+    assert m.SETTINGS_FILE.exists()              # 自举落盘
+    m.SETTINGS_FILE.write_text('{"max_look_rounds": 8, "max_total_actions": -1}',
+                               encoding="utf-8")
+    s = m.load_settings()
+    assert s["max_look_rounds"] == 8             # 合法覆盖生效
+    assert s["max_total_actions"] == 10          # 非法值（<=0）回退默认
+
+
+def test_load_settings_typed_merge(monkeypatch, tmp_path):
+    """bool/int 分型校验：bool 键只收 bool，int 键只收正 int（bool 不算 int）。"""
+    m = _reload_with_tmp(monkeypatch, tmp_path)
+    m.load_settings()                            # 自举
+    m.SETTINGS_FILE.write_text(
+        '{"auto_diagnose": false, "mem_max_turns": 50, "max_total_actions": true}',
+        encoding="utf-8")
+    s = m.load_settings()
+    assert s["auto_diagnose"] is False           # bool 合法覆盖
+    assert s["mem_max_turns"] == 50              # int 合法覆盖
+    assert s["max_total_actions"] == 10          # bool 塞进 int 键 → 忽略回退默认

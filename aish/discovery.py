@@ -129,12 +129,117 @@ def _scan_local_services() -> List[BackendConfig]:
     return out
 
 
+def _claude_env(home: Path) -> dict:
+    """读 Claude Code 的 settings.json + settings.local.json 的 env 块（local 覆盖 global）。
+
+    Claude Code 给用户留了「自定义 API key」的口子：settings.json 的 env 里可放
+    ANTHROPIC_API_KEY / ANTHROPIC_BASE_URL / ANTHROPIC_MODEL（如把 Claude Code 路由到
+    DeepSeek 的 Anthropic 兼容端点）。这是真实可复用的 key，不是 OAuth 订阅凭证。
+    读不到/损坏返回空 dict。
+    """
+    env: dict = {}
+    for fname in ("settings.json", "settings.local.json"):
+        try:
+            data = json.loads((home / ".claude" / fname).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(data, dict) and isinstance(data.get("env"), dict):
+            env.update(data["env"])          # local 覆盖 global
+    return env
+
+
+def _claude_reusable_key(home: Path) -> str:
+    """Claude Code 配置里可复用的 API key（来自 settings.json 的 env）。
+
+    官方存放自定义 key 的地方是 settings.json 的 env：
+      ANTHROPIC_API_KEY    自定义 API key
+      ANTHROPIC_AUTH_TOKEN 自定义 Authorization: Bearer 值（DeepSeek 官方文档用它放 key）
+    key 的格式不做任何假设——Anthropic 的 sk-ant-、DeepSeek 的 sk-、公司自建兼容端点的
+    任意 token（可能没前缀、可能很短）都原样接受。
+
+    刻意不读 ~/.claude.json 的 customApiKeyResponses.approved：那里存的是「批准过的
+    key 的 hash」（防明文落盘），不是 key 本身；且 hash 与「公司自定义 key」在格式上
+    无法可靠区分（都可能是任意长/无前缀），硬猜只会把 hash 当 key。真正的 key 只认
+    settings env 这一处明确来源。
+    """
+    env = _claude_env(home)
+    return str(env.get("ANTHROPIC_API_KEY") or env.get("ANTHROPIC_AUTH_TOKEN") or "").strip()
+
+
+def _scan_claude_settings() -> List[BackendConfig]:
+    """复用 Claude Code 已配置的 API key（自定义 key，非 OAuth 订阅）。
+
+    key 来自 settings.json 的 env（ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN，任意格式），
+    base_url / model 同源；都没有则返回空（choose_backend 兜底到「手动配置」）。
+    """
+    home = Path.home()
+    key = _claude_reusable_key(home)
+    if not key:
+        return []
+    env = _claude_env(home)
+    base = str(env.get("ANTHROPIC_BASE_URL") or "https://api.anthropic.com").strip()
+    model = str(
+        env.get("ANTHROPIC_MODEL")
+        or env.get("ANTHROPIC_DEFAULT_HAIKU_MODEL")
+        or "claude-haiku-4-5-20251001"
+    )
+    return [BackendConfig(
+        name=f"Claude Code 配置 ({base})",
+        provider="anthropic",
+        api_key=key,
+        base_url=base,
+        model=model,
+        source="claude_code",
+    )]
+
+
+def _claude_approved(home: Path) -> List[str]:
+    """读 ~/.claude.json 的 customApiKeyResponses.approved（字符串列表，可能为空/缺失）。"""
+    try:
+        data = json.loads((home / ".claude.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    approved = data.get("customApiKeyResponses", {}).get("approved", [])
+    return [s for s in approved if isinstance(s, str) and s.strip()]
+
+
+def _scan_claude_json(home: Path) -> List[BackendConfig]:
+    """从 ~/.claude.json 的 customApiKeyResponses.approved 产出候选 key（待验证）。
+
+    这里存的是「批准过的 key」——可能是 hash（不可复用），也可能某版本/流程存了明文。
+    无法从格式区分，所以每个条目都当候选交给 verify_claude_candidates 做真实探活：
+    有效才进可选列表，无效（hash 会 401）被丢弃。base_url/model 与 settings env 配对
+    （claude.json 条目本身不带这些）；最多取前 5 条，避免首次配置探活过多。
+    """
+    approved = _claude_approved(home)
+    if not approved:
+        return []
+    env = _claude_env(home)
+    base = str(env.get("ANTHROPIC_BASE_URL") or "https://api.anthropic.com").strip()
+    model = str(
+        env.get("ANTHROPIC_MODEL")
+        or env.get("ANTHROPIC_DEFAULT_HAIKU_MODEL")
+        or "claude-haiku-4-5-20251001"
+    )
+    return [BackendConfig(
+        name=f"Claude Code 配置 (claude.json, {base})",
+        provider="anthropic",
+        api_key=s.strip(),
+        base_url=base,
+        model=model,
+        source="claude_json",
+    ) for s in approved[:5]]
+
+
 def _scan_tool_traces() -> List[str]:
     """检测已知工具的配置痕迹——这些多为订阅凭证，不可复用调模型。"""
     home = Path.home()
     hints = []
     if (home / ".claude").exists() or (home / ".claude.json").exists():
-        hints.append("Claude Code（~/.claude）：订阅凭证，无法被复用调用模型")
+        # 可复用 key（settings env）→ 归入 usable；claude.json 有 approved 条目 → 是自定义
+        # key 候选（交给验证流程）；两者皆无才是纯 OAuth 订阅，落到这条提示。
+        if not _claude_reusable_key(home) and not _claude_approved(home):
+            hints.append("Claude Code（~/.claude）：订阅凭证，无法被复用调用模型")
     if (home / ".codex").exists():
         hints.append("OpenAI Codex（~/.codex）：订阅凭证，无法被复用调用模型")
     if (home / ".config" / "opencode").exists() or (home / ".opencode.json").exists():
@@ -181,21 +286,34 @@ def _scan_local_proxies() -> List[BackendConfig]:
     return out
 
 
+def verify_claude_candidates(
+    candidates: List[BackendConfig], timeout: int = 8
+) -> Tuple[List[BackendConfig], List[str]]:
+    """逐个真实探活候选 key：通过的保留，失败的丢弃并给出提示文案。
+
+    from .llm import probe_backend 放函数内（同 verify_backend），便于测试 monkeypatch。
+    """
+    from .llm import probe_backend
+    ok_list: List[BackendConfig] = []
+    hints: List[str] = []
+    for c in candidates:
+        verdict, msg = probe_backend(c, timeout)
+        if verdict == "ok":
+            ok_list.append(c)
+        else:
+            hints.append(f"{c.name}：{msg}，已跳过")
+    return ok_list, hints
+
+
 def verify_backend(cfg: BackendConfig, timeout: int = 8) -> Tuple[bool, str]:
     """用户选定后端后验证连通性。返回 (是否可用, 说明)。
 
-    对本地代理等候选后端，选定后调一次最小翻译请求确认可用。
+    基于 probe_backend 的最小探活：不再跑完整翻译（重、慢），只发 max_tokens=1 的小请求
+    判定 key/端点是否可用；timeout 真正透传到 _post。
     """
-    from .llm import translate_to_command, LLMError
-    try:
-        probe = translate_to_command("list files", cfg)
-        if probe:
-            return True, "连接成功"
-        return False, "代理无响应内容"
-    except LLMError as e:
-        return False, str(e)
-    except Exception as e:  # 连接拒绝/超时等
-        return False, f"无法连接：{e}"
+    from .llm import probe_backend
+    verdict, msg = probe_backend(cfg, timeout)
+    return verdict == "ok", msg
 
 
 def discover() -> Tuple[List[BackendConfig], List[str]]:
@@ -203,12 +321,16 @@ def discover() -> Tuple[List[BackendConfig], List[str]]:
 
     探测来源（可扩展——新增来源只加一个 _scan_* 并拼进来）：
       _scan_env             环境变量
+      _scan_claude_json     Claude Code claude.json 候选 key（待验证）
+      _scan_claude_settings Claude Code settings env key
       _scan_local_services  本地服务（Ollama / LM Studio）
       _scan_local_proxies   本地 AI 代理（cc-switch 等，按痕迹触发）
       _scan_tool_traces     已知工具痕迹（仅提示，不可用）
     """
     usable = (
         _scan_env()
+        + _scan_claude_json(Path.home())
+        + _scan_claude_settings()
         + _scan_local_services()
         + _scan_local_proxies()
     )

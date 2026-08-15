@@ -32,7 +32,7 @@ from .agent import (  # noqa: F401
 )
 from .meta import (  # noqa: F401
     _dispatch_meta, _cmd_status, _cmd_config, _is_meta_command,
-    _print_meta_help, _handle_unknown_meta,
+    _print_meta_help,
 )
 from .backend_ui import choose_backend, _interactive_add, _command_only_backend  # noqa: F401
 
@@ -54,9 +54,39 @@ def _graceful_exit() -> None:
         pass                            # 回收失败不阻碍退出
 
 
+def _build_memory() -> Memory:
+    """按 settings 构造分层记忆：热窗口阈值可调 + 本地冷层归档（全量 JSONL）。
+
+    阈值来自 settings.json（mem_max_turns 等），用户可调大热窗口；归档文件每次
+    REPL 会话一个（history-*.jsonl），失败静默降级为纯内存（不归档）。
+    重启续上下文：建完新归档后，把上一份非空归档的尾巴预热回热窗口——
+    「上次聊到哪」不再随进程退出而丢。
+    """
+    from .config import load_settings, new_history_file, latest_history_file
+    s = load_settings()
+    archive = new_history_file()
+    mem = Memory(
+        max_turns=s["mem_max_turns"],
+        max_total_chars=s["mem_max_total_chars"],
+        max_output_chars=s["mem_max_output_chars"],
+        full_turns=s["mem_full_turns"],
+        archive_path=archive,
+    )
+    prev = latest_history_file(exclude=archive)
+    if prev is not None:
+        mem.warm_from_archive(prev)
+    return mem
+
+
 def repl(cfg: BackendConfig) -> None:
     print(f"{C.BOLD}aish{C.RESET} {C.GRAY}— 命令直接执行，自然语言交给 AI。exit 退出，/help 查看命令。{C.RESET}")
-    memory = Memory()   # REPL 常驻进程 → 内存态记忆；exit/Ctrl+D 进程退出即销毁
+    # 后台预热常驻 shell（一次性 daemon 线程，spawn 完即退）：把 source ~/.zshrc +
+    # 握手的 ~2s 启动成本从第一条命令挪到后台，与下面 memory 构建并发。run() 里的
+    # _spawn 锁兜底竞态：若用户手速快到 shell 还没好，首条命令会同步等它 boot 完。
+    import threading
+    from .shell_backend import prewarm
+    threading.Thread(target=prewarm, daemon=True).start()
+    memory = _build_memory()   # REPL 常驻进程 → 内存态热窗口 + 本地冷层归档
     from .prompt import build_prompt
     from .input import read_line, read_line_prefill, _get_session
     prefill = ""        # Ctrl+C 后待恢复的半截输入
