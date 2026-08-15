@@ -176,8 +176,10 @@ def _post(url: str, payload: dict, headers: dict, timeout: int = 30) -> dict:
 
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 5)
-    except FileNotFoundError as e:
-        raise LLMError("未找到 curl 命令。") from e
+    except FileNotFoundError:
+        # curl 缺失（个别精简 Windows 镜像 / 无 curl）：退回 urllib 标准库发同一请求。
+        # 语义与 curl 路径一致：POST JSON、带鉴权头、超时、按 HTTP 状态判错、返回解析后 body。
+        return _post_urllib(url, payload, headers, timeout)
     except subprocess.TimeoutExpired as e:
         raise LLMError(f"AI 后端请求超时（{timeout}s 无响应）: {url}") from e
 
@@ -200,6 +202,36 @@ def _post(url: str, payload: dict, headers: dict, timeout: int = 30) -> dict:
     if status >= 400:
         raise LLMError(f"LLM 请求失败 HTTP {status}: {body_text[:300]}", status=status)
 
+    try:
+        return json.loads(body_text)
+    except json.JSONDecodeError as e:
+        raise LLMError(f"LLM 返回非 JSON: {body_text[:300]}") from e
+
+
+def _post_urllib(url: str, payload: dict, headers: dict, timeout: int) -> dict:
+    """curl 缺失时的 urllib 兜底（Windows 个别镜像）。契约与 _post 一致：返回解析后的 body。
+
+    只用于 curl 不可用的环境；curl 正常时仍走 _post（curl 的请求格式对部分网关/代理
+    兼容性最好，见 _post 注释）。urllib 的 TLS/代理行为与 curl 不同，故只作兜底。
+    """
+    import urllib.error
+    import urllib.request
+
+    data = json.dumps(payload).encode("utf-8")
+    req_headers = {"Content-Type": "application/json", **headers}
+    req = urllib.request.Request(url, data=data, headers=req_headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status = resp.status
+            body_text = resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        status = e.code
+        body_text = e.read().decode("utf-8", "replace")
+    except (urllib.error.URLError, OSError) as e:
+        raise LLMError(f"AI 后端请求失败（连接/超时）: {url}") from e
+
+    if status >= 400:
+        raise LLMError(f"LLM 请求失败 HTTP {status}: {body_text[:300]}", status=status)
     try:
         return json.loads(body_text)
     except json.JSONDecodeError as e:

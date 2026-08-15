@@ -44,6 +44,14 @@ _DANGEROUS_PATTERNS = [
     r"\bDROP\s+TABLE\b",                          # 删表（不区分大小写另处理）
     r"\bmkfs\.",                                  # 各种文件系统格式化
     r">\s*/dev/sd[a-z]",                          # 写裸设备
+    # ---- Windows 高危命令（POSIX 上不出现，无害；Windows 上兜住 cmd/PowerShell 破坏面）----
+    r"\bRemove-Item\b[^\r\n]*-(Recurse|Force)",   # PowerShell 递归/强删（rm -rf 的 cmdlet 原形）
+    r"\bdel\s+/[sq]",                             # cmd 删除（del /s /q）
+    r"\brd\s+/[sq]",                              # cmd 删目录（rd /s /q）
+    r"\bformat\s+[a-z]:",                         # 格式化磁盘（format c:）
+    r"\bdiskpart\b",                              # 磁盘分区工具
+    r"\bStop-Computer\b",                         # 关机
+    r"\bRestart-Computer\b",                      # 重启
 ]
 
 # 只读安全命令白名单（首词匹配）。
@@ -54,6 +62,11 @@ _SAFE_COMMANDS = {
     "tail", "grep", "find", "which", "whoami", "date", "uname", "history",
     "printenv", "wc", "file", "stat", "tree", "hostname", "uptime",
     "git status", "git log", "git diff", "git branch", "git show",
+    # ---- Windows 只读命令 / cmdlet（POSIX 上不出现，无害）----
+    "dir", "type", "where", "findstr", "tasklist", "systeminfo",
+    "Get-ChildItem", "Get-Content", "Get-Location", "Get-Process", "Get-Service",
+    "Get-Date", "Get-Command", "Get-History", "Get-Help", "Get-Alias",
+    "Select-String", "Write-Output", "Test-Path", "Get-Item",
 }
 
 # 命令包装器：首词是个"运行别的命令"的壳。对其分级必须剥掉壳、取真实命令重新判。
@@ -501,15 +514,31 @@ def missing_command(returncode: int, output: str) -> Optional[str]:
     """从执行结果判断是否「命令未安装」。是则返回缺失的命令名，否则 None。
 
     依据：POSIX shell 对「命令不存在」返回退出码 127，stderr 常见
-    "command not found" / "not found" 字样。
+    "command not found" / "not found" 字样；Windows PowerShell 抛
+    CommandNotFoundException，输出含 "is not recognized as the name of a cmdlet…"。
+    PowerShell 对终止错误的退出码语义与 POSIX 不同（rc 可能是 1 甚至陈旧值），
+    故 Windows 侧**优先按输出特征识别，不看 rc**，避免漏判。
     """
-    if returncode != 127:
-        return None
-    # 尝试从输出里提取缺失的命令名
-    m = re.search(r"[: ]\s*([A-Za-z0-9_.+-]+)\s*:\s*(?:command )?not found", output)
+    out = output or ""
+
+    # Windows PowerShell「命令不存在」：按输出特征识别（rc 不可靠，不卡 rc）。
+    m = re.search(
+        r"(?:the term|无法将)\s*['\"“「]?([A-Za-z0-9_.+-]+)['\"”」]?\s*(?:is not recognized|识别为)",
+        out, re.IGNORECASE)
     if m:
         return m.group(1)
-    m = re.search(r"command not found[:\s]+([A-Za-z0-9_.+-]+)", output)
+    if "CommandNotFoundException" in out:
+        m = re.search(r"['\"]([A-Za-z0-9_.+-]+)['\"]", out)
+        if m:
+            return m.group(1)
+
+    # POSIX「命令不存在」：rc=127 + "command not found"
+    if returncode != 127:
+        return None
+    m = re.search(r"[: ]\s*([A-Za-z0-9_.+-]+)\s*:\s*(?:command )?not found", out)
+    if m:
+        return m.group(1)
+    m = re.search(r"command not found[:\s]+([A-Za-z0-9_.+-]+)", out)
     if m:
         return m.group(1)
     return None  # 是 127 但解析不出名字，调用方可用首词兜底
@@ -581,6 +610,45 @@ _PKG_MANAGERS = [
         "install": "sudo apk add {pkg}",
         "check": ["apk", "info", "--description", "{pkg}"],
         "installed": [["apk", "info", "-e", "{pkg}"]],  # -e 仅判包是否已装
+    },
+    # ---- Windows 包管理器（POSIX 上 shutil.which 查不到，自动跳过）----
+    # winget 的 search/list 无结果也可能 rc=0，故 check/installed 都用 match 输出正则。
+    # winget 包 id 不透明（Microsoft.WindowsTerminal），无法从 id 反推命令名 → provided 缺省，
+    # package_provided_command 对 winget 返回 None，交 LLM 兜底（包名≠命令名在 winget 少见）。
+    {
+        "name": "winget",
+        "install": "winget install --id {pkg}",
+        "check": {
+            "argv": ["winget", "search", "--id", "{pkg}"],
+            "match": r"{pkg}",
+        },
+        "installed": [{
+            "argv": ["winget", "list", "--id", "{pkg}"],
+            "match": r"{pkg}",
+        }],
+    },
+    # scoop：用户态（免管理员），最像 Homebrew。命令名≈包名，shims 在 ~/scoop/shims。
+    {
+        "name": "scoop",
+        "install": "scoop install {pkg}",
+        "check": {
+            "argv": ["scoop", "search", "{pkg}"],
+            "match": r"{pkg}",
+        },
+        "installed": [{
+            "argv": ["scoop", "list", "{pkg}"],
+            "match": r"^{pkg}\s",
+        }],
+    },
+    # choco：需管理员。命令名≈包名，shims 在 %ChocolateyInstall%\bin。
+    {
+        "name": "choco",
+        "install": "choco install {pkg}",
+        "check": ["choco", "search", "{pkg}", "--exact"],   # --exact 精确查，rc=0 即存在
+        "installed": [{
+            "argv": ["choco", "list", "--local-only", "{pkg}"],
+            "match": r"^{pkg}\s",
+        }],
     },
 ]
 
@@ -665,15 +733,31 @@ def is_installable(pkg: str, timeout: int = 8) -> bool:
     pm = detect_pkg_manager()
     if not pm:
         return False
-    argv = [part.format(pkg=pkg) for part in pm["check"]]
+    # check 同 installed 支持两种形态：纯命令列表（rc 判定）+ dict(argv+match，输出正则判定）。
+    # winget 的 search 无结果也 rc=0，必须靠 match 输出正则判「确实有结果」。
+    check = pm["check"]
+    if isinstance(check, dict):
+        argv_tpl, match_re = check["argv"], check.get("match")
+    else:
+        argv_tpl, match_re = check, None
+    argv = [part.format(pkg=pkg) for part in argv_tpl]
     try:
-        proc = subprocess.run(
-            argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            timeout=timeout,
-        )
-        return proc.returncode == 0
+        if match_re is not None:
+            proc = subprocess.run(
+                argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                text=True, timeout=timeout,
+            )
+        else:
+            proc = subprocess.run(
+                argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=timeout,
+            )
     except (OSError, subprocess.TimeoutExpired):
         return False
+    if match_re is not None:
+        pattern = match_re.format(pkg=re.escape(pkg))
+        return bool(re.search(pattern, proc.stdout or "", re.IGNORECASE))
+    return proc.returncode == 0
 
 
 def package_provided_command(pkg: str,

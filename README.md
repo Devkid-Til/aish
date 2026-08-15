@@ -10,7 +10,7 @@
 [![CI](https://github.com/Devkid-Til/aish/actions/workflows/test.yml/badge.svg)](https://github.com/Devkid-Til/aish/actions/workflows/test.yml)
 [![Python](https://img.shields.io/badge/python-%E2%89%A53.9-blue)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
-[![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey)](#%E5%85%BC%E5%AE%B9%E6%80%A7)
+[![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey)](#%E5%85%BC%E5%AE%B9%E6%80%A7)
 
 </div>
 
@@ -76,8 +76,14 @@ aish 把这两件事合进**一个终端**：
 | Ubuntu / Debian | bash, zsh | apt | ✅ 实测（Ubuntu 26.04 / bash 5.3） |
 | CentOS / RHEL / Rocky / Alma | bash, zsh | dnf / yum | ✅ 实测（Rocky 9 / bash 5.1） |
 | Arch / openSUSE / Alpine | bash, zsh | pacman / zypper / apk | ✅ 支持（同一代码路径） |
+| Windows 10/11 | PowerShell 7+（pwsh） | winget / scoop / choco | ⚠️ 新（ConPTY，需真机验证） |
 
-要求 **Python ≥ 3.9**。CI 在 ubuntu / macOS × Python 3.9 / 3.11 / 3.13 上跑全量测试。
+要求 **Python ≥ 3.9**；Windows 额外要求 **PowerShell 7+** 与 **Windows 10 1809+**（ConPTY）。
+CI 在 ubuntu / macOS / windows × Python 3.9 / 3.11 / 3.13 上跑全量测试。
+
+> Windows 已知近似：PowerShell 无 POSIX 统一退出码（`$LASTEXITCODE` 只覆盖原生 exe，
+> `$?` 是 bool），分帧里的退出码为「0 / 1 / 原生码」近似——`?` 失败诊断与记忆标记的
+> 退出码精度略低于 POSIX。
 
 ## 安装
 
@@ -89,6 +95,18 @@ curl -LsSf https://raw.githubusercontent.com/Devkid-Til/aish/main/install.sh | b
 
 脚本用 [uv](https://github.com/astral-sh/uv) 在用户目录（`~/.local/bin`）完成全部安装——
 **不需要 sudo**，也不依赖系统自带的 python/pip（裸 Ubuntu 也能装）。卸载：`bash install.sh --uninstall`。
+
+### Windows（PowerShell）
+
+```powershell
+# 远程安装（PowerShell 7+）
+irm https://raw.githubusercontent.com/Devkid-Til/aish/main/install.ps1 | iex
+
+# 或从仓库安装（已 clone 本仓库）
+.\install.ps1
+```
+
+同一套 uv 路径，装到 `~\.local\bin`，免管理员。卸载：`.\install.ps1 -Uninstall`。
 
 ### 手动安装
 

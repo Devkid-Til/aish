@@ -45,9 +45,21 @@ def _available_tools() -> str:
     candidates = [
         "git", "docker", "kubectl", "ffmpeg", "jq", "rg", "fd", "tree",
         "htop", "curl", "wget", "python3", "node", "npm", "go", "rustc",
+        # Windows 工具（POSIX 上 which 查不到，自动跳过）
+        "python", "winget", "scoop", "choco", "pwsh", "powershell",
     ]
     installed = [c for c in candidates if shutil.which(c)]
     return "、".join(installed) if installed else ""
+
+
+def _shell_desc() -> str:
+    """当前 shell 描述：POSIX 取 $SHELL；Windows 无 $SHELL，用 $PSModulePath/COMSPEC 判断。"""
+    if platform.system() == "Windows":
+        # PowerShell 会设 $PSModulePath（5.1 与 7+ 都有）；否则退回 cmd（COMSPEC）。
+        if os.environ.get("PSModulePath"):
+            return "PowerShell"
+        return os.environ.get("COMSPEC", "").split("\\")[-1] or "cmd"
+    return os.environ.get("SHELL", "").split("/")[-1] or "sh"
 
 
 def collect() -> str:
@@ -55,14 +67,16 @@ def collect() -> str:
     lines = []
 
     # 系统 / shell
-    os_name = platform.system()  # Darwin / Linux
+    os_name = platform.system()  # Darwin / Linux / Windows
     if os_name == "Darwin":
         os_desc = f"macOS {platform.mac_ver()[0]}"
     elif os_name == "Linux":
         os_desc = "Linux"
+    elif os_name == "Windows":
+        os_desc = f"Windows {platform.release()}"
     else:
         os_desc = os_name
-    shell = os.environ.get("SHELL", "").split("/")[-1] or "sh"
+    shell = _shell_desc()
     lines.append(f"操作系统：{os_desc}；shell：{shell}")
 
     # 当前目录（用 ~ 缩短家目录）；优先常驻 shell 的 cwd（cd 跟随）

@@ -1,0 +1,249 @@
+"""Windows / PowerShell 移植的纯逻辑单测。
+
+在 POSIX（macOS/Linux）上即可运行：Windows 专属的判定逻辑（missing_command 的
+CommandNotFoundException、winget/choco/scoop 包管理器、PowerShell 风险模型、路由
+内建、Get-Command 解析、Windows 后端的回显抑制状态机）都 mock 掉外部交互后测。
+真 ConPTY 端到端（起真 pwsh）需在 Windows 机器手动 smoke（CI 无 TTY）。
+
+不 import pywinpty（它只在 win32 安装）；shell_backend_win 在 POSIX 上可 import，
+因为 pywinpty 是惰性导入（_spawn_locked 内），模块级只依赖 shell_backend 的纯逻辑。
+"""
+
+from __future__ import annotations
+
+import queue
+
+
+# ---- missing_command：PowerShell 的「命令不存在」----
+
+def test_missing_command_powershell_not_recognized():
+    from aish.executor import missing_command
+    out = ("foo: The term 'foo' is not recognized as the name of a cmdlet, "
+           "function, script file, or operable program.")
+    assert missing_command(1, out) == "foo"
+    # PowerShell 对终止错误的退出码语义与 POSIX 不同（可能是 0/1/陈旧值），按输出识别，不看 rc
+    assert missing_command(0, out) == "foo"
+    assert missing_command(127, out) == "foo"
+
+
+def test_missing_command_powershell_chinese():
+    from aish.executor import missing_command
+    out = "无法将“bar”识别为 cmdlet、函数、脚本文件或可运行程序的名称。"
+    assert missing_command(1, out) == "bar"
+
+
+def test_missing_command_posix_still_works():
+    from aish.executor import missing_command
+    assert missing_command(127, "bash: foo: command not found") == "foo"
+    assert missing_command(127, "zsh: command not found: bar") == "bar"
+    assert missing_command(0, "some unrelated error") is None
+    assert missing_command(1, "some unrelated error") is None
+
+
+# ---- 包管理器：winget/choco/scoop----
+
+def test_detect_pkg_manager_windows(monkeypatch):
+    from aish import executor
+
+    def fake_which(name):
+        return name if name in ("winget", "scoop", "choco") else None
+
+    monkeypatch.setattr(executor.shutil, "which", fake_which)
+    pm = executor.detect_pkg_manager()
+    assert pm is not None and pm["name"] == "winget"
+
+
+def test_is_installable_winget_match_form(monkeypatch):
+    from aish import executor
+
+    monkeypatch.setattr(executor.shutil, "which", lambda n: "winget" if n == "winget" else None)
+    monkeypatch.setattr(executor, "is_pkg_installed", lambda pkg, timeout=8: False)
+
+    class FakeProc:
+        returncode = 0
+        stdout = "Microsoft.WindowsTerminal 1.20 winget\n"
+
+    calls = []
+
+    def fake_run(argv, **kw):
+        calls.append(argv)
+        return FakeProc()
+
+    monkeypatch.setattr(executor.subprocess, "run", fake_run)
+    # winget 的 check 走 match 输出正则（rc=0 但无结果也不可信）
+    assert executor.is_installable("WindowsTerminal") is True
+    assert calls and calls[0][:3] == ["winget", "search", "--id"]
+
+
+def test_is_installable_winget_no_match(monkeypatch):
+    from aish import executor
+
+    monkeypatch.setattr(executor.shutil, "which", lambda n: "winget" if n == "winget" else None)
+    monkeypatch.setattr(executor, "is_pkg_installed", lambda pkg, timeout=8: False)
+
+    class FakeProc:
+        returncode = 0
+        stdout = "No package found matching input criteria.\n"
+
+    monkeypatch.setattr(executor.subprocess, "run", lambda argv, **kw: FakeProc())
+    assert executor.is_installable("DefinitelyNotARealPkg") is False
+
+
+# ---- 风险模型：Windows 命令----
+
+def test_assess_risk_windows_dangerous():
+    from aish.executor import assess_risk, Risk
+    assert assess_risk("Remove-Item -Recurse -Force foo") == Risk.DANGEROUS
+    assert assess_risk("Remove-Item -Force x") == Risk.DANGEROUS
+    assert assess_risk("format c:") == Risk.DANGEROUS
+    assert assess_risk("del /s /q *") == Risk.DANGEROUS
+    assert assess_risk("rd /s /q build") == Risk.DANGEROUS
+    assert assess_risk("Stop-Computer") == Risk.DANGEROUS
+    assert assess_risk("diskpart") == Risk.DANGEROUS
+
+
+def test_assess_risk_windows_safe():
+    from aish.executor import assess_risk, Risk
+    assert assess_risk("Get-ChildItem") == Risk.SAFE
+    assert assess_risk("Get-Process") == Risk.SAFE
+    assert assess_risk("dir") == Risk.SAFE
+    assert assess_risk("type foo.txt") == Risk.SAFE
+    # 含重定向（写）的 Get-* 仍不判 SAFE
+    assert assess_risk("Get-ChildItem > out.txt") == Risk.WRITE
+
+
+# ---- 路由：PowerShell 内建/cmdlet----
+
+def test_classify_windows_builtins():
+    from aish.router import classify, Route
+    assert classify("dir") == Route.COMMAND
+    assert classify("Get-ChildItem") == Route.COMMAND
+    assert classify("del *.tmp") == Route.COMMAND
+    assert classify("Get-Process") == Route.COMMAND
+
+
+# ---- context：Windows shell 识别----
+
+def test_shell_desc_windows(monkeypatch):
+    from aish import context
+    monkeypatch.setattr(context.platform, "system", lambda: "Windows")
+    monkeypatch.delenv("PSModulePath", raising=False)
+    monkeypatch.setenv("COMSPEC", "C:\\Windows\\System32\\cmd.exe")
+    assert context._shell_desc() == "cmd.exe"
+    monkeypatch.setenv("PSModulePath", "C:\\Program Files\\PowerShell\\7\\Modules")
+    assert context._shell_desc() == "PowerShell"
+
+
+# ---- Windows 后端：回显抑制状态机（核心设计）----
+
+def test_windows_backend_echo_swallow_and_capture():
+    """写命令前置 IN_PROMPT → PSReadLine 回显被吞，C 后输出被捕获，D 拿退出码。
+
+    OSC 133 帧语义：A→IN_PROMPT、C→IN_OUTPUT（输出开始）、D→IDLE（带退出码）。
+    Windows 注入的 AddToHistoryHandler 发 C、prompt 发 D+OSC7+A，与 POSIX 一致。
+    """
+    from aish.shell_backend import OscParser, IN_PROMPT, IN_OUTPUT
+
+    p = OscParser()
+    p.begin_command()
+    p.state = IN_PROMPT                     # 等价 shell_backend_win._run_persistent 的写法
+
+    echo, _ = p.feed("dir")                 # PSReadLine 把 aish 写入的命令当按键回显
+    assert echo == ""                       # IN_PROMPT 段吞掉回显（不回显、不捕获）
+
+    echo, _ = p.feed("\x1b]133;C;aid=1\x07")   # AddToHistoryHandler 发 C
+    assert p.state == IN_OUTPUT             # C → 输出开始
+
+    echo, events = p.feed("listing\r\n")    # 命令输出
+    assert echo == "listing\r\n"            # 输出回显
+    assert any(k == "output" for k, _ in events)  # 且进捕获
+
+    echo, events = p.feed("\x1b]133;D;0;aid=1\x07")  # prompt 发 D（带退出码 0）
+    assert p.frame_done and p.exit_code == 0
+
+
+def test_run_persistent_captures_output_and_exit_code():
+    """用假 ConPTY 进程跑 _run_persistent：验证写 \r、吞回显、捕获输出、退出码。"""
+    from aish import shell_backend_win as w
+
+    class FakeProc:
+        def __init__(self):
+            self.written = b""
+            self.alive = True
+
+        def write(self, data):
+            self.written += data
+
+        def isalive(self):
+            return self.alive
+
+    b = w.WindowsShellBackend()
+    b._available = True
+    b._proc = FakeProc()
+    b._queue = queue.Queue()
+    # 脚本化读流：回显(吞) → C → 输出 → D;42
+    for c in (b"dir", b"\x1b]133;C;aid=1\x07", b"foo.txt\r\n",
+              b"\x1b]133;D;42;aid=1\x07"):
+        b._queue.put(c)
+
+    code, out = b._run_persistent(
+        "dir", capture=True, interactive_stdin=False, echo=False,
+        output_tap=None, mask_output=False, fullscreen=False,
+        tail_capture=False, log_file=None)
+
+    assert b._proc.written == b"dir\r"      # Windows 控制台 Enter = CR
+    assert code == 42
+    assert "foo.txt" in out
+
+
+def test_ps_inject_has_required_hooks():
+    from aish.shell_backend_win import _PS_INJECT
+    assert "function global:prompt" in _PS_INJECT
+    assert "AddToHistoryHandler" in _PS_INJECT
+    assert "133;D" in _PS_INJECT
+    assert "133;C" in _PS_INJECT
+    assert "133;A" in _PS_INJECT
+    assert "7;file://" in _PS_INJECT
+    assert "HistorySaveStyle SaveNothing" in _PS_INJECT
+
+
+# ---- Windows 后端：Get-Command 解析----
+
+def test_resolve_in_shell_get_command(monkeypatch):
+    from aish import shell_backend_win as w
+    w._RESOLVE_CACHE.clear()
+
+    state = {"out": "Cmdlet"}
+
+    class FakeBackend:
+        @classmethod
+        def get(cls):
+            return cls()
+
+        def run(self, cmd, capture=True, echo=False):
+            assert "Get-Command" in cmd
+            return 0, state["out"]
+
+    monkeypatch.setattr(w, "WindowsShellBackend", FakeBackend)
+    assert w.resolve_in_shell("Get-ChildItem") == "builtin"
+
+    state["out"] = "Alias"
+    w._RESOLVE_CACHE.clear()
+    assert w.resolve_in_shell("ls") == "alias"
+
+    state["out"] = "Application"
+    w._RESOLVE_CACHE.clear()
+    assert w.resolve_in_shell("git") == "command"
+
+    state["out"] = "Function"
+    w._RESOLVE_CACHE.clear()
+    assert w.resolve_in_shell("myfunc") == "function"
+
+    w._RESOLVE_CACHE.clear()
+
+
+def test_resolve_in_shell_empty_none():
+    from aish import shell_backend_win as w
+    w._RESOLVE_CACHE.clear()
+    assert w.resolve_in_shell("") == "none"
+    assert w.resolve_in_shell("   ") == "none"

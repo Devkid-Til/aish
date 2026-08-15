@@ -22,13 +22,17 @@ OSC 133 帧结构（shell 在每条命令边界 printf 这些标记）：
 from __future__ import annotations
 
 import os
-import pty as _pty
 import select
 import signal as _signal
 import struct
 import threading
 import time
 from typing import List, Optional, Tuple
+
+try:
+    import pty as _pty      # POSIX 专属；Windows 无 pty 模块（仅 PosixShellBackend 用）
+except ImportError:
+    _pty = None
 
 # OSC 序列边界：以 ESC ] 开始，以 BEL(\x07) 或 ESC \ 终止。
 _ESC = "\x1b"
@@ -391,14 +395,16 @@ def _detect_shell() -> Optional[str]:
     return None
 
 
-class ShellBackend:
+class PosixShellBackend:
     """常驻 pty 真 shell + OSC 133 分帧执行后端。模块级单例，懒启动。
 
     生命周期：get() 取/建单例 → 起 shell + 注入 + 握手探针 → available。
     注入失败 → available=False，run() 自动切 run_fallback（每条 sh -c 独立 pty，旧行为）。
+
+    仅 POSIX（pty.fork/termios/fcntl）。Windows 见 shell_backend_win.WindowsShellBackend。
     """
 
-    _instance: Optional["ShellBackend"] = None
+    _instance: Optional["PosixShellBackend"] = None
 
     def __init__(self) -> None:
         self._shell_kind = _detect_shell()
@@ -414,7 +420,7 @@ class ShellBackend:
         self._overlay = None                   # 当前活跃的全屏内存屏（SIGWINCH 时同步 resize）
 
     @classmethod
-    def get(cls) -> "ShellBackend":
+    def get(cls) -> "PosixShellBackend":
         if cls._instance is None:
             import atexit
             cls._instance = cls()
@@ -1122,3 +1128,29 @@ def rehash_shell() -> None:
         run_persistent("rehash" if kind_zsh else "hash -r", capture=True, echo=False)
     except Exception:
         pass
+
+
+# ============================================================================
+# 平台分派：POSIX 用本文件的 PosixShellBackend，Windows 用 shell_backend_win 的
+# WindowsShellBackend（ConPTY 常驻 pwsh）。放在文件**末尾**：shell_backend_win 依赖
+# 本文件的 OscParser（纯逻辑），只能在本文件所有符号定义完毕后导入，避免循环导入。
+#
+# 外部一律 `from .shell_backend import ShellBackend / resolve_in_shell / rehash_shell`，
+# 经此分派拿到正确实现。run_persistent / backend_cwd / prewarm 通过模块级 ShellBackend
+# 的运行时查找自动跟随（Python 函数体里的全局名在调用时解析）。
+# ============================================================================
+import sys as _sys
+
+if _sys.platform == "win32":
+    from .shell_backend_win import (
+        WindowsShellBackend,
+        resolve_in_shell as _resolve_in_shell_win,
+        rehash_shell as _rehash_shell_win,
+    )
+    ShellBackend = WindowsShellBackend
+    # 覆盖模块级函数：agent/router 以 `from .shell_backend import resolve_in_shell`
+    # 惰性导入，运行时取到的是这里覆盖后的 Windows 实现（Get-Command 解析，非 whence/type）。
+    resolve_in_shell = _resolve_in_shell_win
+    rehash_shell = _rehash_shell_win
+else:
+    ShellBackend = PosixShellBackend
