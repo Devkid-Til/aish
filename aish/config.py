@@ -260,7 +260,7 @@ def load_readonly_whitelist() -> List[str]:
       缺失 → 内置默认（自举落盘进 settings.json）
       合法 → 用户名单（空数组 = 全部禁用自主只读）
       损坏 → 回退内置默认 + 打印警告
-    旧版独立文件 readonly_commands.json 在首次自举时自动迁移进 settings。
+    旧版独立文件 readonly_commands.json 会自动迁移进 settings（首次自举或旧版本升级时）。
 
     安全提示：本白名单只是 agentic loop 自动执行的第一道闸，第二道风险分级
     （assess_risk==SAFE）永远会跑——即使把危险命令加进白名单，含重定向/管道/
@@ -372,7 +372,11 @@ def _merge_settings(data: dict) -> dict:
 
 
 def load_settings() -> dict:
-    """加载可调参数（刹车阈值/记忆阈值等）。键缺失补默认值，坏值忽略回退默认。"""
+    """加载可调参数（刹车阈值/记忆阈值等）。键缺失补默认值，坏值忽略回退默认。
+
+    自愈：文件缺失→写默认自举；文件存在但缺键（旧版本遗留）→合并后回写补齐，让磁盘上
+    的 settings.json 始终与默认结构对齐，用户可直接看到/改全部键。
+    """
     if not SETTINGS_FILE.exists():
         settings = dict(_DEFAULT_SETTINGS)
         _migrate_legacy_readonly(settings)   # 旧独立白名单文件 → 折进 settings
@@ -382,10 +386,18 @@ def load_settings() -> dict:
         data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             raise ValueError("settings 必须是 JSON 对象")
-        return _merge_settings(data)
     except (json.JSONDecodeError, ValueError, OSError) as e:
         print(f"⚠️  可调参数 {SETTINGS_FILE} 损坏（{e}），已回退内置默认。")
         return dict(_DEFAULT_SETTINGS)
+
+    merged = _merge_settings(data)
+    # 旧版独立白名单文件 → 折进 settings（settings 里还没显式写 readonly_whitelist 才迁）
+    migrated = ("readonly_whitelist" not in data) and _migrate_legacy_readonly(merged)
+    # 缺键补齐（旧版本升级）：有缺键或刚迁移，就回写；保留用户文件里我们还不认识的键
+    if migrated or set(_DEFAULT_SETTINGS) - set(data):
+        merged.update({k: v for k, v in data.items() if k not in _DEFAULT_SETTINGS})
+        _write_settings(merged)
+    return merged
 
 
 def _write_settings(settings: dict) -> None:
@@ -400,21 +412,23 @@ def _write_settings(settings: dict) -> None:
         pass
 
 
-def _migrate_legacy_readonly(settings: dict) -> None:
+def _migrate_legacy_readonly(settings: dict) -> bool:
     """旧版独立白名单文件 readonly_commands.json → settings 的 readonly_whitelist。
 
-    只在 settings.json 首次自举时调用。有合法旧文件就用旧值并删旧文件（避免两处真相
-    打架）；旧文件损坏/无文件则保持默认，静默。
+    有合法旧文件就用旧值并删旧文件（避免两处真相打架），返回 True；旧文件损坏/无文件
+    则保持默认、静默，返回 False。
     """
     if not LEGACY_READONLY_FILE.exists():
-        return
+        return False
     try:
         data = json.loads(LEGACY_READONLY_FILE.read_text(encoding="utf-8"))
         if isinstance(data, list) and all(isinstance(x, str) for x in data):
             settings["readonly_whitelist"] = [x.strip() for x in data if x.strip()]
             LEGACY_READONLY_FILE.unlink()
+            return True
     except (json.JSONDecodeError, ValueError, OSError):
         pass
+    return False
 
 
 # ---- 交互会话日志（无界会话的全量输出落盘；记忆里只留尾部）----

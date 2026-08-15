@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import importlib
+import json
 
 import aish.config as cfg_mod
 from aish.config import BackendConfig
@@ -219,6 +220,19 @@ def test_load_settings_typed_merge(monkeypatch, tmp_path):
     assert s["auto_diagnose"] is False           # bool 合法覆盖
     assert s["mem_max_turns"] == 50              # int 合法覆盖
     assert s["max_total_actions"] == 10          # bool 塞进 int 键 → 忽略回退默认
+
+
+def test_load_settings_backfills_missing_keys(monkeypatch, tmp_path):
+    """旧版本遗留的 settings.json（缺键）加载后回写补齐到磁盘。"""
+    m = _reload_with_tmp(monkeypatch, tmp_path)
+    m.CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    m.SETTINGS_FILE.write_text('{"max_look_rounds": 8}', encoding="utf-8")
+    s = m.load_settings()
+    assert s["max_look_rounds"] == 8
+    assert s["max_total_actions"] == m._DEFAULT_SETTINGS["max_total_actions"]
+    on_disk = json.loads(m.SETTINGS_FILE.read_text(encoding="utf-8"))
+    assert on_disk["max_total_actions"] == m._DEFAULT_SETTINGS["max_total_actions"]  # 落盘补齐
+    assert on_disk["readonly_whitelist"] == m._DEFAULT_READONLY
 
 
 def test_persistence_limits_configurable(monkeypatch, tmp_path):
