@@ -188,41 +188,27 @@ def test_cmd_shape_allows_chinese_args(cfg_tmp, monkeypatch):
     assert len(confirmed) == 1                        # 正常确认执行，没被打回
 
 
-def test_diagnose_fix_sentence_not_executed(cfg_tmp, monkeypatch):
-    """诊断的「修复命令」是自然语言句子 → 降级为文本展示，不 confirm、不执行。
+def test_failed_command_routes_to_loop(cfg_tmp, monkeypatch):
+    """用户直通命令失败（输出非空）→ 自动合成失败报告进主 loop（不再有独立 _diagnose）。
 
-    真机惨案：「无法给出确切修复命令——需要先看到实际错误（如 `Permission denied`…）」
-    被当命令执行，反引号触发命令替换炸出一串 command not found。
+    失败诊断并入主回路：interpret 收到的应是「失败报告」文本，而非「按 ? 诊断」的
+    独立 prompt；随后走同一条 ANSWER/CMD 处理。
     """
     _, ag, _, _ = cfg_tmp
-    monkeypatch.setattr(ag, "run_captured", lambda cmd, display=None: (1, "some error"))
+    monkeypatch.setattr(ag, "run_captured", lambda cmd, display=None: (1, "boom"))
     monkeypatch.setattr(ag, "missing_command", lambda code, out: None)
-    monkeypatch.setattr(ag, "_ask", lambda prompt: "?")          # 用户按 ? 诊断
-    monkeypatch.setattr("aish.llm.diagnose_failure",
-                        lambda *a, **k: "原因：输出未捕获\n修复：无法给出确切修复命令——需要先看到实际错误（如 `Permission denied`）")
-    monkeypatch.setattr(ag, "confirm",
-                        lambda *a, **k: (_ for _ in ()).throw(AssertionError("不该走到确认")))
-    ag.handle_input("/etc/hosts", _FakeCfg(), Memory())
-
-
-def test_diagnose_uncaptured_output_annotated(cfg_tmp, monkeypatch):
-    """交互命令（ssh）capture=False 的空输出 → 诊断输入带「未捕获」标注，不脑补无错误。"""
-    _, ag, _, _ = cfg_tmp
-    monkeypatch.setattr(ag, "run_captured", lambda cmd, display=None: (255, ""))
-    monkeypatch.setattr(ag, "missing_command", lambda code, out: None)
-    monkeypatch.setattr(ag, "_ask", lambda prompt: "?")
-    monkeypatch.setattr("aish.executor.is_line_interactive_command", lambda c: True)
-    monkeypatch.setattr("aish.executor.is_fullscreen_command", lambda c: False)
     seen = {}
-    def fake_diag(cmd, out, cfg, **k):
-        seen["out"] = out
-        return "原因：x"
-    monkeypatch.setattr("aish.llm.diagnose_failure", fake_diag)
-    ag.handle_input("ssh foo", _FakeCfg(), Memory())
-    assert "未被捕获" in seen["out"]
+    from aish.llm import Interpretation
+    def interp(text, cfg, history=None):
+        seen["text"] = text
+        return Interpretation("answer", "失败原因：xxx")
+    monkeypatch.setattr(ag, "interpret", interp)
+    ag.handle_input("/etc/hosts", _FakeCfg(), Memory())
+    assert "失败" in seen["text"]
+    assert "退出码 1" in seen["text"]
 
 
-# ---- 统一刹车：诊断循环「失败后原样/叠加旗标重试」----
+# ---- 意图指纹（_cmd_fingerprint）：空转/失败重试刹车共用原语 ----
 
 def test_cmd_fingerprint_ignores_flag_values(cfg_tmp):
     """指纹滤掉 KEY=VALUE 形旗标值：叠加 -o A=B 的变体与原命令同指纹（绕不过重复刹车）。"""
@@ -232,89 +218,6 @@ def test_cmd_fingerprint_ignores_flag_values(cfg_tmp):
     assert base == variant
     # 但目标不同仍是不同意图
     assert ag._cmd_fingerprint("ssh-copy-id a@h1") != ag._cmd_fingerprint("ssh-copy-id a@h2")
-
-
-def test_fix_already_failed_matches_flag_variant(cfg_tmp, monkeypatch):
-    """新尺度：逐字同串第一次就刹；换旗标的变体允许一次，失败 ≥2 次才刹。
-
-    指纹对旗标是盲的——ssh-copy-id 叠 -o（幌子，该刹）与 fc -；→fc -l（旗标即
-    修复点，不该刹）分不开，故给变体一次尝试机会，第二次同意图失败才刹。
-    """
-    _, ag, _, _ = cfg_tmp
-    import aish.render as render_mod
-    render_mod._RECENT_CMDS.clear()
-    # 只失败 1 次：换旗标的变体放行（fc -； → fc -l 的情形不该被误刹）
-    render_mod.record_last_command("fc -；", 1, "bad option")
-    assert ag._fix_already_failed("fc -l") is None
-    # 但逐字同串第一次就刹（一模一样再跑大概率同样的错）
-    assert ag._fix_already_failed("fc -；") is not None
-    # 同一意图失败 ≥2 次 → 变体也刹（ssh-copy-id 叠 -o 蒙混的情形）
-    render_mod.record_last_command("ssh-copy-id jiaqi@h", 255, "denied")
-    render_mod.record_last_command("ssh-copy-id -o PubkeyAuthentication=no jiaqi@h", 1, "denied")
-    assert ag._fix_already_failed("ssh-copy-id -o StrictHostKeyChecking=no jiaqi@h") is not None
-    # 成功过的命令不算「失败」
-    render_mod.record_last_command("ls", 0, "ok")
-    assert ag._fix_already_failed("ls -la") is None
-    # 不同 head 不算
-    assert ag._fix_already_failed("scp -i ~/.ssh/other jiaqi@h") is None
-    render_mod._RECENT_CMDS.clear()
-
-
-def test_diagnose_repeat_fix_deadend_not_executed(cfg_tmp, monkeypatch, capsys):
-    """? 建议的 fix 撞已失败指纹，反思后仍给同方案 → 判死胡同，不执行。"""
-    _, ag, _, _ = cfg_tmp
-    import aish.render as render_mod
-    render_mod._RECENT_CMDS.clear()
-    render_mod.record_last_command("ssh-copy-id jiaqi@h", 1, "Permission denied")
-    monkeypatch.setattr("aish.llm.diagnose_failure",
-                        lambda *a, **k: "原因：死锁\n修复：ssh-copy-id jiaqi@h")
-    monkeypatch.setattr(ag, "render_markdown", lambda t: None)
-    executed = []
-    monkeypatch.setattr(ag, "_execute_checked", lambda *a, **k: executed.append(a))
-    ag._diagnose("ssh jiaqi@h", "Permission denied (publickey)", _FakeCfg(), Memory())
-    assert executed == []
-    assert "此路似乎不通" in capsys.readouterr().out
-    render_mod._RECENT_CMDS.clear()
-
-
-def test_diagnose_repeat_retries_and_adopts_different_fix(cfg_tmp, monkeypatch):
-    """同一意图已失败 ≥2 次，AI 又给同族变体 → 触发反思；反思给出不同方案 → 采纳。"""
-    _, ag, _, _ = cfg_tmp
-    import aish.render as render_mod
-    render_mod._RECENT_CMDS.clear()
-    # 同一意图已失败 2 次（叠旗标也算同族）→ 下次同族建议会触发反思
-    render_mod.record_last_command("ssh-copy-id jiaqi@h", 255, "denied")
-    render_mod.record_last_command("ssh-copy-id -o PubkeyAuthentication=no jiaqi@h", 1, "denied")
-    calls = {"n": 0}
-    def fake_diag(cmd, out, cfg, history=None, extra_fact=""):
-        calls["n"] += 1
-        if calls["n"] == 1:
-            return "原因：x\n修复：ssh-copy-id -o StrictHostKeyChecking=no jiaqi@h"  # 撞已失败族
-        return "原因：改带外\n修复：cat ~/.ssh/id_rsa.pub"   # 反思后：不同方案
-    monkeypatch.setattr("aish.llm.diagnose_failure", fake_diag)
-    monkeypatch.setattr(ag, "render_markdown", lambda t: None)
-    confirmed = []
-    monkeypatch.setattr(ag, "confirm", lambda c, r: confirmed.append(c) or False)
-    ag._diagnose("ssh jiaqi@h", "denied", _FakeCfg(), Memory())
-    assert calls["n"] == 2                            # 确实做了一次反思重诊断
-    assert confirmed == ["cat ~/.ssh/id_rsa.pub"]     # 采纳的是新方案
-    render_mod._RECENT_CMDS.clear()
-
-
-def test_diagnose_single_failure_variant_allowed(cfg_tmp, monkeypatch):
-    """只失败 1 次时，换旗标的变体直接放行（fc -； → fc -l 不该被误刹）——走正常确认。"""
-    _, ag, _, _ = cfg_tmp
-    import aish.render as render_mod
-    render_mod._RECENT_CMDS.clear()
-    render_mod.record_last_command("fc -；", 1, "bad option")   # 只 1 次失败
-    monkeypatch.setattr("aish.llm.diagnose_failure",
-                        lambda *a, **k: "原因：选项错\n修复：fc -l")
-    monkeypatch.setattr(ag, "render_markdown", lambda t: None)
-    confirmed = []
-    monkeypatch.setattr(ag, "confirm", lambda c, r: confirmed.append(c) or False)
-    ag._diagnose("fc -；", "bad option", _FakeCfg(), Memory())
-    assert confirmed == ["fc -l"]                     # 正确修复被放行去确认，没触发反思
-    render_mod._RECENT_CMDS.clear()
 
 
 # ---- 降安全旗标：显式化「用安全换通畅」----
@@ -331,39 +234,35 @@ def test_security_lowering_note_detection(cfg_tmp):
     assert ag._security_lowering_note("curl https://x") == ""
 
 
-def test_diagnose_security_flag_requires_explicit_yes(cfg_tmp, monkeypatch, capsys):
-    """fix 含降安全旗标 → 不走普通 confirm，升级逐字 yes；答非 yes 不执行。"""
+def test_loop_security_flag_requires_explicit_yes(cfg_tmp, monkeypatch, capsys):
+    """AI 提案命令含降安全旗标 → 不走普通 confirm，升级逐字 yes；答非 yes 不执行。"""
     _, ag, _, _ = cfg_tmp
-    import aish.render as render_mod
-    render_mod._RECENT_CMDS.clear()
-    monkeypatch.setattr("aish.llm.diagnose_failure",
-                        lambda *a, **k: "原因：证书\n修复：curl -k https://h")
-    monkeypatch.setattr(ag, "render_markdown", lambda t: None)
+    from aish.llm import Interpretation
+    monkeypatch.setattr(ag, "interpret",
+                        _mk_interp([Interpretation("command", "curl -k https://h")]))
     monkeypatch.setattr(ag, "confirm",
                         lambda *a, **k: (_ for _ in ()).throw(AssertionError("不该走普通 confirm")))
     monkeypatch.setattr(ag, "_ask", lambda prompt: "n")
     executed = []
     monkeypatch.setattr(ag, "_execute_checked", lambda *a, **k: executed.append(a))
-    ag._diagnose("curl https://h", "cert error", _FakeCfg(), Memory())
+    ag.handle_input("下载", _FakeCfg(), Memory())
     assert executed == []
     assert "降安全旗标" in capsys.readouterr().out
-    render_mod._RECENT_CMDS.clear()
 
 
-def test_diagnose_security_flag_yes_executes(cfg_tmp, monkeypatch):
+def test_loop_security_flag_yes_executes(cfg_tmp, monkeypatch):
     """用户逐字确认 yes → 明知风险仍执行（尊重知情决策）。"""
     _, ag, _, _ = cfg_tmp
-    import aish.render as render_mod
-    render_mod._RECENT_CMDS.clear()
-    monkeypatch.setattr("aish.llm.diagnose_failure",
-                        lambda *a, **k: "原因：证书\n修复：curl -k https://h")
-    monkeypatch.setattr(ag, "render_markdown", lambda t: None)
+    from aish.llm import Interpretation
+    monkeypatch.setattr(ag, "interpret", _mk_interp([
+        Interpretation("command", "curl -k https://h"),
+        Interpretation("answer", "已下载"),
+    ]))
     monkeypatch.setattr(ag, "_ask", lambda prompt: "yes")
     executed = []
-    monkeypatch.setattr(ag, "_execute_checked", lambda c, *a, **k: executed.append(c))
-    ag._diagnose("curl https://h", "cert error", _FakeCfg(), Memory())
+    monkeypatch.setattr(ag, "_execute_checked", lambda c, *a, **k: executed.append(c) or (0, "ok"))
+    ag.handle_input("下载", _FakeCfg(), Memory())
     assert executed == ["curl -k https://h"]
-    render_mod._RECENT_CMDS.clear()
 
 
 def test_loop_ask_then_command(cfg_tmp, monkeypatch):
@@ -567,6 +466,30 @@ def test_cmd_variant_spin_brakes(cfg_tmp, monkeypatch):
     assert "换皮空转" in mem.turns[-1].ai_response
 
 
+def test_cmd_failed_intent_brakes_retry(cfg_tmp, monkeypatch):
+    """失败后原样重试：同一意图指纹本轮已失败 → 不再执行，要求换思路/收尾。
+
+    回归（旧 _fix_already_failed 语义上移进主 loop）：AI 命令失败后 loop 回喂失败，
+    AI 若再给同一意图的 CMD，应被刹车而非再执行一遍。
+    """
+    _, ag, _, _ = cfg_tmp
+    from aish.llm import Interpretation
+    monkeypatch.setattr(ag, "interpret", _mk_interp([
+        Interpretation("command", "scp file host"),   # 第一次：执行 → 失败
+        Interpretation("command", "scp file host"),   # 第二次：同意图 → 刹车
+        Interpretation("answer", "换个思路"),
+    ]))
+    monkeypatch.setattr(ag, "confirm", lambda *a, **k: True)
+    executed = []
+    def exec_stub(cmd, cfg=None, display=None, memory=None, diagnose=False):
+        executed.append(cmd)
+        return (1, "boom")       # 执行即失败
+    monkeypatch.setattr(ag, "_execute_checked", exec_stub)
+    mem = Memory()
+    ag.handle_input("复制文件", _FakeCfg(), mem)
+    assert executed == ["scp file host"]      # 只执行了第一次，第二次被刹车
+
+
 # ---- 跨轮 LOOK 可见性：纯探查轮的结果必须落记忆，否则下一轮指代断裂 ----
 
 def test_look_results_persist_across_turns(cfg_tmp, monkeypatch):
@@ -630,101 +553,52 @@ def test_command_turn_carries_prior_looks(cfg_tmp, monkeypatch):
 
 
 
-# ---- 失败诊断的 ? 触发（含全角问号兼容）----
+# ---- 自动诊断（失败且输出非空 → 并入主 loop；空输出静默；auto_diagnose 可关）----
 
-def _run_failed_and_answer(ag, monkeypatch, answer):
-    """跑一条失败命令，模拟用户在诊断提示里输入 answer，返回 _diagnose 收到的命令。"""
-    diagnosed = []
+def test_failed_command_empty_output_silent(cfg_tmp, monkeypatch):
+    """失败但输出为空（grep 无匹配 / which 无结果）→ 静默，不触发诊断、不弹提示。"""
+    _, ag, _, _ = cfg_tmp
+    monkeypatch.setattr(ag, "run_captured", lambda cmd, display=None: (1, ""))
+    monkeypatch.setattr(ag, "missing_command", lambda code, out: None)
+    interpreted = []
+    monkeypatch.setattr(ag, "interpret", lambda *a, **k: interpreted.append(a))
+    ag.handle_input("/etc/hosts", _FakeCfg(), Memory())
+    assert interpreted == []          # 没进 loop（没调用 interpret）
+
+
+def test_auto_diagnose_on_code_1(cfg_tmp, monkeypatch):
+    """退出码 1 但输出非空（diff 有差异 / scp 用法）→ 也自动诊断（不再只看 ≥2）。"""
+    _, ag, _, _ = cfg_tmp
     monkeypatch.setattr(ag, "run_captured", lambda cmd, display=None: (1, "boom"))
     monkeypatch.setattr(ag, "missing_command", lambda code, out: None)
-    monkeypatch.setattr(ag, "_ask", lambda prompt: answer)
-    monkeypatch.setattr(ag, "_diagnose", lambda cmd, out, cfg, memory=None: diagnosed.append(cmd))
-    ag._execute_checked("false", _FakeCfg())
-    return diagnosed
-
-
-def test_diagnose_triggered_by_halfwidth_question(cfg_tmp, monkeypatch):
-    """半角 ? 触发 AI 诊断。"""
-    _, ag, _, _ = cfg_tmp
-    assert _run_failed_and_answer(ag, monkeypatch, "?") == ["false"]
-
-
-def test_diagnose_triggered_by_fullwidth_question(cfg_tmp, monkeypatch):
-    """全角 ？（中文输入法）也应触发诊断，而不是被当「其它键」静默跳过。"""
-    _, ag, _, _ = cfg_tmp
-    assert _run_failed_and_answer(ag, monkeypatch, "？") == ["false"]
-
-
-def test_diagnose_skipped_by_other_input(cfg_tmp, monkeypatch):
-    """其它输入（回车/任意字符）不触发诊断。"""
-    _, ag, _, _ = cfg_tmp
-    assert _run_failed_and_answer(ag, monkeypatch, "") == []
-    assert _run_failed_and_answer(ag, monkeypatch, "n") == []
-
-
-# ---- 自动诊断（退出码 ≥2 直接诊断，不等用户按 ?）----
-
-def _run_failed_auto(ag, monkeypatch, code):
-    """跑一条以 code 退出的失败命令（miss=None），返回 (_diagnose收到的命令, _ask是否被调)。"""
-    diagnosed, asked = [], []
-    monkeypatch.setattr(ag, "run_captured", lambda cmd, display=None: (code, "boom"))
-    monkeypatch.setattr(ag, "missing_command", lambda c, o: None)
-    monkeypatch.setattr(ag, "_ask", lambda prompt: asked.append(prompt) or "")
-    monkeypatch.setattr(ag, "_diagnose", lambda cmd, out, cfg, memory=None: diagnosed.append(cmd))
-    ag._execute_checked("somecmd", _FakeCfg())
-    return diagnosed, asked
-
-
-def test_auto_diagnose_on_error_code(cfg_tmp, monkeypatch):
-    """退出码 ≥2（如 2/255）→ 直接自动诊断，不再等用户按 ?（_ask 不该被调）。"""
-    _, ag, _, _ = cfg_tmp
-    diagnosed, asked = _run_failed_auto(ag, monkeypatch, 255)
+    diagnosed = []
+    monkeypatch.setattr(ag, "_diagnose_failure",
+                        lambda cmd, code, out, cfg, memory=None: diagnosed.append(cmd))
+    ag._execute_checked("somecmd", _FakeCfg(), diagnose=True)
     assert diagnosed == ["somecmd"]
-    assert asked == []                              # 关键：没有停下来等输入
 
 
-def test_no_auto_diagnose_on_code_1(cfg_tmp, monkeypatch):
-    """退出码 1（grep 没匹配/diff 有差异的语义）→ 不自动诊断，保留 ? 手动入口。"""
+def test_no_auto_diagnose_when_diagnose_false(cfg_tmp, monkeypatch):
+    """loop 内 AI 命令失败（diagnose 默认 False）→ 不在这里触发诊断，交给 loop followup。"""
     _, ag, _, _ = cfg_tmp
-    diagnosed, asked = _run_failed_auto(ag, monkeypatch, 1)
-    assert diagnosed == []
-    assert asked != []                              # 仍有手动 ? 提示
+    monkeypatch.setattr(ag, "run_captured", lambda cmd, display=None: (2, "boom"))
+    monkeypatch.setattr(ag, "missing_command", lambda code, out: None)
+    diagnosed = []
+    monkeypatch.setattr(ag, "_diagnose_failure", lambda *a, **k: diagnosed.append(a))
+    ag._execute_checked("somecmd", _FakeCfg())
+    assert diagnosed == []            # diagnose=False → 不触发
 
 
 def test_auto_diagnose_off_via_settings(cfg_tmp, monkeypatch):
-    """settings.json 关掉 auto_diagnose → 即使 ≥2 也回到手动 ? 入口。"""
+    """settings.json 关掉 auto_diagnose → 即使失败且输出非空也不自动诊断。"""
     m, ag, _, _ = cfg_tmp
     m.SETTINGS_FILE.write_text('{"auto_diagnose": false}', encoding="utf-8")
-    diagnosed, asked = _run_failed_auto(ag, monkeypatch, 2)
+    monkeypatch.setattr(ag, "run_captured", lambda cmd, display=None: (1, "boom"))
+    monkeypatch.setattr(ag, "missing_command", lambda code, out: None)
+    diagnosed = []
+    monkeypatch.setattr(ag, "_diagnose_failure", lambda *a, **k: diagnosed.append(a))
+    ag._execute_checked("somecmd", _FakeCfg(), diagnose=True)
     assert diagnosed == []
-    assert asked != []
-
-
-# ---- 诊断看到级联失败的命令链 ----
-
-def test_recent_chain_fact_lists_prior_commands(cfg_tmp, monkeypatch):
-    """? 诊断携带最近命令链：cd 错目录→后续全炸 这类级联失败能被看到。"""
-    _, ag, _, _ = cfg_tmp
-    import aish.render as render_mod
-    render_mod._RECENT_CMDS.clear()
-    render_mod.record_last_command("cd /不存在", 1, "no such file or directory")
-    render_mod.record_last_command("ls", 2, "cannot open")
-    fact = ag._recent_chain_fact("当前命令")
-    assert "cd /不存在" in fact and "ls" in fact
-    assert "退出码 1" in fact and "退出码 2" in fact
-    assert "当前命令" not in fact                  # 不含当前这条
-    render_mod._RECENT_CMDS.clear()
-
-
-def test_recent_chain_fact_excludes_current_and_empty(cfg_tmp, monkeypatch):
-    """当前命令被排除；没有更早命令时返回空串（不附加）。"""
-    _, ag, _, _ = cfg_tmp
-    import aish.render as render_mod
-    render_mod._RECENT_CMDS.clear()
-    assert ag._recent_chain_fact("x") == ""        # 空 → 空串
-    render_mod.record_last_command("ls", 0, "ok")
-    assert ag._recent_chain_fact("ls") == ""       # 只有当前这条 → 也空串
-    render_mod._RECENT_CMDS.clear()
 
 
 def test_recent_commands_deque_bounded(cfg_tmp, monkeypatch):
@@ -929,40 +803,6 @@ def test_build_memory_warms_from_previous_session(cfg_tmp, tmp_path):
     assert "上次的问题" in mem.summaries[0]
 
 
-# ---- 诊断指引呈现：自然语言指引进框，不带「未执行」注脚 ----
-
-def test_diagnose_prose_guidance_rendered_not_annotated(cfg_tmp, monkeypatch, capsys):
-    """死锁时修复槽是自然语言指引 → 渲染进框，不打「未予执行」的机器注脚。"""
-    _, ag, _, _ = cfg_tmp
-    import aish.render as render_mod
-    render_mod._RECENT_CMDS.clear()
-    monkeypatch.setattr("aish.llm.diagnose_failure",
-                        lambda *a, **k: "原因：死锁\n修复：请通过带外途径添加公钥")
-    rendered = []
-    monkeypatch.setattr(ag, "render_markdown", lambda t: rendered.append(t))
-    ag._diagnose("ssh h", "Permission denied (publickey)", _FakeCfg(), Memory())
-    out = capsys.readouterr().out
-    # 原因和指引都走了 markdown 渲染（进框）
-    assert any("死锁" in r for r in rendered)
-    assert any("带外途径" in r for r in rendered)
-    assert "未予执行" not in out         # 不再有那句机器注脚
-    render_mod._RECENT_CMDS.clear()
-
-
-def test_diagnose_placeholder_keeps_hint(cfg_tmp, monkeypatch, capsys):
-    """修复槽是占位符模板（user@host）→ 仍展示，但保留「换成真实值」的提醒。"""
-    _, ag, _, _ = cfg_tmp
-    import aish.render as render_mod
-    render_mod._RECENT_CMDS.clear()
-    monkeypatch.setattr("aish.llm.diagnose_failure",
-                        lambda *a, **k: "原因：x\n修复：scp file user@host:/tmp")
-    monkeypatch.setattr(ag, "render_markdown", lambda t: None)
-    ag._diagnose("scp f h", "err", _FakeCfg(), Memory())
-    out = capsys.readouterr().out
-    assert "占位符" in out               # 提醒还在
-    render_mod._RECENT_CMDS.clear()
-
-
 # ---- 形状校验：尾巴混中文口语短句 → 拦 ----
 
 def test_shape_rejects_command_with_trailing_prose(cfg_tmp):
@@ -1043,21 +883,18 @@ def test_ssh_auth_fact_config_without_pub_still_helps(cfg_tmp, tmp_path, monkeyp
     assert "没有任何公钥" in fact                     # 如实说明无 .pub
 
 
-def test_diagnose_injects_ssh_fact(cfg_tmp, tmp_path, monkeypatch):
-    """端到端：ssh publickey 失败时，_diagnose 的 extra_fact 含本机凭据现状。"""
+def test_failure_report_message_folds_ssh_fact(cfg_tmp, tmp_path, monkeypatch):
+    """失败报告带本机 SSH 凭据现状（publickey 失败时），但不带「最近命令链」（防串台）。"""
     _, ag, _, _ = cfg_tmp
     import aish.render as render_mod
     render_mod._RECENT_CMDS.clear()
     _mk_ssh_home(tmp_path, monkeypatch)
-    seen = {}
-    def fake_diag(cmd, out, cfg, history=None, extra_fact=""):
-        seen["fact"] = extra_fact
-        return "原因：x"
-    monkeypatch.setattr("aish.llm.diagnose_failure", fake_diag)
-    monkeypatch.setattr(ag, "render_markdown", lambda t: None)
-    ag._diagnose("ssh jiaqi@10.211.55.32",
-                 "Permission denied (publickey).", _FakeCfg(), Memory())
-    assert "cc-jiaqi" in seen["fact"]
+    # 造一条「上一条命令」，证明失败报告**不**把它当绑定事实带进去（旧串台的根因）
+    render_mod.record_last_command("tar -xzf foo.tgz", 1, "gzip: unexpected end")
+    msg = ag._failure_report_message(
+        "ssh jiaqi@10.211.55.32", 255, "Permission denied (publickey).")
+    assert "cc-jiaqi" in msg                       # 本机凭据进了
+    assert "tar" not in msg                        # 上一条命令没被带进去（防串台）
     render_mod._RECENT_CMDS.clear()
 
 
@@ -1084,6 +921,11 @@ def test_bare_question_explains_last_command(cfg_tmp, monkeypatch):
 def test_bare_question_fullwidth(cfg_tmp, monkeypatch):
     """全角 ？ 同样路由到解读上一条。"""
     _, ag, _, _ = cfg_tmp
+    # 新策略：直通命令失败且输出非空 → 自动并入主 loop 诊断。这里 stub interpret 让
+    # 那段诊断干净收尾（本测试关注的是随后的全角 ？解读路由，不是自动诊断）。
+    from aish.llm import Interpretation
+    monkeypatch.setattr(ag, "interpret",
+                        lambda *a, **k: Interpretation("answer", "诊断结果"))
     monkeypatch.setattr(ag, "run_captured", lambda cmd, display=None: (1, "boom"))
     ag.handle_input("/etc/hosts", _FakeCfg(), Memory())
     explained = []

@@ -27,7 +27,7 @@ from .ui import C
 
 # ---- 再导出：保持 aish.cli.X 旧路径可用（外部/脚本/测试可能按旧路径引用）----
 from .agent import (  # noqa: F401
-    handle_input, _execute_checked, _offer_install, _diagnose,
+    handle_input, _execute_checked, _offer_install,
     _is_safe_look, _finalize_command_turn, MAX_LOOK_ROUNDS, MAX_TOTAL_ACTIONS,
 )
 from .meta import (  # noqa: F401

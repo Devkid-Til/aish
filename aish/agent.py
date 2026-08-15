@@ -375,52 +375,41 @@ def _ssh_auth_fact(command: str, output: str) -> str:
     return "\n".join(facts)
 
 
-def _recent_chain_fact(current_command: str) -> str:
-    """把最近几条被执行的命令（不含当前这条）整理成一段事实，喂给 ? 诊断。
+def _failure_report_message(command: str, code: int, output: str) -> str:
+    """把一次失败命令整理成给 agentic loop 的输入：分析原因 + 可选修复。
 
-    级联失败的根因常埋在前面几条（cd 错目录 → 后续全炸；先 set -e 失败 → 环境已坏），
-    只看最后一条会误诊。每条给「命令 + 退出码 + 首行输出摘要」，紧凑但够定位。
-    没有更早的命令 → 返回空串（不附加）。
+    与主循环 CMD 失败的回喂（[执行结果] 命令…失败…）同构——失败诊断并入主回路，
+    不再有独立的诊断 prompt/解析。事实只收「查证当前命令词身份 / 本机 SSH 凭据」
+    这类本机既定结论；**刻意不把「最近命令链」当绑定事实喂进去**（那是旧串台的
+    根因——上一条命令的失败信息被 AI 当成当前诊断对象）。
     """
-    from .render import recent_commands
-    chain = [r for r in recent_commands() if r["command"] != current_command]
-    if not chain:
-        return ""
-    lines = ["【最近执行过的命令链】（旧→新，供判断是否为级联失败）"]
-    for r in chain:
-        gist = ""
-        out = (r.get("output") or "").strip()
-        if out:
-            gist = " → " + out.splitlines()[0].strip()[:60]
-        lines.append(f"  `{r['command']}`（退出码 {r['code']}）{gist}")
-    return "\n".join(lines)
+    from .llm import _extract_actionable_output
+    body = _extract_actionable_output(output, 2000)
+    msg = (
+        f"我执行了命令 `{command}`，它失败了（退出码 {code}）。\n"
+        f"输出：\n{body}\n"
+        "请分析失败原因：若能换一条命令解决，就 CMD: 给那条修复命令（只换一条，"
+        "不要重复刚才失败的那条）；否则 ANSWER: 用一两句说明失败原因和建议。"
+    )
+    fact = _command_not_found_fact(command, output)
+    ssh = _ssh_auth_fact(command, output)
+    if ssh:
+        fact = (fact + "\n" if fact else "") + ssh
+    if fact:
+        msg += f"\n\n【已查证的事实】\n{fact}"
+    return msg
 
 
-def _fix_already_failed(fix: str):
-    """fix 是否属于「已经失败过、不该再原样重试」的方案。命中返回那条记录，否则 None。
+def _diagnose_failure(command: str, code: int, output: str, cfg: BackendConfig,
+                      memory: Memory | None = None) -> None:
+    """命令失败后的自动诊断：合成失败报告 → 进主 loop（同一条 interpret 回路）。
 
-    与主循环空转刹车共用同一指纹原语（_cmd_fingerprint），但读的是**跨轮**状态
-    _RECENT_CMDS——诊断重复发生在多次按 ? 之间（跨轮），主循环单轮的 fp_counts
-    看不到。语义也相反：主循环刹「成功后换皮再来」，这里刹「失败后原样重试」。
-
-    指纹对旗标是盲的，这既是特性也是陷阱：
-      - ssh-copy-id 叠 `-o` 旗标蒙混 → 旗标是幌子，该刹；
-      - `fc -；`（打错）→ `fc -l`（正解）→ 旗标**就是修复点**，不该刹。
-    二者指纹相同分不开，故采用与主循环同一尺度——**允许一次变体尝试，同一意图
-    已失败 ≥2 次才刹**；只有「逐字同串」的失败重试才第一次就刹（一模一样再跑
-    大概率还是同样的错）。
+    把刚失败的命令原文传给 loop，让「失败重试刹车」以它为基准：逐字同串直接刹、
+    换旗标变体（指纹相同）失败 ≥2 次才刹——保留旧 _fix_already_failed 语义，
+    同时给「改旗标修错」留一次机会（git log --online → --oneline 是修错不是蒙混）。
     """
-    from .render import recent_commands
-    fp = _cmd_fingerprint(fix)
-    fails = [r for r in recent_commands()
-             if r["code"] not in (0, None)
-             and _cmd_fingerprint(str(r["command"])) == fp]
-    if not fails:
-        return None
-    for r in fails:                                  # 逐字同串 → 直接刹
-        if str(r["command"]).strip() == fix.strip():
-            return r
-    return fails[-1] if len(fails) >= 2 else None    # 变体：失败 ≥2 次才刹
+    _agentic_loop(_failure_report_message(command, code, output), cfg, memory,
+                  failed_command=command)
 
 
 # 降安全旗标：「为让报错消失而牺牲安全」的选项。命中不一律禁（一次性 VM、自动化
@@ -460,133 +449,6 @@ def _security_lowering_note(command: str) -> str:
     return ""
 
 
-def _rediagnose_for_different(command: str, output: str, cfg: BackendConfig,
-                              history, base_fact: str,
-                              failed_fix: str, prev) -> str:
-    """修复方案与已失败方案撞指纹时，让 AI 反思换思路，返回新的修复命令（无则空串）。
-
-    反思要点（MARCO 式把拒绝原因喂回去）：明确告知上个方案已实际失败、禁止只叠加
-    旗标（尤其降安全旗标）蒙混，要根本性不同的思路；若原理性走不通（需先登录才能
-    配置登录的死锁），要它明说死锁并指出带外途径，而不是再给一条会失败的命令。
-    """
-    from .llm import diagnose_failure, parse_diagnosis
-    nudge = (f"【重要】你刚才建议的修复 `{failed_fix}` 已经实际执行过并失败"
-             f"（退出码 {prev['code']}）。不要重复它，也不要只给它叠加旗标"
-             f"（尤其是 -o StrictHostKeyChecking=no 这类关闭安全校验的）来蒙混。"
-             f"请分析它为什么治标不治本，给一条根本性不同的修复；如果这个问题在当前"
-             f"通道下原理性无法解决（例如要先能登录才能配置登录），请只输出「原因：」"
-             f"说明这是死锁并指出可用的带外途径，不要再给「修复：」命令。")
-    fact = (base_fact + "\n\n" if base_fact else "") + nudge
-    try:
-        result = diagnose_failure(command, output, cfg, history=history, extra_fact=fact)
-    except LLMError:
-        return ""
-    if not result:
-        return ""
-    reason, fix = parse_diagnosis(result)
-    if reason:
-        render_markdown(reason)        # 反思后的新结论也展示（死锁说明走这条路呈现）
-    return fix
-
-
-def _diagnose(command: str, output: str, cfg: BackendConfig,
-              memory: Memory | None = None) -> None:
-    """命令失败后按 ? 触发：AI 分析原因并给修复建议。
-
-    memory：可选对话记忆——传给诊断让 AI 看到「我们刚才聊过什么」，避免与已有上下文
-    矛盾地瞎猜（否则用户刚被告知答案，诊断又给出重复/错误的「修复」，自相矛盾）。
-    """
-    print(f"{C.GRAY}🤖 AI 分析中…{C.RESET}")
-    # 交互命令（ssh/telnet/vim…）capture=False，空输出≠没有错误——换成显式标注再喂 AI，
-    # 防「没数据」被脑补成「无错误输出」（真机幻觉的另一半根因）。
-    output = _output_or_uncaptured_note(command, output)
-    history = memory.to_messages() if memory is not None else None
-    # 三层递进的权威结论喂给诊断：若是「command not found」，先查清这个词在本 shell
-    # 到底是什么（别名/函数/命令/无），让 AI 据此说实话——而不是无视它瞎编一条
-    # 「brew install lla」式的修复（ll 惨案的修复：诊断要带已查证的事实）。
-    fact = _command_not_found_fact(command, output)
-    # SSH 公钥拒绝：附上本机 key/config 现状——防「没查本机凭据就宣判死锁」。
-    ssh_fact = _ssh_auth_fact(command, output)
-    if ssh_fact:
-        fact = (fact + "\n" if fact else "") + ssh_fact
-    # 级联失败可见性：附上最近几条命令链（不含当前这条），失败常是前面埋的雷
-    # （cd 错目录→后续全炸）。只看最后一条会误诊。
-    chain = _recent_chain_fact(command)
-    if chain:
-        fact = (fact + "\n" if fact else "") + chain
-    try:
-        from .llm import diagnose_failure
-        result = diagnose_failure(command, output, cfg, history=history, extra_fact=fact)
-    except LLMError as e:
-        print(f"{C.RED}❌ {e}{C.RESET}")
-        return
-    except KeyboardInterrupt:
-        print(f"\n{C.GRAY}已取消。{C.RESET}")
-        return
-    if not result:
-        print(f"{C.RED}❌ AI 没能给出分析。{C.RESET}")
-        return
-
-    # 拆分「原因：」与「修复：」
-    from .llm import parse_diagnosis
-    reason, fix = parse_diagnosis(result)
-    render_markdown(reason)            # 原因按 markdown 渲染进框（与 AI 回答同呈现）
-
-    if fix:
-        # 形状校验：修复建议是解释性文字/占位符模板时，降级为纯文本展示，绝不执行
-        # （真机惨案：整句中文「无法给出确切修复命令——需要先看到实际错误（如
-        # `Permission denied`…）」被当命令跑，反引号触发的命令替换炸出一串
-        # command not found，进而诱出「brew install Permission」）。
-        issue = _command_shape_issue(fix)
-        if issue:
-            _log_brake("fix_shape_rejected", fix)
-            # 修复槽里装的其实是自然语言指引（死锁的带外方案等）→ 当解释渲染进框，
-            # 直接给用户读，不加「未执行」的机器注脚（它又没被当命令跑，无需声明）。
-            render_markdown(fix)
-            if "占位符" in issue:
-                # 看着像命令但含示意值：提醒换成真实值再用，防照抄。
-                print(f"{C.GRAY}（含占位符——把 user@host 这类换成真实值再用。）{C.RESET}")
-            return
-
-        # 重复刹车（与主循环空转刹车同一指纹原语，但读跨轮状态、刹「失败后重试」）：
-        # 同一方案已失败过 → 不原样执行，先让 AI 反思换思路；反思后仍是同一失败方案
-        # → 判定死胡同，如实告知并停下（用户仍可手动重跑——这只是不再自动执行）。
-        prev = _fix_already_failed(fix)
-        if prev is not None:
-            _log_brake("fix_repeat_failed", fix)
-            print(f"{C.GRAY}（这个方案刚才已失败：`{prev['command']}` 退出码 "
-                  f"{prev['code']}。让 AI 换个思路…）{C.RESET}")
-            new_fix = _rediagnose_for_different(
-                command, output, cfg, history, fact, fix, prev)
-            if new_fix and not _command_shape_issue(new_fix) \
-                    and _fix_already_failed(new_fix) is None:
-                fix = new_fix                          # 采纳了根本性不同的新方案
-            else:
-                print(f"{C.YELLOW}此路似乎不通：同一思路反复失败。{C.RESET}")
-                print(f"{C.GRAY}这类问题常需带外通道（控制台/面板粘公钥、让管理员处理、"
-                      f"或用已授权的其他凭据），而非在命令行继续微调。若只是网络抖动等"
-                      f"瞬时故障，可手动重跑原命令。{C.RESET}")
-                return
-
-        # 降安全旗标：把「用安全换通畅」的交易显式化——升级为逐字 yes 确认，
-        # 并明说被关掉的是什么，不混在普通 Y/n 里放过。
-        sec = _security_lowering_note(fix)
-        risk = assess_risk(fix)
-        print(f"{C.BLUE}💡 修复命令{C.RESET} {C.BOLD}{fix}{C.RESET}")
-        if sec:
-            print(f"{C.YELLOW}⚠️  此命令含降安全旗标，会关闭{sec}{C.RESET}")
-            ans = _ask("确认要这样做吗？输入 yes 才会执行 [yes/N]: ")
-            if ans is not None and ans.lower() == "yes":
-                _execute_checked(fix, cfg, memory=memory)
-            else:
-                print(f"{C.GRAY}已取消。{C.RESET}")
-            return
-        if confirm(fix, risk):
-            _execute_checked(fix, cfg, memory=memory)
-        else:
-            print(f"{C.GRAY}已取消。{C.RESET}")
-
-
 def _explain_last_command(cfg: BackendConfig, memory: Memory | None = None) -> bool:
     """裸 ?（含全角）的中间态处理。返回 True=已在此处理，False=交回给 agentic loop。
 
@@ -608,7 +470,7 @@ def _explain_last_command(cfg: BackendConfig, memory: Memory | None = None) -> b
     print(f"{C.GRAY}🤖 解读 `{cmd}` …{C.RESET}")
     try:
         from .llm import explain_command
-        # 交互命令的空输出换成「未捕获」标注（同 _diagnose，防空数据被脑补成无输出）
+        # 交互命令的空输出换成「未捕获」标注（防空数据被脑补成无输出）
         out_text = _output_or_uncaptured_note(cmd, str(last["output"] or ""))
         result = explain_command(cmd, int(last["code"] or 0), out_text, cfg)
     except LLMError as e:
@@ -628,12 +490,16 @@ def _explain_last_command(cfg: BackendConfig, memory: Memory | None = None) -> b
 
 
 def _execute_checked(command: str, cfg: BackendConfig | None = None,
-                     display=None, memory: Memory | None = None) -> tuple[int, str]:
-    """执行命令并处理失败：未安装 → 安装引导；其它失败 → 可按 ? 诊断。
+                     display=None, memory: Memory | None = None, *,
+                     diagnose: bool = False) -> tuple[int, str]:
+    """执行命令并处理失败：未安装 → 安装引导。
 
     display：可选输出展示回调（透传 run_captured）。AI 生成的命令传入折叠展示，
     用户自己敲的命令默认 None 全量回显。返回 (退出码, 输出) 供登记进记忆。
-    memory：可选对话记忆，透传给 ? 触发的诊断（让诊断看到对话上下文，不自相矛盾）。
+    memory：可选对话记忆，透传给失败诊断（并入主 loop）。
+    diagnose：为 True 且命令失败、输出非空、auto_diagnose 开时，自动触发失败诊断。
+      loop 内的 AI 命令失败由 loop 自己的 followup 处理（调用时用默认 False）——
+      避免「双诊断」；只有用户直通命令（Route.COMMAND）传 True。
     """
     code, out = run_captured(command, display=display)
     # 登记「上一条被执行的命令」供裸 ? 解读/诊断（无论成功失败、无论直通还是 AI 生成）。
@@ -678,22 +544,14 @@ def _execute_checked(command: str, cfg: BackendConfig | None = None,
         print(f"{C.GRAY}{note}{C.RESET}")
         out = (out or "") + f"\n[查证] {note}"
 
-    # 失败的诊断分流：
-    #   退出码 ≥2 且非「命令未找到」（miss 为 None，即 127 已在上面单独给了权威结论）→
-    #     自动诊断，不等用户按 ?（auto_diagnose 可关）。grep/diff 的 1 是「没匹配/有差异」
-    #     的正常语义而非错误，不自动诊断。
-    #   其余失败（含 1、含 127 未找到）→ 保留「按 ? 诊断」的手动入口。
-    print(f"{C.GRAY}(退出码 {code}){C.RESET}")
-    if cfg is not None:
+    # 失败诊断：并入主 loop（不再有独立 _diagnose）。仅当调用方要求（用户直通命令
+    # diagnose=True）、命令失败、输出非空、且不是「命令未找到」（miss 非 None 已在上
+    # 面给出权威引导）才自动触发——空输出（grep 无匹配/which 无结果）静默；loop 内的
+    # AI 命令失败由 loop 自己的 followup 处理（调用时 diagnose 默认 False），不在这里触发。
+    if diagnose and miss is None and cfg is not None and cfg.provider != "none" and (out or "").strip():
         from .config import load_settings
-        auto = load_settings().get("auto_diagnose", True)
-        if auto and miss is None and code >= 2:
-            _diagnose(command, out, cfg, memory=memory)
-            return code, out
-        ans = _ask(f"{C.GRAY}按 ? 让 AI 分析原因，其它键跳过：{C.RESET}")
-        # 兼容全角问号：中文输入法下 ? 常打成 ？，不兼容会被当成「其它键」静默跳过
-        if ans in ("?", "？"):
-            _diagnose(command, out, cfg, memory=memory)
+        if load_settings().get("auto_diagnose", True):
+            _diagnose_failure(command, code, out, cfg, memory)
     return code, out
 
 
@@ -767,9 +625,10 @@ def handle_input(user_input: str, cfg: BackendConfig,
     # 直接走 COMMAND 直通进常驻 shell 即可。
 
     if route == Route.COMMAND:
-        # 用户自己敲的命令直接执行；同时记进记忆（系统状态变了，AI 后续该知道）
-        # 传 memory：失败按 ? 诊断时，诊断能看到对话上下文（不与已聊过的结论矛盾）。
-        code, out = _execute_checked(text, cfg, memory=memory)
+        # 用户自己敲的命令直接执行；同时记进记忆（系统状态变了，AI 后续该知道）。
+        # 传 memory + diagnose=True：失败（输出非空）自动并入主 loop 诊断，诊断能看到
+        # 对话上下文（不与已聊过的结论矛盾）。
+        code, out = _execute_checked(text, cfg, memory=memory, diagnose=True)
         # fullscreen 标记只给真·全屏（vim/top，alt-screen 涂鸦无文本可捕获）——
         # 行式交互（ssh/telnet）已有双轨捕获（尾部+日志指针在 out 里），不再算盲区。
         from .executor import is_fullscreen_command
@@ -864,7 +723,18 @@ def handle_input(user_input: str, cfg: BackendConfig,
         print(f"{C.GRAY}运行 aish --config 配置 AI 后端后即可用自然语言。{C.RESET}")
         return
 
-    # ---- agentic loop：AI 可自主「看一眼」(LOOK) 收集上下文，再作答/操作 ----
+    _agentic_loop(text, cfg, memory)
+
+
+def _agentic_loop(text: str, cfg: BackendConfig, memory: Memory | None,
+                  failed_command: str | None = None) -> None:
+    """agentic loop：AI 可自主「看一眼」(LOOK) 收集上下文，再作答/操作。
+
+    text 可以是用户自然语言，也可以是「失败命令报告」——失败诊断并入主回路，两者走
+    同一条 interpret → LOOK/ASK/CMD/ANSWER 处理，不再有独立的诊断 prompt/解析。
+    failed_command：进入 loop 前已失败的那条命令原文（失败诊断传入），用于预置
+    「失败重试刹车」基准：逐字同串直接刹、换旗标变体（指纹相同）失败 ≥2 次才刹。
+    """
     history = memory.to_messages() if memory is not None else []
     history = list(history)          # 拷贝，loop 内的探查结果只进这份临时历史
     if memory is None:
@@ -883,6 +753,11 @@ def handle_input(user_input: str, cfg: BackendConfig,
     fp_counts: dict = {}             # 意图指纹 → 本轮执行次数（换旗标的变体也计入）
     fp_succeeded = set()             # 已成功过的意图指纹——成功后允许一次变体细化，
                                      # 再重复即「换皮空转」硬刹车
+    failed_cmds: set = set()         # 本轮已失败的原样命令串（逐字同串重试 → 直接刹）
+    fp_failed: dict = {}             # 意图指纹 → 本轮已失败的次数（变体失败 ≥2 才刹）
+    if failed_command:               # 失败诊断入口：预置基准（原命令 = 已失败一次）
+        failed_cmds.add(failed_command)
+        fp_failed[_cmd_fingerprint(failed_command)] = 1
     code_success_seen = False        # 本轮是否已有命令成功执行（退出码 0）——成功后模型
                                      # 再重复同一条即触发硬刹车收尾
     looked: List[tuple] = []         # 本轮 AI 自主探查结果 [(cmd, out), ...]，落记忆用
@@ -1065,6 +940,18 @@ def handle_input(user_input: str, cfg: BackendConfig,
         #   换皮空转：同一意图指纹（忽略旗标）已成功且已执行 ≥2 次——
         #             `ls`✓→`ls -l`→`ls -la` 的变体绕不过去（修前精确匹配认不出）。
         fp = _cmd_fingerprint(command)
+        # 失败重试刹车：同一命令原样重试（逐字同串）直接刹；换旗标变体（指纹相同）
+        # 失败 ≥2 次才刹——保留旧 _fix_already_failed 的防重试语义，又给「改旗标修错」
+        # 留一次机会（git log --online → --oneline 是修错，不是失败后蒙混重试）。
+        if command in failed_cmds or fp_failed.get(fp, 0) >= 2:
+            _log_brake("fix_repeat_failed", command)
+            print(f"{C.GRAY}（`{command}` 这一意图刚才已失败，不再重复尝试。）{C.RESET}")
+            history.append({"role": "assistant", "content": f"CMD: {command}"})
+            history.append({"role": "user", "content": (
+                "你给出的命令和刚才失败的那条是同一意图（可能只换了旗标），不要再试它。"
+                "若有根本不同的方案就给 CMD:；否则直接 ANSWER: 说明原因和建议。")})
+            actions_used += 1
+            continue
         if code_success_seen and command in executed_cmds:
             _log_brake("cmd_repeat", command)
             print(f"{C.GRAY}（已完成，不再重复执行 `{command}`。）{C.RESET}")
@@ -1091,7 +978,17 @@ def handle_input(user_input: str, cfg: BackendConfig,
         }[risk]
         print(f"{C.BLUE}💡 建议命令{C.RESET} {tag} {C.BOLD}{command}{C.RESET}")
 
-        if confirm(command, risk):
+        # 降安全旗标：把「用安全换通畅」的交易显式化——升级为逐字 yes 确认，并明说被
+        # 关掉的是什么，不混在普通 Y/n 里放过（旧 _diagnose 的安全闸上移进主 loop）。
+        sec = _security_lowering_note(command)
+        if sec:
+            print(f"{C.YELLOW}⚠️  此命令含降安全旗标，会关闭{sec}{C.RESET}")
+            ans = _ask("确认要这样做吗？输入 yes 才会执行 [yes/N]: ")
+            confirmed = ans is not None and ans.lower() == "yes"
+        else:
+            confirmed = confirm(command, risk)
+
+        if confirmed:
             actions_used += 1
             executed_cmds.add(command)
             fp_counts[fp] = fp_counts.get(fp, 0) + 1
@@ -1103,6 +1000,9 @@ def handle_input(user_input: str, cfg: BackendConfig,
             if code == 0:
                 code_success_seen = True             # 已有成功执行：再重复同一条将触发硬刹车
                 fp_succeeded.add(fp)
+            else:
+                failed_cmds.add(command)             # 原样失败串，下一轮逐字重试直接刹
+                fp_failed[fp] = fp_failed.get(fp, 0) + 1  # 变体失败计数，≥2 才刹
             if memory is not None:
                 _finalize_command_turn(memory, text, command, code, out, looked)
             # 命令执行完，把结果回喂临时历史。**默认让它收尾**：成功即要求 ANSWER，

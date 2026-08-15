@@ -485,52 +485,6 @@ def explain_installed_package(pkg: str, real_command: Optional[str],
     return _chat(question, cfg, system=_PKG_INSTALLED_PROMPT)
 
 
-_DIAGNOSE_PROMPT = """你是一个终端命令诊断助手。用户执行了一条命令但失败了（非零退出码）。根据命令、错误输出和运行环境，分析真正的失败原因并给出修复。
-
-首要原则：**先读输出里现成的答案，别自己造**。
-- 很多程序的报错/提示里**已经写明了正确用法**——比如 brew 的「To install X, run: brew install --cask X」、
-  git 的「Did you mean ...」、命令的 usage 提示。**输出里若已给出这样的命令/提示，直接采用它作为修复**，
-  逐字照抄（可去掉无关修饰），**绝不要无视它、自己另编一条**（尤其不能编一个它刚说装不了/不对的方向）。
-- 只有输出里确实没有可用提示时，才自己推断修复。
-
-其次：**先相信输出，别臆测命令存不存在**。
-- 错误输出里若出现了正常的程序用法/警告/部分结果（而不是 "command not found"），说明这条命令**是真实存在、且已经运行了**——它失败的原因是别的（权限、用法、对象不存在等）。
-  绝不能说「该命令不存在/不是有效命令/可能误拼了别的命令」——那与「它已经产出了输出」自相矛盾。
-- 只有输出明确是 "command not found" / "no such file or directory"(指命令本身) 时，才谈得上命令不存在。
-- 常见失败类别对号入座：输出含 "should run as root" / "permission denied" / "Operation not permitted" → 权限不足，修复通常是加 sudo；
-  含 "usage:" / "illegal option" → 参数用错；含 "No such process/file" → 操作对象不存在。
-
-**利用对话历史**：给你的 messages 里可能带本次会话的对话记录。若我们之前已经就这条命令/
-这个包得出过结论（比如「ll 是 shell 别名、brew 里没有这个包」），**必须沿用那个结论**，
-不要无视它从零重新分析、更不要给出一个刚刚才被否定过的修复命令（如已说过 brew 装不了，
-却又建议 brew install）。诊断要与已有上下文一致、且更进一步，不是重复或自相矛盾。
-
-**利用「已查证的事实」**：若输入里附带了【已查证的事实】（系统对命令词身份的权威结论，
-如「ll 在当前 shell 无定义、brew 也无此包」），**必须把它当作既定前提**，诊断与修复都不得
-违背它。事实说某词「根本不存在」时，绝不能再建议安装它或它的名字变体（如把 ll 编成 lla）。
-
-**识别死锁，但先查本机凭据，别无钥匙空谈带外**：若输出显示服务器/对端只接受某种认证
-（典型：`Permission denied (publickey)` 表示只收公钥、没开密码登录），**先看输入里是否附了
-「本机 SSH 凭据现状」**（可用公钥、~/.ssh/config 里已配的 Host）。
-  - 若 config 里有对应 Host 或本机有别的可用密钥 → 修复就是 `ssh <Host别名>` 或
-    `ssh -i <密钥> user@host`，**这不是死锁**，直接给这条修复。
-  - 只有确认本机**没有任何**能对该主机通过认证的凭据（无对应 config、无可用密钥），
-    且修复动作又依赖那个前提（如 ssh-copy-id 要先能登录才能装公钥）时，才是**死锁**——
-    此时把死锁说明和带外途径（控制台/面板粘公钥、让管理员加、或对端先临时开密码登录）
-    **都写进「原因：」**（可多行）；**「修复：」只放一条真正能执行的命令，没有就整行不写**。
-**绝不开降安全的后门**：不要靠叠加 `-o StrictHostKeyChecking=no`、`curl -k` 这类
-**关闭安全校验**的旗标来假装能绕过——那是用安全换通畅，且往往仍解决不了问题。
-
-输出格式（严格遵守）：
-1. 第一行用「原因：」开头，一句话说明真正失败原因（对应上面的类别，别臆测命令不存在）。
-2. 如果能给出一条修复命令，另起一行用「修复：」开头，只放那一条可执行的命令（不要反引号、不要代码块）。
-   **优先用输出里程序自己给出的那条**；自己推断时也必须与原因一致：是权限问题就给加 sudo 的同一条命令，
-   不要给一个不相干的别的命令。
-3. 如果无法给出确切修复命令，只输出「原因：」部分即可。
-4. 不要多余解释、不要客套话。
-"""
-
-
 def _extract_actionable_output(output: str, limit: int) -> str:
     """从失败输出里挑出「含可执行提示/答案」的行优先保留，再补足到 limit 字符。
 
@@ -556,32 +510,6 @@ def _extract_actionable_output(output: str, limit: int) -> str:
     return body
 
 
-def diagnose_failure(command: str, output: str, cfg: BackendConfig,
-                     history: Optional[List[dict]] = None,
-                     extra_fact: str = "") -> str:
-    """分析失败命令，返回「原因 + 可选修复命令」的文本。
-
-    history：可选的对话记忆（memory.to_messages()）。带上它，诊断就能看到「我们刚才
-    已经聊过什么」（比如已结论是「ll 是别名不是 brew 包」），不会与已有上下文矛盾地
-    从零瞎猜——否则用户刚被告知答案，诊断又给出个重复的/错误的「修复」，自相矛盾。
-    extra_fact：可选的「已查证事实」（三层递进第一层对命令词的身份结论，如「ll 在本
-    shell 无定义、brew 也无此包」）。带权威事实进诊断，AI 就不会无视它另编一条修复。
-    输出先经 _extract_actionable_output 提炼：程序自己写的修复提示（To install X, run:…）
-    优先保留，不被头部截断切掉。
-    """
-    from .context import collect
-    from datetime import datetime
-    ctx = collect()
-    user_msg = f"失败的命令：{command}\n\n错误输出：\n{_extract_actionable_output(output, 2000)}"
-    if extra_fact:
-        user_msg += f"\n\n【已查证的事实】{extra_fact}\n（诊断与修复必须与这个事实一致，不得违背。）"
-    env = f"当前时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
-    if ctx:
-        env += "\n" + ctx
-    user_msg += f"\n\n运行环境：\n{env}"
-    return _chat(user_msg, cfg, system=_DIAGNOSE_PROMPT, history=history).strip()
-
-
 def explain_command(command: str, code: int, output: str, cfg: BackendConfig) -> str:
     """解读一条刚执行的命令（裸 ? 触发）：它是干嘛的 + 结果怎么看。
 
@@ -594,21 +522,6 @@ def explain_command(command: str, code: int, output: str, cfg: BackendConfig) ->
         f"输出：\n{(output or '').strip()[:2000] or '（无输出）'}"
     )
     return _chat(user_msg, cfg, system=_EXPLAIN_PROMPT).strip()
-
-
-def parse_diagnosis(text: str) -> tuple[str, str]:
-    """把诊断结果拆成 (原因文本, 修复命令)。无修复命令时后者为空串。
-
-    纯函数，便于测试。输入是 AI 返回的原始文本。
-    """
-    reason_lines, fix = [], ""
-    for line in (text or "").splitlines():
-        s = line.strip()
-        if s.startswith("修复："):
-            fix = s[len("修复："):].strip().strip("`").strip()
-        elif s:
-            reason_lines.append(line.rstrip())
-    return "\n".join(reason_lines).strip(), fix
 
 
 _EXPLAIN_PROMPT = """你是终端命令解读助手。用户刚执行了一条命令，现在问「?」（意思是：刚才那条是什么/解读一下它的结果）。

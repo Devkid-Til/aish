@@ -342,7 +342,7 @@ def clear_facts() -> int:
 _DEFAULT_SETTINGS = {
     "max_look_rounds": 5,      # 单轮自动 LOOK（只读探查）上限
     "max_total_actions": 10,   # 单轮自主动作总闸（LOOK + CMD + ASK 合计）
-    "auto_diagnose": True,     # 命令以错误码(≥2)退出时自动触发 AI 诊断，不等用户按 ?
+    "auto_diagnose": True,     # 命令失败且输出非空时自动触发 AI 诊断（空输出静默）
     "persist_history": True,   # 命令历史脱敏后落盘（跨会话 ↑/频次）；False=纯内存（原行为）
     # ---- 记忆分层阈值（热窗口）。超出走 摘要/本地归档，不硬顶 256k ----
     "mem_max_turns": 20,        # 热窗口轮数上限
