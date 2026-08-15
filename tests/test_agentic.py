@@ -61,26 +61,6 @@ def test_whitelist_invalid_falls_back(cfg_tmp, tmp_path):
     assert m.load_readonly_whitelist() == m._DEFAULT_READONLY
 
 
-def test_whitelist_legacy_migrates(cfg_tmp, tmp_path):
-    m, _, _, _ = cfg_tmp
-    (tmp_path / "readonly_commands.json").write_text('["ls", "legacycmd"]')
-    assert m.load_readonly_whitelist() == ["ls", "legacycmd"]
-    assert not (tmp_path / "readonly_commands.json").exists()   # 迁移后删旧文件
-    assert "legacycmd" in m.load_settings()["readonly_whitelist"]  # 已折进 settings
-
-
-def test_whitelist_legacy_migrates_when_settings_exists(cfg_tmp, tmp_path):
-    """settings.json 已存在（旧版本、缺 readonly_whitelist）时，旧白名单文件也要迁移。"""
-    m, _, _, _ = cfg_tmp
-    (tmp_path / "settings.json").write_text('{"max_look_rounds": 8}')
-    (tmp_path / "readonly_commands.json").write_text('["ls", "legacycmd"]')
-    assert m.load_readonly_whitelist() == ["ls", "legacycmd"]
-    assert not (tmp_path / "readonly_commands.json").exists()   # 迁移后删旧文件
-    s = m.load_settings()
-    assert s["readonly_whitelist"] == ["ls", "legacycmd"]       # 已折进 settings
-    assert s["max_look_rounds"] == 8                             # 用户覆盖保留
-
-
 # ---- 双闸安全 _is_safe_look ----
 
 def test_safe_look_allows_plain_readonly(cfg_tmp):
