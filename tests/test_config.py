@@ -138,6 +138,30 @@ def test_env_source_refills_key_on_load(monkeypatch, tmp_path):
     assert m.load_saved().api_key == "sk-from-env"
 
 
+def test_slugify_reuses_identical_backend(monkeypatch, tmp_path):
+    """反复选同一逻辑后端应复用 key（覆盖），不产出 anthropic-2 重复项。"""
+    m = _reload_with_tmp(monkeypatch, tmp_path)
+    claude = BackendConfig(
+        name="Claude Code 配置 (https://api.deepseek.com/anthropic)",
+        provider="anthropic", api_key="sk-real-key",
+        base_url="https://api.deepseek.com/anthropic",
+        model="deepseek-v4-pro[1m]", source="claude_code",
+    )
+    m.save_selected(claude, persist_key=False)
+    m.save_selected(claude, persist_key=False)          # 再选同一候选 → 复用 key
+    assert sorted(m.list_backends().keys()) == ["anthropic"]
+
+    # 真正不同的后端（不同 base_url/name）才加序号，不误合并
+    other = BackendConfig(
+        name="Claude Code 配置 (https://api.other.com)",
+        provider="anthropic", api_key="sk-other",
+        base_url="https://api.other.com",
+        model="claude-haiku-4-5-20251001", source="claude_code",
+    )
+    m.save_selected(other, persist_key=False)
+    assert sorted(m.list_backends().keys()) == ["anthropic", "anthropic-2"]
+
+
 # ---- 交互会话日志（双轨捕获的全量轨）----
 
 def test_new_session_log_creates_0600_and_slug(monkeypatch, tmp_path):
@@ -150,7 +174,7 @@ def test_new_session_log_creates_0600_and_slug(monkeypatch, tmp_path):
 
 
 def test_new_session_log_rotation(monkeypatch, tmp_path):
-    """轮转：超过 _KEEP_SESSION_LOGS 个旧日志被清掉，最新的保留。"""
+    """轮转：超过 keep_session_logs 个旧日志被清掉，最新的保留。"""
     m = _reload_with_tmp(monkeypatch, tmp_path)
     m.SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
     # 先造 25 个旧日志（时间戳序文件名）
@@ -158,7 +182,7 @@ def test_new_session_log_rotation(monkeypatch, tmp_path):
         (m.SESSIONS_DIR / f"202601{i:02d}-000000-old.log").touch()
     p = m.new_session_log("ssh host")
     remaining = sorted(m.SESSIONS_DIR.glob("*.log"))
-    assert len(remaining) == m._KEEP_SESSION_LOGS
+    assert len(remaining) == m._DEFAULT_SETTINGS["keep_session_logs"]
     assert remaining[-1] == p                    # 最新的还在
     assert not (m.SESSIONS_DIR / "20260100-000000-old.log").exists()  # 最旧的已删
 
@@ -172,6 +196,9 @@ def test_load_settings_defaults_and_override(monkeypatch, tmp_path):
         "persist_history": True,
         "mem_max_turns": 20, "mem_max_total_chars": 16000, "mem_max_output_chars": 8000,
         "mem_full_turns": 4,
+        "max_facts": 50, "max_fact_len": 200,
+        "keep_session_logs": 20, "keep_history_files": 30,
+        "readonly_whitelist": m._DEFAULT_READONLY,
     }
     assert m.SETTINGS_FILE.exists()              # 自举落盘
     m.SETTINGS_FILE.write_text('{"max_look_rounds": 8, "max_total_actions": -1}',
@@ -192,3 +219,23 @@ def test_load_settings_typed_merge(monkeypatch, tmp_path):
     assert s["auto_diagnose"] is False           # bool 合法覆盖
     assert s["mem_max_turns"] == 50              # int 合法覆盖
     assert s["max_total_actions"] == 10          # bool 塞进 int 键 → 忽略回退默认
+
+
+def test_persistence_limits_configurable(monkeypatch, tmp_path):
+    """settings.json 覆盖持久化上限：max_fact_len 截断、keep_session_logs 轮转都生效。"""
+    m = _reload_with_tmp(monkeypatch, tmp_path)
+    m.load_settings()                            # 自举
+    m.SETTINGS_FILE.write_text(
+        '{"max_fact_len": 8, "keep_session_logs": 3}', encoding="utf-8")
+
+    # max_fact_len 生效：超长事实被截到 8 字
+    assert m.add_fact("abcdefghijklmnop") is True
+    assert m.load_facts() == ["abcdefgh"]
+
+    # keep_session_logs 生效：造 10 个旧日志 + 新建 1 个，只保留最近 3 个
+    m.SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
+    for i in range(10):
+        (m.SESSIONS_DIR / f"202601{i:02d}-000000-old.log").touch()
+    m.new_session_log("ssh host")
+    assert len(sorted(m.SESSIONS_DIR.glob("*.log"))) == 3
+

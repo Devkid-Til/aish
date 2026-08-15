@@ -14,7 +14,7 @@ from typing import Optional
 
 CONFIG_DIR = Path(os.environ.get("AISH_CONFIG_DIR", Path.home() / ".config" / "aish"))
 CONFIG_FILE = CONFIG_DIR / "config.json"
-READONLY_FILE = CONFIG_DIR / "readonly_commands.json"
+LEGACY_READONLY_FILE = CONFIG_DIR / "readonly_commands.json"   # 旧版独立白名单（已并入 settings）
 FACTS_FILE = CONFIG_DIR / "facts.json"
 SETTINGS_FILE = CONFIG_DIR / "settings.json"
 BRAKES_LOG = CONFIG_DIR / "brakes.jsonl"
@@ -208,9 +208,21 @@ def save_selected(cfg: BackendConfig, persist_key: bool) -> Path:
 
 
 def _slugify_key(cfg: BackendConfig) -> str:
-    """为旧 save_selected 调用生成一个配置名：provider 名，重名加序号。"""
-    base = cfg.provider or "backend"
+    """为旧 save_selected 调用生成一个配置名。
+
+    先看有没有「同一个逻辑后端」已存在——source/name/provider/base_url/model 全同即视为
+    同一后端，复用它的 key（不看 api_key：claude_code/env 的 key 本就不落盘、运行时回填，
+    而候选里是刚读到的真 key，两者必然不同，比了反而误判）。这样反复 `aish --config`
+    选同一候选是覆盖，而不是每次长出一个 anthropic-2/-3 的重复项。
+    真正不同的后端才用 provider 名，重名加序号。
+    """
     existing = list_backends()
+    for key, c in existing.items():
+        if (c.source == cfg.source and c.name == cfg.name
+                and c.provider == cfg.provider
+                and c.base_url == cfg.base_url and c.model == cfg.model):
+            return key
+    base = cfg.provider or "backend"
     if base not in existing:
         return base
     i = 2
@@ -242,49 +254,26 @@ _DEFAULT_READONLY: List[str] = [
 
 
 def load_readonly_whitelist() -> List[str]:
-    """加载只读命令白名单。
+    """加载只读命令白名单（现归 settings.json 的 readonly_whitelist，与可调参数同文件）。
 
-    三态：
-      文件不存在 → 用内置默认，并把默认写入文件（自举，方便用户在此基础增删）
-      文件合法   → 用用户的名单（用户可自由增删；空数组=全部禁用自主只读）
-      文件损坏   → 回退内置默认 + 打印警告（绝不因配置坏而崩，也绝不退化成全放行）
+    三态由 load_settings 统一兜底：
+      缺失 → 内置默认（自举落盘进 settings.json）
+      合法 → 用户名单（空数组 = 全部禁用自主只读）
+      损坏 → 回退内置默认 + 打印警告
+    旧版独立文件 readonly_commands.json 在首次自举时自动迁移进 settings。
 
     安全提示：本白名单只是 agentic loop 自动执行的第一道闸，第二道风险分级
     （assess_risk==SAFE）永远会跑——即使把危险命令加进白名单，含重定向/管道/
     命令替换/删除标志时仍会被判非 SAFE 而要求用户确认。
     """
-    if not READONLY_FILE.exists():
-        _write_default_readonly()
-        return list(_DEFAULT_READONLY)
-    try:
-        data = json.loads(READONLY_FILE.read_text(encoding="utf-8"))
-        if not isinstance(data, list) or not all(isinstance(x, str) for x in data):
-            raise ValueError("白名单必须是字符串数组")
-        return [x.strip() for x in data if x.strip()]
-    except (json.JSONDecodeError, ValueError, OSError) as e:
-        print(f"⚠️  只读白名单 {READONLY_FILE} 损坏（{e}），已回退内置默认。")
-        return list(_DEFAULT_READONLY)
-
-
-def _write_default_readonly() -> None:
-    """把内置默认名单写入文件（自举），失败静默（不阻断主流程）。"""
-    try:
-        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-        READONLY_FILE.write_text(
-            json.dumps(_DEFAULT_READONLY, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-    except OSError:
-        pass
+    return list(load_settings()["readonly_whitelist"])
 
 
 # ---- 长期事实记忆（轻量持久，跨会话）----
 # 设计红线：只存「用户偏好 / 项目事实」这类少量纯文本（如「习惯用 python3 而非
 # python」「本项目用 pytest 跑测试」），**绝不持久化命令流水/输出**——那会把
-# 命令历史持续上传云端，隐私+成本双重风险。条数与长度都封顶，注入 LLM 的是
-# 一段简短背景，而非历史堆叠。
-_MAX_FACTS = 50
-_MAX_FACT_LEN = 200
+# 命令历史持续上传云端，隐私+成本双重风险。条数与长度都封顶（max_facts /
+# max_fact_len，可调，见 settings），注入 LLM 的是一段简短背景，而非历史堆叠。
 
 
 def load_facts() -> List[str]:
@@ -304,7 +293,7 @@ def _save_facts(facts: List[str]) -> None:
     try:
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         FACTS_FILE.write_text(
-            json.dumps(facts[-_MAX_FACTS:], ensure_ascii=False, indent=2),
+            json.dumps(facts[-load_settings()["max_facts"]:], ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
     except OSError:
@@ -313,7 +302,7 @@ def _save_facts(facts: List[str]) -> None:
 
 def add_fact(fact: str) -> bool:
     """追加一条事实（去重、截断、封顶）。返回是否真的新增。"""
-    fact = fact.strip()[:_MAX_FACT_LEN]
+    fact = fact.strip()[:load_settings()["max_fact_len"]]
     if not fact:
         return False
     facts = load_facts()
@@ -349,6 +338,14 @@ _DEFAULT_SETTINGS = {
     "mem_max_total_chars": 16000,  # 热窗口总字符上限（≈4K tokens）
     "mem_max_output_chars": 8000,  # 单条输出上限（超过 offload 完整版到本地）
     "mem_full_turns": 4,        # 最近 N 轮给全量；更早的折叠成一行摘要（新近度分层）
+    # ---- 持久化上限（事实条数/长度 + 日志/归档轮转保留数）----
+    "max_facts": 50,            # 长期事实（facts）条数上限
+    "max_fact_len": 200,        # 单条事实长度上限
+    "keep_session_logs": 20,    # 会话日志轮转保留最近 N 个
+    "keep_history_files": 30,   # 对话历史归档轮转保留最近 N 份
+    # ---- 只读白名单（agentic loop「眼睛」可自主执行的命令前缀，词边界对齐匹配）----
+    # 空数组 = 全部禁用自主只读；支持 "git status" 复合前缀（裸 git 非只读，故不列）。
+    "readonly_whitelist": list(_DEFAULT_READONLY),
 }
 
 
@@ -367,14 +364,20 @@ def _merge_settings(data: dict) -> dict:
         elif isinstance(default, int):
             if isinstance(v, int) and not isinstance(v, bool) and v > 0:
                 out[k] = v
+        elif isinstance(default, list):
+            # 只收「纯字符串数组」；空数组合法（= 全禁用自主只读）。非字符串项整体回退默认。
+            if isinstance(v, list) and all(isinstance(x, str) for x in v):
+                out[k] = [x.strip() for x in v if x.strip()]
     return out
 
 
 def load_settings() -> dict:
     """加载可调参数（刹车阈值/记忆阈值等）。键缺失补默认值，坏值忽略回退默认。"""
     if not SETTINGS_FILE.exists():
-        _write_default_settings()
-        return dict(_DEFAULT_SETTINGS)
+        settings = dict(_DEFAULT_SETTINGS)
+        _migrate_legacy_readonly(settings)   # 旧独立白名单文件 → 折进 settings
+        _write_settings(settings)
+        return settings
     try:
         data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
@@ -385,30 +388,47 @@ def load_settings() -> dict:
         return dict(_DEFAULT_SETTINGS)
 
 
-def _write_default_settings() -> None:
-    """把内置默认参数写入文件（自举），失败静默（不阻断主流程）。"""
+def _write_settings(settings: dict) -> None:
+    """把 settings 落盘（自举/迁移共用）。失败静默（不阻断主流程）。"""
     try:
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         SETTINGS_FILE.write_text(
-            json.dumps(_DEFAULT_SETTINGS, ensure_ascii=False, indent=2),
+            json.dumps(settings, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
     except OSError:
         pass
 
 
+def _migrate_legacy_readonly(settings: dict) -> None:
+    """旧版独立白名单文件 readonly_commands.json → settings 的 readonly_whitelist。
+
+    只在 settings.json 首次自举时调用。有合法旧文件就用旧值并删旧文件（避免两处真相
+    打架）；旧文件损坏/无文件则保持默认，静默。
+    """
+    if not LEGACY_READONLY_FILE.exists():
+        return
+    try:
+        data = json.loads(LEGACY_READONLY_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, list) and all(isinstance(x, str) for x in data):
+            settings["readonly_whitelist"] = [x.strip() for x in data if x.strip()]
+            LEGACY_READONLY_FILE.unlink()
+    except (json.JSONDecodeError, ValueError, OSError):
+        pass
+
+
 # ---- 交互会话日志（无界会话的全量输出落盘；记忆里只留尾部）----
 # 设计（双轨捕获）：全量只落本地磁盘（0600，永不自动上传），记忆/LLM 默认只见到
 # 尾部环形缓冲；追问需要更多上下文时 AI 用 LOOK grep/tail 日志文件按需拉取。
-# 轮转保留最近 N 个，防无限堆积；单文件大小上限在 shell_backend 写入侧执行。
-_KEEP_SESSION_LOGS = 20
+# 轮转保留最近 N 个（keep_session_logs，可调），防无限堆积；单文件大小上限在
+# shell_backend 写入侧执行。
 
 
 def new_session_log(command: str) -> Optional[Path]:
     """为无界交互会话创建全量日志文件（0600），返回路径；失败返回 None（静默降级）。
 
     文件名带时间戳与命令梗概（ssh user@host → …-ssh-user-host.log），便于人查。
-    顺手轮转：按文件名（时间戳序）保留最近 _KEEP_SESSION_LOGS 个，更旧的删掉。
+    顺手轮转：按文件名（时间戳序）保留最近 keep_session_logs 个，更旧的删掉。
     """
     import re as _re
     from datetime import datetime as _dt
@@ -418,8 +438,9 @@ def new_session_log(command: str) -> Optional[Path]:
         path = SESSIONS_DIR / f"{_dt.now():%Y%m%d-%H%M%S}-{slug or 'session'}.log"
         path.touch(mode=0o600)
         # 轮转：时间戳文件名天然按名字排序
+        keep = load_settings()["keep_session_logs"]
         logs = sorted(SESSIONS_DIR.glob("*.log"))
-        for old in logs[: max(0, len(logs) - _KEEP_SESSION_LOGS)]:
+        for old in logs[: max(0, len(logs) - keep)]:
             try:
                 old.unlink()
             except OSError:
@@ -432,8 +453,8 @@ def new_session_log(command: str) -> Optional[Path]:
 # ---- 对话历史归档（分层上下文的「冷层」：全量 JSONL 落本地，永不自动上传）----
 # 热窗口（记忆）只留最近几轮+摘要；完整对话逐轮追加到 history/*.jsonl。
 # 需要更早上下文时，AI 用 LOOK grep/tail 归档文件按需拉回——不占每次请求的 token。
-# 与会话日志同一哲学：0600、轮转保留最近 N 个、失败静默降级（绝不因归档崩主流程）。
-_KEEP_HISTORY_FILES = 30
+# 与会话日志同一哲学：0600、轮转保留最近 N 份（keep_history_files，可调）、
+# 失败静默降级（绝不因归档崩主流程）。
 
 
 def new_history_file() -> Optional[Path]:
@@ -446,9 +467,10 @@ def new_history_file() -> Optional[Path]:
         HISTORY_DIR.mkdir(parents=True, exist_ok=True)
         path = HISTORY_DIR / f"history-{_dt.now():%Y%m%d-%H%M%S}.jsonl"
         path.touch(mode=0o600)
-        # 轮转：保留最近 N 个
+        # 轮转：保留最近 N 份
+        keep = load_settings()["keep_history_files"]
         files = sorted(HISTORY_DIR.glob("*.jsonl"))
-        for old in files[: max(0, len(files) - _KEEP_HISTORY_FILES)]:
+        for old in files[: max(0, len(files) - keep)]:
             try:
                 old.unlink()
             except OSError:

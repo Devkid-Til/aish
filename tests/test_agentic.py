@@ -32,27 +32,41 @@ def cfg_tmp(monkeypatch, tmp_path):
     yield cfg_mod, agent_mod, meta_mod, cli
 
 
-# ---- 只读白名单加载 ----
+# ---- 只读白名单加载（现归 settings.json 的 readonly_whitelist）----
 
 def test_whitelist_bootstrap_default(cfg_tmp, tmp_path):
     m, _, _, _ = cfg_tmp
     wl = m.load_readonly_whitelist()
     assert "ls" in wl and "git status" in wl
     assert "git" not in wl                      # 裸 git 不是只读
-    assert (tmp_path / "readonly_commands.json").exists()   # 自举生成
+    assert (tmp_path / "settings.json").exists()             # 自举落盘进 settings
+    assert not (tmp_path / "readonly_commands.json").exists()  # 旧文件不再生成
 
 
 def test_whitelist_user_override(cfg_tmp, tmp_path):
     m, _, _, _ = cfg_tmp
-    (tmp_path / "readonly_commands.json").write_text('["ls", "mycmd"]')
+    (tmp_path / "settings.json").write_text('{"readonly_whitelist": ["ls", "mycmd"]}')
     assert m.load_readonly_whitelist() == ["ls", "mycmd"]
 
 
-def test_whitelist_corrupt_falls_back(cfg_tmp, tmp_path):
+def test_whitelist_empty_disables_all(cfg_tmp, tmp_path):
     m, _, _, _ = cfg_tmp
-    (tmp_path / "readonly_commands.json").write_text("{损坏")
-    wl = m.load_readonly_whitelist()
-    assert wl == m._DEFAULT_READONLY
+    (tmp_path / "settings.json").write_text('{"readonly_whitelist": []}')
+    assert m.load_readonly_whitelist() == []
+
+
+def test_whitelist_invalid_falls_back(cfg_tmp, tmp_path):
+    m, _, _, _ = cfg_tmp
+    (tmp_path / "settings.json").write_text('{"readonly_whitelist": ["ls", 5]}')
+    assert m.load_readonly_whitelist() == m._DEFAULT_READONLY
+
+
+def test_whitelist_legacy_migrates(cfg_tmp, tmp_path):
+    m, _, _, _ = cfg_tmp
+    (tmp_path / "readonly_commands.json").write_text('["ls", "legacycmd"]')
+    assert m.load_readonly_whitelist() == ["ls", "legacycmd"]
+    assert not (tmp_path / "readonly_commands.json").exists()   # 迁移后删旧文件
+    assert "legacycmd" in m.load_settings()["readonly_whitelist"]  # 已折进 settings
 
 
 # ---- 双闸安全 _is_safe_look ----
