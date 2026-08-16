@@ -247,3 +247,21 @@ def test_resolve_in_shell_empty_none():
     w._RESOLVE_CACHE.clear()
     assert w.resolve_in_shell("") == "none"
     assert w.resolve_in_shell("   ") == "none"
+
+
+# ---- OSC7 cwd：Windows 反斜杠盘符路径----
+
+def test_osc7_windows_drive_path():
+    from aish.shell_backend import OscParser
+    p = OscParser()
+    # PowerShell 发的 OSC7 是 file://hostnameC:\path（主机名后直接接盘符，无 / 分隔）
+    # 这里 hostname=SUHPPI，path=C:\Users\shiji → 整体 SUHPPIC:\Users\shiji
+    p.feed("\x1b]7;file://SUHPPIC:\\Users\\shiji\x07")
+    assert p.cwd == "C:\\Users\\shiji"
+
+
+def test_osc7_posix_path_still_works():
+    from aish.shell_backend import OscParser
+    p = OscParser()
+    p.feed("\x1b]7;file://hostname/usr/local\x07")
+    assert p.cwd == "/usr/local"
