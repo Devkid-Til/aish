@@ -333,14 +333,19 @@ def test_which_real_filters_zero_byte_store_stub(monkeypatch):
     assert context.which_real("python3") == stub        # 真文件 → 正常返回
 
 
-def test_which_real_whitelists_zero_byte_winget(monkeypatch):
-    """winget 的 App Execution Alias 也是 0 字节，但它是真命令（系统组件），不能过滤。"""
+def test_which_real_delegates_zero_byte_to_platform(monkeypatch):
+    """0 字节文件交给平台层判断（Windows 读 alias 目标是否已装），机制级、无需白名单。"""
     from aish import context
+    import aish.platform as P
     alias = r"C:\Users\x\AppData\Local\Microsoft\WindowsApps\winget.EXE"
     monkeypatch.setattr(context.shutil, "which", lambda c: alias)
     monkeypatch.setattr(context.os.path, "getsize", lambda p: 0)
-    assert context.which_real("winget") == alias        # 白名单放行，不判不可用
-    assert context.which_real("python3") == ""          # 非白名单的 0 字节仍过滤
+
+    monkeypatch.setattr(P, "is_valid_zero_byte_executable", lambda p: True)
+    assert context.which_real("winget") == alias          # 平台判真 → 放行
+
+    monkeypatch.setattr(P, "is_valid_zero_byte_executable", lambda p: False)
+    assert context.which_real("winget") == ""             # 平台判伪 → 过滤
 
 
 # ---- Windows 分页器（prompt_toolkit 全屏分页，/o 委托给它）----

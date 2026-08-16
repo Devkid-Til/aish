@@ -41,26 +41,23 @@ def _git_info(cwd: str) -> str:
         return ""
 
 
-# 0 字节的 App Execution Alias 里，绝大多数是 Store 伪命令（python/python3，未装会跳
-# Store）；但 winget 的 alias 也是 0 字节，而 App Installer 是 Windows 系统组件、必然
-# 可用——过滤它会误杀真命令（`winget search` 会被误路由给 LLM）。故白名单放行。
-_ZERO_BYTE_REAL_COMMANDS = {"winget"}
-
-
 def which_real(command: str) -> str:
     """shutil.which 的加固版：排除 Windows Store 的 0 字节「应用执行别名」伪命令。
 
     Windows 上 python3.exe 常是 Microsoft Store 的 0 字节伪可执行（App Execution Alias），
-    运行会跳 Store / 空输出；shutil.which 会命中它，让 AI 误以为 python3 已装。0 字节
-    的可执行不可能是真命令，故直接判不可用——但 winget 是例外（系统组件，见上）。
-    macOS/Linux 无此伪文件，等价 shutil.which。
+    运行会跳 Store / 空输出；shutil.which 会命中它，让 AI 误以为 python3 已装。但 winget
+    的 alias 也是 0 字节、却是真命令——0 字节不是可靠信号。故对 0 字节文件交给平台层判断
+    （Windows 读 reparse point 拿 PFN + Get-AppxPackage 查目标 app 是否已装；POSIX 一律
+    判伪）。机制级判断，覆盖所有 alias，无需白名单。
     """
     path = shutil.which(command)
     if not path:
         return ""
     try:
-        if os.path.getsize(path) == 0 and command.lower() not in _ZERO_BYTE_REAL_COMMANDS:
-            return ""
+        if os.path.getsize(path) == 0:
+            from .platform import is_valid_zero_byte_executable
+            if not is_valid_zero_byte_executable(path):
+                return ""
     except OSError:
         return ""
     return path

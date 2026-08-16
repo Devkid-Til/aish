@@ -21,6 +21,7 @@ if is_windows():
     )
     from .windows.context import os_desc, shell_desc
     from .windows.pager import show_paged
+    from .windows.appexec import is_valid_zero_byte_executable
 else:
     from .posix.shell import PosixShellBackend as ShellBackend
     from .posix.shell import (
@@ -28,6 +29,10 @@ else:
     )
     from .posix.context import os_desc, shell_desc
     from .posix.pager import show_paged
+
+    def is_valid_zero_byte_executable(path: str) -> bool:
+        """POSIX 无 App Execution Alias，0 字节文件必然不是可执行命令。"""
+        return False
 
 
 def get_backend():
@@ -38,5 +43,5 @@ def get_backend():
 __all__ = [
     "ShellBackend", "run_persistent", "backend_cwd", "prewarm",
     "resolve_in_shell", "rehash_shell", "os_desc", "shell_desc",
-    "get_backend", "is_windows", "show_paged",
+    "get_backend", "is_windows", "show_paged", "is_valid_zero_byte_executable",
 ]
