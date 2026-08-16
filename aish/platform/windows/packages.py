@@ -11,9 +11,9 @@ PKG_MANAGERS = [
         # winget 的包 id 不透明（如 ffmpeg 的 id 是 Gyan.FFmpeg），--id 精确匹配会漏。
         # 改用名称搜索（search/install/list 不带 --id），按命令名模糊匹配；
         # --accept-* 避免首跑卡在源/包协议确认。
-        "install": "winget install --accept-source-agreements --accept-package-agreements {pkg}",
+        "install": "winget install --source winget --accept-source-agreements --accept-package-agreements {pkg}",
         "check": {
-            "argv": ["winget", "search", "--accept-source-agreements", "{pkg}"],
+            "argv": ["winget", "search", "--source", "winget", "--accept-source-agreements", "{pkg}"],
             "match": r"{pkg}",
         },
         "installed": [{

@@ -548,7 +548,7 @@ def install_command(pkg: str) -> Optional[str]:
     return pm["install"].format(pkg=pkg)
 
 
-def is_pkg_installed(pkg: str, timeout: int = 8) -> bool:
+def is_pkg_installed(pkg: str, timeout: int = 30) -> bool:
     """查询某**包**是否已装在本机（本地包管理器清单，不查 PATH、不查远程仓库）。
 
     与 shutil.which 互补：which 查的是「**命令**是否在 PATH」，本函数查的是「**包**是否装过」。
@@ -592,7 +592,7 @@ def is_pkg_installed(pkg: str, timeout: int = 8) -> bool:
     return False
 
 
-def is_installable(pkg: str, timeout: int = 8) -> bool:
+def is_installable(pkg: str, timeout: int = 30) -> bool:
     """查询某命令是否可通过当前包管理器安装（只读，不真正安装）。
 
     返回 True 表示「这是一个真实存在、可安装的包」；查询失败/超时/无包管理器
