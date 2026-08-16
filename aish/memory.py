@@ -255,10 +255,15 @@ class Memory:
         return len(records[-(limit or self.max_turns):])
 
     def _archive(self, turn: Turn) -> None:
-        """把一整轮（问/答/命令/输出全量）追加进本地归档。仅在有 archive_path 时启用。"""
+        """把一整轮（问/答/命令/输出全量）追加进本地归档。仅在有 archive_path 时启用。
+
+        命令/输出/LOOK 在写盘前过 redact() 脱敏——否则 `git push https://ghp_xxx@…`、
+        `AWS_SECRET_ACCESS_KEY=…` 的明文落盘，下次 warm_from_archive 原样回灌 LLM。
+        """
         if not self.archive_path:
             return
         from .config import append_history
+        from .redact import redact
         record = {
             "ts": turn.timestamp or datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "kind": turn.kind,
@@ -266,12 +271,12 @@ class Memory:
             "ai": turn.ai_response,
         }
         if turn.command:
-            record["command"] = turn.command
+            record["command"] = redact(turn.command)
             record["exit_code"] = turn.exit_code
-            # 归档存全量（full_output），不是发给 LLM 的截断版
-            record["output"] = turn.full_output or turn.output
+            # 归档存全量（full_output），不是发给 LLM 的截断版；同样先脱敏
+            record["output"] = redact(turn.full_output or turn.output)
         if turn.looks:
-            record["looks"] = list(turn.looks)
+            record["looks"] = [redact(x) for x in turn.looks]
         append_history(self.archive_path, record)
 
     # ---- 收缩：先降字符（程序性降级），再控轮数 ----

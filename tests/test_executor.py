@@ -393,3 +393,15 @@ def test_pkg_command_apt_no_command(monkeypatch):
     dpkg_out = "/.\n/usr\n/usr/lib\n/usr/lib/python3/dist-packages/requests/__init__.py\n"
     monkeypatch.setattr("aish.executor.subprocess.run", lambda *a, **k: _cp(0, dpkg_out))
     assert package_provided_command("python3-requests") is None
+
+
+def test_load_installed_cache_drops_none(monkeypatch, tmp_path):
+    """磁盘缓存里的 null（枚举失败标记）应被丢弃，不落盘信任（C1 回归）。
+
+    否则一次 winget list 超时把 None 落盘，跨会话被当有效缓存 → 已装检测整层失效。
+    """
+    from aish import executor
+    f = tmp_path / "installed_packages.json"
+    monkeypatch.setattr(executor, "_installed_cache_file", lambda: f)
+    f.write_text('{"[\\"winget\\", \\"list\\", \\"{pkg}\\"]": null}', encoding="utf-8")
+    assert executor._load_installed_cache_file() is None   # null 被丢弃 → 视为无缓存 → 重新枚举

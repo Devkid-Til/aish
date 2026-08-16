@@ -605,7 +605,7 @@ _LOOK_SUMMARY_MAX = _rec.LOOK_SUMMARY_MAX
 
 
 def handle_input(user_input: str, cfg: BackendConfig,
-                 memory: Memory | None = None) -> None:
+                 memory: Memory | None = None) -> int | None:
     text = user_input.strip()
     if not text:
         return
@@ -639,7 +639,7 @@ def handle_input(user_input: str, cfg: BackendConfig,
         _rec.record_user_command(
             memory, text, code, out,
             fullscreen=is_fullscreen_command(text))
-        return
+        return code
 
     # 首词是没装的命令：跳过 AI，直接给安装引导。
     # 同样记进记忆——「建议 brew install X、用户取消/装了」是后续「这个/刚才为什么

@@ -195,7 +195,9 @@ def main() -> None:
 
     try:
         if args:
-            handle_input(" ".join(args), cfg)
+            # 单条模式：把命令的退出码透传出去——aish <cmd> 失败应让脚本/CI 感知，
+            # 而非恒 0。自然语言/元命令等非命令路由返回 None，按 0 处理。
+            sys.exit(handle_input(" ".join(args), cfg) or 0)
         else:
             repl(cfg)
     except KeyboardInterrupt:

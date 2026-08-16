@@ -17,6 +17,8 @@ from typing import List, Optional, Tuple
 
 from .config import BackendConfig
 from .context import which_real
+# 合并连续同角色消息（Anthropic 要求 user/assistant 严格交替，连续 user 返回 400）
+from .memory import _merge_adjacent_same_role
 
 
 class LLMError(Exception):
@@ -294,11 +296,11 @@ def _translate_openai_compat(text: str, cfg: BackendConfig, system: str | None =
     url = base + "/v1/chat/completions"
     body = _post(url, {
         "model": cfg.model,
-        "messages": [
+        "messages": _merge_adjacent_same_role([
             {"role": "system", "content": system or _build_system_prompt()},
             *(history or []),                      # 历史插在 system 之后、当前输入之前
             {"role": "user", "content": text},
-        ],
+        ]),
         "temperature": 0.1,
         "stream": False,
     }, {"Authorization": f"Bearer {cfg.api_key}"})
@@ -317,7 +319,7 @@ def _translate_anthropic(text: str, cfg: BackendConfig, system: str | None = Non
         "model": cfg.model,
         "max_tokens": 1024,  # 留足空间：thinking 模型的思考也占用输出额度
         "system": system or _build_system_prompt(),
-        "messages": [*(history or []), {"role": "user", "content": text}],
+        "messages": _merge_adjacent_same_role([*(history or []), {"role": "user", "content": text}]),
     }, {
         "x-api-key": cfg.api_key,
         "anthropic-version": "2023-06-01",
@@ -338,11 +340,11 @@ def _translate_ollama(text: str, cfg: BackendConfig, system: str | None = None,
     url = base + "/api/chat"
     body = _post(url, {
         "model": cfg.model,
-        "messages": [
+        "messages": _merge_adjacent_same_role([
             {"role": "system", "content": system or _build_system_prompt()},
             *(history or []),
             {"role": "user", "content": text},
-        ],
+        ]),
         "stream": False,
         "options": {"temperature": 0.1},
     }, {})

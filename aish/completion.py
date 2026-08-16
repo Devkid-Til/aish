@@ -154,7 +154,9 @@ def _load_cmd_index(fp: str) -> Optional[List[str]]:
     """读命令名索引缓存；文件缺失/损坏/指纹不符 → None（回退真扫）。"""
     try:
         data = json.loads(CMD_INDEX_FILE.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
+        # ValueError 同时覆盖 json.JSONDecodeError（损坏 JSON）与 UnicodeDecodeError
+        # （非 UTF-8 字节/半截写入）——否则后者穿透导致补全永久崩溃、走不到回退真扫。
         return None
     if not isinstance(data, dict) or data.get("fp") != fp:
         return None
@@ -168,11 +170,14 @@ def _save_cmd_index(fp: str, names: List[str]) -> None:
     """把扫出的命令名列表落盘缓存（best-effort，失败静默——缓存只是提速，非正确性）。"""
     try:
         CMD_INDEX_FILE.parent.mkdir(parents=True, exist_ok=True)
-        CMD_INDEX_FILE.write_text(
+        tmp = CMD_INDEX_FILE.with_suffix(".tmp")
+        tmp.write_text(
             json.dumps({"fp": fp, "names": names}, ensure_ascii=False),
             encoding="utf-8",
         )
-    except OSError:
+        os.replace(tmp, CMD_INDEX_FILE)   # 原子替换，避免中途崩溃留半截坏缓存
+    except (OSError, ValueError):
+        # ValueError 覆盖 UnicodeEncodeError（os.listdir 对非 UTF-8 文件名返回 surrogate str）
         pass
 
 

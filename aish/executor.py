@@ -616,7 +616,8 @@ def _load_installed_cache_file():
     """读磁盘缓存 → {tuple(argv): output}；缺失/损坏 → None（回退真枚举）。"""
     try:
         data = json.loads(_installed_cache_file().read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
+        # ValueError 覆盖 json.JSONDecodeError（损坏 JSON）+ UnicodeDecodeError（非 UTF-8 字节）
         return None
     if not isinstance(data, dict):
         return None
@@ -626,18 +627,27 @@ def _load_installed_cache_file():
             key = tuple(json.loads(k))
         except (TypeError, ValueError, json.JSONDecodeError):
             continue
-        result[key] = v if v is None else str(v)
+        if v is None:
+            # None = 枚举失败标记（非空结果）。不落盘信任，丢弃让下次重枚举——
+            # 否则一次 winget list 超时会把「已装检测」整层打穿且跨会话持久。
+            continue
+        result[key] = str(v)
     return result if result else None
 
 
 def _save_installed_cache_file() -> None:
-    """把内存里的枚举缓存落盘（best-effort，失败静默——缓存只是提速，非正确性）。"""
+    """把内存里的枚举缓存落盘（best-effort，失败静默——缓存只是提速，非正确性）。
+
+    只落盘成功结果（非 None）；None 表示「枚举失败」，不持久化。
+    """
     try:
         f = _installed_cache_file()
         f.parent.mkdir(parents=True, exist_ok=True)
-        data = {json.dumps(list(k)): v for k, v in _INSTALLED_ENUM_CACHE.items()}
-        f.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-    except OSError:
+        data = {json.dumps(list(k)): v for k, v in _INSTALLED_ENUM_CACHE.items() if v is not None}
+        tmp = f.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, f)   # 原子替换，避免中途崩溃留半截坏缓存
+    except (OSError, ValueError):
         pass
 
 

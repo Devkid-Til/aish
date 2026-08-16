@@ -35,6 +35,13 @@ def test_load_cmd_index_corrupt_returns_none(tmp_path, monkeypatch):
     assert comp._load_cmd_index("fp123") is None
 
 
+def test_load_cmd_index_non_utf8_returns_none(tmp_path, monkeypatch):
+    """非 UTF-8 字节（半截写入/坏缓存）→ 返回 None 回退真扫，而非 UnicodeDecodeError 穿透崩溃。"""
+    monkeypatch.setattr(comp, "CMD_INDEX_FILE", tmp_path / "cmd_index.json")
+    (tmp_path / "cmd_index.json").write_bytes(b"\xff\xfe\x00{broken")
+    assert comp._load_cmd_index("fp123") is None
+
+
 def test_build_trie_caches_and_rebuilds_on_change(tmp_path, monkeypatch):
     """首建落缓存；指纹不变复用内存 Trie（不重扫）；指纹变才重建。"""
     monkeypatch.setattr(comp, "CMD_INDEX_FILE", tmp_path / "cmd_index.json")
