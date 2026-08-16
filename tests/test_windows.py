@@ -210,7 +210,7 @@ def test_ps_inject_has_required_hooks():
 # ---- Windows 后端：Get-Command 解析----
 
 def test_resolve_in_shell_get_command(monkeypatch):
-    from aish import shell_backend_win as w
+    from aish.platform.windows import shell as w
     w._RESOLVE_CACHE.clear()
 
     state = {"out": "Cmdlet"}

@@ -284,7 +284,8 @@ def test_on_winch_syncs_pty_and_overlay(backend, monkeypatch):
     import aish.fullscreen as fs
     ov = fs.FullscreenOverlay(rows=6, cols=30)
     backend._overlay = ov
-    monkeypatch.setattr(sb, "_real_tty_size", lambda: (40, 120))
+    import aish.platform.posix.shell as posix_shell
+    monkeypatch.setattr(posix_shell, "_real_tty_size", lambda: (40, 120))
 
     backend._on_winch(None, None)
 

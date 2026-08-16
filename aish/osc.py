@@ -240,3 +240,47 @@ class OscParser:
         if path:
             self.cwd = path
             events.append(("cwd", path))
+
+
+# ---- POSIX 命令解析纯逻辑（whence -w / type 输出归一化），测试用 ----
+
+# whence -w 输出的「word: 类别」里我们认的类别 → 归一化。
+# zsh: alias / builtin / function / command / hashed / reserved / none
+_WHENCE_KINDS = ("alias", "builtin", "function", "command", "reserved")
+
+def _parse_whence(word: str, out: str, shell_kind: str) -> str:
+    """解析 whence -w（zsh）/ type（bash）的输出为归一化类别。纯函数，便于测试。
+
+    zsh `whence -w ll`   → "ll: alias" / "ls: command" / "cd: builtin" / "foo: none"
+    bash `type ll`       → "ll is aliased to 'ls -l'"
+    bash `type myfn`     → "myfn is a function"
+    bash `type cd`       → "cd is a shell builtin"
+    bash `type ls`       → "ls is /usr/bin/ls"（或 "ls is hashed (/usr/bin/ls)"）
+    bash `type foo`      → "bash: type: foo: not found"
+    """
+    text = (out or "").strip()
+    if not text:
+        return "none"
+    first_line = text.splitlines()[0].strip()
+
+    if shell_kind == "bash":
+        low = first_line.lower()
+        if "not found" in low:
+            return "none"
+        if "aliased" in low:
+            return "alias"
+        if "is a function" in low:
+            return "function"
+        if "is a shell builtin" in low or "is a special builtin" in low:
+            return "builtin"
+        if "is hashed" in low or " is /" in low or "is /" in low:
+            return "command"                    # type ls → "ls is /usr/bin/ls"
+        return "none"
+
+    # zsh：取第一行最后一个字段："ll: alias" → "alias"
+    token = first_line.split()[-1].strip() if first_line.split() else ""
+    if token == "hashed":
+        return "command"
+    if token in _WHENCE_KINDS:
+        return token
+    return "none"
