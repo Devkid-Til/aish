@@ -60,13 +60,22 @@ Set-PSReadLineOption -AddToHistoryHandler {
 }
 ```
 
-### 回显抑制（关键设计点）
+### 回显抑制（实测修正）
 
-POSIX 用 `stty -echo` 压掉「aish 写入的命令被 pty 回显」。Windows 上 PSReadLine 会把 aish 写入 ConPTY 输入的字节当作按键、自己渲染回显。
+POSIX 用 `stty -echo` 压掉命令回显。Windows 上 PSReadLine 会把 aish 写入 ConPTY 的字节
+当按键、逐字符重绘回显（带光标移动 ANSI），夹在两次 `C` 标记之间（`AddToHistoryHandler`
+首条命令会多触发一次）。
 
-解法：复用现有 `OscParser` 的 **IN_PROMPT 状态吞掉回显**。上一命令结束后 prompt hook 已发出 `A` 标记 → parser 处于 IN_PROMPT；aish 写新命令时 PSReadLine 的回显落在 IN_PROMPT 段被 `_emit_visible` 丢弃（不回显、不捕获），随后 `AddToHistoryHandler` 发 `C` → IN_CMD，命令输出进 IN_OUTPUT。
+实测生效的解法：**OscParser 在 `C` 标记发 `output_start` 事件，Windows 端据此重置捕获**。
+回显在第一次 C 之后被捕获，第二次 C 触发重置把它丢弃，真正的输出在最后一次 C 之后进捕获。
+另配 `_drain_startup(wait_prompt=True)` 等首个 prompt 标记（A）出现才算启动完成，防初始
+`D;aid=0` 漏进握手探测导致提前 `frame_done`。
 
-由此 Windows 后端**不能**像 POSIX 那样每条命令 `OscParser()` 重置到 IDLE（否则回显落 IDLE 会二次显示）。需保留「写命令前 parser 处于 IN_PROMPT」的不变量（必要时写前显式置 state=IN_PROMPT）。**此项需在 Windows 真机验证**，是回显正确性的关键。
+### pywinpty 3.0 str API（实测修正）
+
+`pywinpty>=3.0` 起 `write()` 收 `str`、`read()` 返回 `str`（非 bytes）。原来按 2.x 的
+bytes 写法会抛 `TypeError`（非 OSError，未被捕获）→ spawn 静默失败降级 cmd.exe。
+故 `write` 一律传 str，`read` 结果不再 `.decode()`。
 
 ### resolve_in_shell（三层路由第一层 =「认识你」核心）
 
