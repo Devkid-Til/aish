@@ -11,9 +11,12 @@ PKG_MANAGERS = [
         # winget 的包 id 不透明（如 ffmpeg 的 id 是 Gyan.FFmpeg），--id 精确匹配会漏。
         # 改用名称搜索（search/install/list 不带 --id），按命令名模糊匹配；
         # --accept-* 避免首跑卡在源/包协议确认。
-        "install": "winget install --source winget --accept-source-agreements --accept-package-agreements {pkg}",
+        # --disable-interactivity 关键：非交互模式下 winget 走流式输出（下载进度实时可见），
+        # 而非 ConPTY 下 block-buffer 到命令结束才一次性吐出；同时避免卡在交互提示
+        # （aish 常驻 shell 不转发安装命令的 stdin，交互提问会永久挂起）。
+        "install": "winget install --disable-interactivity --source winget --accept-source-agreements --accept-package-agreements {pkg}",
         "check": {
-            "argv": ["winget", "search", "--source", "winget", "--accept-source-agreements", "{pkg}"],
+            "argv": ["winget", "search", "--disable-interactivity", "--source", "winget", "--accept-source-agreements", "{pkg}"],
             "match": r"{pkg}",
         },
         "installed": [{
