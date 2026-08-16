@@ -416,6 +416,34 @@ def needs_password_prompt(command: str) -> bool:
     return tokens[0] in _PRIV_PROMPT_WRAPPERS
 
 
+def _show_running():
+    """静默捕获（display 非空、非交互）时长命令的运行指示：后台线程显示「⏳ 正在执行… Ns」。
+
+    返回 finish() 函数：停线程 + 清掉这一行。目的：安装类长命令（winget/brew 装包）
+    在 echo=False 时毫无输出，用户会误以为卡死；给个实时耗时提示。
+    """
+    import threading
+    import time
+    stop = threading.Event()
+    start = time.time()
+
+    def _tick():
+        while not stop.is_set():
+            elapsed = int(time.time() - start)
+            os.write(1, f"\r\x1b[K⏳ 正在执行… {elapsed}s".encode("utf-8", "replace"))
+            stop.wait(0.2)
+
+    t = threading.Thread(target=_tick, daemon=True)
+    t.start()
+
+    def _finish():
+        stop.set()
+        t.join(timeout=0.5)
+        os.write(1, b"\r\x1b[K")   # 清掉指示行，接后续结果/折叠摘要
+
+    return _finish
+
+
 def run_captured(command: str, display=None, use_tty: bool = True) -> Tuple[int, str]:
     """执行命令并捕获 stdout+stderr，返回 (退出码, 合并输出)。
 
@@ -451,16 +479,22 @@ def run_captured(command: str, display=None, use_tty: bool = True) -> Tuple[int,
                 if unbounded:
                     from .config import new_session_log
                     log_path = new_session_log(command)     # 全量落盘（0600），失败静默
-                code, out = run_persistent(
-                    command,
-                    capture=not fullscreen,     # 全屏的 alt-screen 涂鸦无捕获价值；其余都捕获
-                    interactive_stdin=interactive,
-                    echo=(display is None),
-                    mask_output=password,
-                    fullscreen=fullscreen,        # 只有真·全屏才进 pyte 内存屏
-                    tail_capture=unbounded,       # 无界会话：记忆只留尾部，全量在日志文件
-                    log_file=log_path,
-                )
+                # 静默捕获（AI 探查/安装类长命令）时给个「运行中」耗时提示，避免像卡死。
+                finish = _show_running() if (display is not None and not interactive) else None
+                try:
+                    code, out = run_persistent(
+                        command,
+                        capture=not fullscreen,     # 全屏的 alt-screen 涂鸦无捕获价值；其余都捕获
+                        interactive_stdin=interactive,
+                        echo=(display is None),
+                        mask_output=password,
+                        fullscreen=fullscreen,        # 只有真·全屏才进 pyte 内存屏
+                        tail_capture=unbounded,       # 无界会话：记忆只留尾部，全量在日志文件
+                        log_file=log_path,
+                    )
+                finally:
+                    if finish is not None:
+                        finish()
                 if display is not None and out:
                     display(out)
                 # 无界会话：输出里附上「这是尾部 + 全量日志路径」——? 诊断与记忆据此
