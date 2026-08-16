@@ -87,6 +87,10 @@ def repl(cfg: BackendConfig) -> None:
     import threading
     from .platform import prewarm
     threading.Thread(target=prewarm, daemon=True).start()
+    # 后台初始化「已装包全集」缓存（winget list 全集 2.7s）——启动时顺便做一次，
+    # 之后 is_pkg_installed 纯读缓存；首条命令若在初始化完成前查询，会同步兜底补一次。
+    from .executor import init_installed_cache
+    threading.Thread(target=init_installed_cache, daemon=True).start()
     memory = _build_memory()   # REPL 常驻进程 → 内存态热窗口 + 本地冷层归档
     from .prompt import build_prompt
     from .input import read_line, read_line_prefill, _get_session

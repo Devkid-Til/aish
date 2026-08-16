@@ -600,6 +600,35 @@ def _clear_pkg_caches() -> None:
     _INSTALLED_ENUM_CACHE.clear()
 
 
+def init_installed_cache() -> None:
+    """枚举一次「已装包全集」填充缓存——**唯一**跑 winget list 全集的地方。
+
+    启动时后台调用一次初始化；装完包后重新调用刷新。is_pkg_installed 只读本缓存、
+    不再自己跑子进程（仅缓存为空时兜底调一次本函数，覆盖「启动初始化还没跑完」的竞态）。
+    rc 型探测（brew list pkg）本地查询本就快，不预枚举，保持逐词 rc 判定。
+    """
+    pm = detect_pkg_manager()
+    if not pm:
+        return
+    for probe in pm.get("installed", []):
+        if isinstance(probe, dict):
+            argv_tpl, match_re = probe["argv"], probe.get("match")
+        else:
+            argv_tpl, match_re = probe, None
+        if match_re is None:
+            continue        # rc 型（brew）：本地快，无需预枚举
+        key = tuple(argv_tpl)
+        enum_argv = [a for a in argv_tpl if "{pkg}" not in a]
+        try:
+            proc = subprocess.run(
+                enum_argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                text=True, errors="replace", timeout=30,
+            )
+            _INSTALLED_ENUM_CACHE[key] = proc.stdout or ""
+        except (OSError, subprocess.TimeoutExpired):
+            _INSTALLED_ENUM_CACHE[key] = None   # 枚举失败，记空避免重复重试
+
+
 def is_pkg_installed(pkg: str, timeout: int = 30) -> bool:
     """查询某**包**是否已装在本机（本地包管理器清单，不查 PATH、不查远程仓库）。
 
@@ -630,21 +659,13 @@ def is_pkg_installed(pkg: str, timeout: int = 30) -> bool:
             else:
                 argv_tpl, match_re = probe, None
             if match_re is not None:
-                # match 型（winget/apt）：枚举全集一次、缓存，再在全集里 match。
-                # winget list 全集 2.7s，而 winget list <模糊词> 单查 30s+——枚举一次后
-                # is_pkg_installed 变内存正则查表，不再每次跑子进程。
+                # match 型（winget/apt）：读全集缓存，内存正则匹配。缓存由
+                # init_installed_cache()（启动初始化/安装更新）填充；此处只读，
+                # 缓存空时兜底补一次（覆盖「启动初始化还没跑完」的竞态）。
                 key = tuple(argv_tpl)
                 if key not in _INSTALLED_ENUM_CACHE:
-                    enum_argv = [a for a in argv_tpl if "{pkg}" not in a]
-                    try:
-                        proc = subprocess.run(
-                            enum_argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                            text=True, errors="replace", timeout=timeout,
-                        )
-                        _INSTALLED_ENUM_CACHE[key] = proc.stdout or ""
-                    except (OSError, subprocess.TimeoutExpired):
-                        _INSTALLED_ENUM_CACHE[key] = None   # 枚举失败，记空避免重试
-                out = _INSTALLED_ENUM_CACHE[key]
+                    init_installed_cache()
+                out = _INSTALLED_ENUM_CACHE.get(key)
                 if out is not None:
                     pattern = match_re.format(pkg=re.escape(pkg))
                     # IGNORECASE 与 is_installable 的 check 对齐：winget list 输出的包显示名
