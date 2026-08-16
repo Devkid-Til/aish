@@ -145,6 +145,13 @@ def test_not_installed_requires_commandish_shape(monkeypatch):
     assert classify("show me large files") == Route.UNKNOWN
 
 
+def test_single_letter_skips_install_check(monkeypatch):
+    """单字符不是有意义的包名：跳过 is_installable 网络查询，直接 UNDEFINED（真机：敲 a 卡 30s）。"""
+    monkeypatch.setattr("aish.platform.resolve_in_shell", lambda w: "none")
+    monkeypatch.setattr("aish.executor.is_installable", lambda name: True)
+    assert classify("a") == Route.UNDEFINED
+
+
 # ---- 三层递进第一层：常驻 shell 命中的词（别名/函数/内建/命令）→ COMMAND ----
 # shell 级终端的「认识你」：主进程 which 看不到别名/函数，常驻 shell 才认识。
 

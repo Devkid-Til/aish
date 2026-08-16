@@ -244,7 +244,9 @@ def _offer_install(cmd_name: str, rerun: str, *,
         print(f"{C.RED}安装失败（退出码 {code}），未重跑原命令。{C.RESET}")
         return f"命令 `{cmd_name}` 未安装；尝试 `{install_cmd}` 安装但失败（退出码 {code}）。"
 
-    # 装完：常驻 shell rehash（新命令本会话即可用），再看「原始词」现在能不能跑。
+    # 装完：清包查询缓存 + 常驻 shell rehash（新命令本会话即可用），再看「原始词」现在能不能跑。
+    from .executor import _clear_pkg_caches
+    _clear_pkg_caches()
     rehash_shell()
     kind = resolve_in_shell(cmd_name)
     if kind != "none":

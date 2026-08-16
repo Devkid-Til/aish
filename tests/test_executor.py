@@ -269,10 +269,10 @@ def test_installable_remote_check_when_not_on_path(monkeypatch):
     monkeypatch.setattr("aish.executor.subprocess.run",
                         lambda *a, **k: _sp.CompletedProcess(a, 0))
     assert is_installable("somerealpkg") is True
-    # 远程探测失败（退出码非 0）→ 不可装
+    # 远程探测失败（退出码非 0）→ 不可装（换词，避免命中 is_installable 会话缓存）
     monkeypatch.setattr("aish.executor.subprocess.run",
                         lambda *a, **k: _sp.CompletedProcess(a, 1))
-    assert is_installable("somerealpkg") is False
+    assert is_installable("otherrealpkg") is False
 
 
 # ---- is_pkg_installed + 「包名≠命令名」已装闸（第三形态根治）----

@@ -191,6 +191,10 @@ def classify(text: str) -> Route:
         from .platform import resolve_in_shell  # 延迟导入，避免循环依赖
         if resolve_in_shell(first_token) != "none":
             return Route.COMMAND                     # 别名/函数/内建/命令 → 直通执行
+        # 单字符（如 "a"）不是有意义的包名，跳过昂贵的 winget/brew 网络查询（数秒到
+        # 数十秒），直接 UNDEFINED 交 LLM——避免敲个字母卡半天（真机：敲 a 卡 30s）。
+        if len(first_token) == 1:
+            return Route.UNDEFINED
         # L2 查包管理器：是个真实可装的包 → 未安装引导
         from .executor import is_installable  # 延迟导入，避免循环依赖
         if is_installable(first_token):

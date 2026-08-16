@@ -582,6 +582,20 @@ def install_command(pkg: str) -> Optional[str]:
     return pm["install"].format(pkg=pkg)
 
 
+# is_pkg_installed / is_installable 的结果缓存：winget search/list、brew info 是网络/子进程
+# 查询（数秒到数十秒），同一词在同一会话反复查（路由分类 + 诊断链路）纯浪费。
+# 装完包后调用 _clear_pkg_caches() 失效（_offer_install 装完即清），让新装上的包
+# 下一次查询就能被识别（已装/可装状态变化）。
+_PKG_INSTALLED_CACHE: dict = {}
+_INSTALLABLE_CACHE: dict = {}
+
+
+def _clear_pkg_caches() -> None:
+    """安装/重 hash 后清空包查询缓存。"""
+    _PKG_INSTALLED_CACHE.clear()
+    _INSTALLABLE_CACHE.clear()
+
+
 def is_pkg_installed(pkg: str, timeout: int = 30) -> bool:
     """查询某**包**是否已装在本机（本地包管理器清单，不查 PATH、不查远程仓库）。
 
@@ -599,33 +613,38 @@ def is_pkg_installed(pkg: str, timeout: int = 30) -> bool:
       apt list --installed nosuchpkg-xyz  → 输出仅 "Listing..."，无包行（未装）
     查询失败/超时/无包管理器/无 installed 字段 → False（保守：不耽误可装判定）。
     """
+    if pkg in _PKG_INSTALLED_CACHE:
+        return _PKG_INSTALLED_CACHE[pkg]
+    result = False
     pm = detect_pkg_manager()
-    if not pm:
-        return False
-    for probe in pm.get("installed", []):
-        # 兼容两种形态：纯命令列表 ["brew","list","{pkg}"] 用退出码；
-        #               dict {"argv":[...], "match":"正则"} 用输出正则。
-        if isinstance(probe, dict):
-            argv_tpl, match_re = probe["argv"], probe.get("match")
-        else:
-            argv_tpl, match_re = probe, None
-        argv = [part.format(pkg=pkg) for part in argv_tpl]
-        try:
-            proc = subprocess.run(
-                argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                text=True, errors="replace", timeout=timeout,
-            )
-        except (OSError, subprocess.TimeoutExpired):
-            continue                        # 这路探测失败 → 试下一路
-        if match_re is not None:
-            pattern = match_re.format(pkg=re.escape(pkg))
-            # IGNORECASE 与 is_installable 的 check 对齐：winget list 输出的包显示名
-            # 大小写不定（ffmpeg 显示为 FFmpeg），大小写敏感会漏判「已装」。
-            if re.search(pattern, proc.stdout or "", re.MULTILINE | re.IGNORECASE):
-                return True
-        elif proc.returncode == 0:
-            return True
-    return False
+    if pm:
+        for probe in pm.get("installed", []):
+            # 兼容两种形态：纯命令列表 ["brew","list","{pkg}"] 用退出码；
+            #               dict {"argv":[...], "match":"正则"} 用输出正则。
+            if isinstance(probe, dict):
+                argv_tpl, match_re = probe["argv"], probe.get("match")
+            else:
+                argv_tpl, match_re = probe, None
+            argv = [part.format(pkg=pkg) for part in argv_tpl]
+            try:
+                proc = subprocess.run(
+                    argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    text=True, errors="replace", timeout=timeout,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                continue                        # 这路探测失败 → 试下一路
+            if match_re is not None:
+                pattern = match_re.format(pkg=re.escape(pkg))
+                # IGNORECASE 与 is_installable 的 check 对齐：winget list 输出的包显示名
+                # 大小写不定（ffmpeg 显示为 FFmpeg），大小写敏感会漏判「已装」。
+                if re.search(pattern, proc.stdout or "", re.MULTILINE | re.IGNORECASE):
+                    result = True
+                    break
+            elif proc.returncode == 0:
+                result = True
+                break
+    _PKG_INSTALLED_CACHE[pkg] = result
+    return result
 
 
 def is_installable(pkg: str, timeout: int = 30) -> bool:
@@ -641,38 +660,46 @@ def is_installable(pkg: str, timeout: int = 30) -> bool:
     本地状态是最权威、覆盖所有时序的事实源；只有两道闸都没命中，才落到远程
     「仓库里有没有这个包」探测（brew info 退出码 0 即可装）。
     """
-    if which_real(pkg):
-        return False                    # 闸1：命令已在本机 PATH（排除 Store 0 字节伪命令）→ 已装，无需安装
-    if is_pkg_installed(pkg, timeout=timeout):
-        return False                    # 闸2：包已装（包名≠命令名）→ 已装，无需安装
-    pm = detect_pkg_manager()
-    if not pm:
-        return False
-    # check 同 installed 支持两种形态：纯命令列表（rc 判定）+ dict(argv+match，输出正则判定）。
-    # winget 的 search 无结果也 rc=0，必须靠 match 输出正则判「确实有结果」。
-    check = pm["check"]
-    if isinstance(check, dict):
-        argv_tpl, match_re = check["argv"], check.get("match")
-    else:
-        argv_tpl, match_re = check, None
-    argv = [part.format(pkg=pkg) for part in argv_tpl]
-    try:
-        if match_re is not None:
-            proc = subprocess.run(
-                argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                text=True, errors="replace", timeout=timeout,
-            )
+    if pkg in _INSTALLABLE_CACHE:
+        return _INSTALLABLE_CACHE[pkg]
+
+    def _compute() -> bool:
+        if which_real(pkg):
+            return False                # 闸1：命令已在本机 PATH（排除 Store 0 字节伪命令）→ 已装，无需安装
+        if is_pkg_installed(pkg, timeout=timeout):
+            return False                # 闸2：包已装（包名≠命令名）→ 已装，无需安装
+        pm = detect_pkg_manager()
+        if not pm:
+            return False
+        # check 同 installed 支持两种形态：纯命令列表（rc 判定）+ dict(argv+match，输出正则判定）。
+        # winget 的 search 无结果也 rc=0，必须靠 match 输出正则判「确实有结果」。
+        check = pm["check"]
+        if isinstance(check, dict):
+            argv_tpl, match_re = check["argv"], check.get("match")
         else:
-            proc = subprocess.run(
-                argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                timeout=timeout,
-            )
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-    if match_re is not None:
-        pattern = match_re.format(pkg=re.escape(pkg))
-        return bool(re.search(pattern, proc.stdout or "", re.IGNORECASE))
-    return proc.returncode == 0
+            argv_tpl, match_re = check, None
+        argv = [part.format(pkg=pkg) for part in argv_tpl]
+        try:
+            if match_re is not None:
+                proc = subprocess.run(
+                    argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    text=True, errors="replace", timeout=timeout,
+                )
+            else:
+                proc = subprocess.run(
+                    argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    timeout=timeout,
+                )
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        if match_re is not None:
+            pattern = match_re.format(pkg=re.escape(pkg))
+            return bool(re.search(pattern, proc.stdout or "", re.IGNORECASE))
+        return proc.returncode == 0
+
+    result = _compute()
+    _INSTALLABLE_CACHE[pkg] = result
+    return result
 
 
 def package_provided_command(pkg: str,
