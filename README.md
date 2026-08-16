@@ -79,7 +79,7 @@ aish 把这两件事合进**一个终端**：
 | Windows 10/11 | PowerShell 7+（pwsh） | winget / scoop / choco | ✅ 实测（ConPTY + PowerShell 7.4） |
 
 要求 **Python ≥ 3.9**；Windows 额外要求 **PowerShell 7+** 与 **Windows 10 1809+**（ConPTY）。
-CI 在 ubuntu / macOS / windows × Python 3.9 / 3.11 / 3.13 上跑全量测试。
+CI 在 ubuntu / macOS / windows × Python 3.11 / 3.13 上跑全量测试。
 
 > Windows 已知近似：PowerShell 无 POSIX 统一退出码（`$LASTEXITCODE` 只覆盖原生 exe，
 > `$?` 是 bool），分帧里的退出码为「0 / 1 / 原生码」近似——`?` 失败诊断与记忆标记的
