@@ -588,12 +588,16 @@ def install_command(pkg: str) -> Optional[str]:
 # 下一次查询就能被识别（已装/可装状态变化）。
 _PKG_INSTALLED_CACHE: dict = {}
 _INSTALLABLE_CACHE: dict = {}
+# 已装包全集枚举缓存：winget list 全集只要 2.7s，而 winget list <模糊词> 单查 30s+。
+# 枚举一次、缓存全集输出，之后 is_pkg_installed 变内存正则查表（match 型探测用）。
+_INSTALLED_ENUM_CACHE: dict = {}
 
 
 def _clear_pkg_caches() -> None:
     """安装/重 hash 后清空包查询缓存。"""
     _PKG_INSTALLED_CACHE.clear()
     _INSTALLABLE_CACHE.clear()
+    _INSTALLED_ENUM_CACHE.clear()
 
 
 def is_pkg_installed(pkg: str, timeout: int = 30) -> bool:
@@ -625,24 +629,42 @@ def is_pkg_installed(pkg: str, timeout: int = 30) -> bool:
                 argv_tpl, match_re = probe["argv"], probe.get("match")
             else:
                 argv_tpl, match_re = probe, None
-            argv = [part.format(pkg=pkg) for part in argv_tpl]
-            try:
-                proc = subprocess.run(
-                    argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                    text=True, errors="replace", timeout=timeout,
-                )
-            except (OSError, subprocess.TimeoutExpired):
-                continue                        # 这路探测失败 → 试下一路
             if match_re is not None:
-                pattern = match_re.format(pkg=re.escape(pkg))
-                # IGNORECASE 与 is_installable 的 check 对齐：winget list 输出的包显示名
-                # 大小写不定（ffmpeg 显示为 FFmpeg），大小写敏感会漏判「已装」。
-                if re.search(pattern, proc.stdout or "", re.MULTILINE | re.IGNORECASE):
+                # match 型（winget/apt）：枚举全集一次、缓存，再在全集里 match。
+                # winget list 全集 2.7s，而 winget list <模糊词> 单查 30s+——枚举一次后
+                # is_pkg_installed 变内存正则查表，不再每次跑子进程。
+                key = tuple(argv_tpl)
+                if key not in _INSTALLED_ENUM_CACHE:
+                    enum_argv = [a for a in argv_tpl if "{pkg}" not in a]
+                    try:
+                        proc = subprocess.run(
+                            enum_argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            text=True, errors="replace", timeout=timeout,
+                        )
+                        _INSTALLED_ENUM_CACHE[key] = proc.stdout or ""
+                    except (OSError, subprocess.TimeoutExpired):
+                        _INSTALLED_ENUM_CACHE[key] = None   # 枚举失败，记空避免重试
+                out = _INSTALLED_ENUM_CACHE[key]
+                if out is not None:
+                    pattern = match_re.format(pkg=re.escape(pkg))
+                    # IGNORECASE 与 is_installable 的 check 对齐：winget list 输出的包显示名
+                    # 大小写不定（ffmpeg 显示为 FFmpeg），大小写敏感会漏判「已装」。
+                    if re.search(pattern, out, re.MULTILINE | re.IGNORECASE):
+                        result = True
+                        break
+            else:
+                # rc 型（brew list pkg）：本地查询快，保持按 rc 判（rc=0 即已装）。
+                argv = [part.format(pkg=pkg) for part in argv_tpl]
+                try:
+                    proc = subprocess.run(
+                        argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                        text=True, errors="replace", timeout=timeout,
+                    )
+                except (OSError, subprocess.TimeoutExpired):
+                    continue                        # 这路探测失败 → 试下一路
+                if proc.returncode == 0:
                     result = True
                     break
-            elif proc.returncode == 0:
-                result = True
-                break
     _PKG_INSTALLED_CACHE[pkg] = result
     return result
 
