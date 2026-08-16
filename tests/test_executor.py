@@ -362,12 +362,16 @@ def test_pkg_installed_apt_match_output(monkeypatch):
     已装：输出含 `python3-requests/... [installed]` 行 → 命中 ^python3-requests/ → True。
     未装：输出仅 "Listing..." 无包行 → False。（Ubuntu 26.04 实测）
     """
+    from aish.executor import init_installed_cache, _clear_pkg_caches
     monkeypatch.setattr("aish.executor.detect_pkg_manager", lambda: _APT_PM)
     installed_out = "Listing...\npython3-requests/resolute,now 2.32.5+dfsg-1ubuntu1 all [installed,automatic]\n"
     monkeypatch.setattr("aish.executor.subprocess.run", lambda *a, **k: _cp(0, installed_out))
+    init_installed_cache()          # 枚举全集填缓存
     assert is_pkg_installed("python3-requests") is True
+    _clear_pkg_caches()
     not_installed_out = "Listing...\n"
     monkeypatch.setattr("aish.executor.subprocess.run", lambda *a, **k: _cp(0, not_installed_out))
+    init_installed_cache()          # 重新枚举
     assert is_pkg_installed("nosuchpkg-xyz") is False
 
 

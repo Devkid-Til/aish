@@ -122,6 +122,7 @@ def test_is_pkg_installed_winget_case_insensitive(monkeypatch):
         stdout = "FFmpeg  Gyan.FFmpeg  9.0  winget\n"
 
     monkeypatch.setattr(executor.subprocess, "run", lambda argv, **kw: FakeProc())
+    executor.init_installed_cache()      # 启动初始化：枚举全集填充缓存（纯读前必须）
     assert executor.is_pkg_installed("ffmpeg") is True
 
 

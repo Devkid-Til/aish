@@ -659,12 +659,9 @@ def is_pkg_installed(pkg: str, timeout: int = 30) -> bool:
             else:
                 argv_tpl, match_re = probe, None
             if match_re is not None:
-                # match 型（winget/apt）：读全集缓存，内存正则匹配。缓存由
-                # init_installed_cache()（启动初始化/安装更新）填充；此处只读，
-                # 缓存空时兜底补一次（覆盖「启动初始化还没跑完」的竞态）。
+                # match 型（winget/apt）：纯读全集缓存。缓存已由 init_installed_cache()
+                # 在启动时初始化、装包后更新，此处内存正则匹配，不再跑子进程。
                 key = tuple(argv_tpl)
-                if key not in _INSTALLED_ENUM_CACHE:
-                    init_installed_cache()
                 out = _INSTALLED_ENUM_CACHE.get(key)
                 if out is not None:
                     pattern = match_re.format(pkg=re.escape(pkg))
