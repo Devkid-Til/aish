@@ -16,12 +16,17 @@ from enum import Enum
 from typing import Optional, Tuple
 
 from .context import which_real
-from .platform_windows import (
+from .platform.posix.commands import (
+    DANGEROUS_PATTERNS as _POSIX_DANGEROUS_PATTERNS,
+    SAFE_COMMANDS as _POSIX_SAFE_COMMANDS,
+)
+from .platform.windows.commands import (
     DANGEROUS_PATTERNS as _WIN_DANGEROUS_PATTERNS,
     SAFE_COMMANDS as _WIN_SAFE_COMMANDS,
-    PKG_MANAGERS as _WIN_PKG_MANAGERS,
     missing_command_windows,
 )
+from .platform.posix.packages import PKG_MANAGERS as _POSIX_PKG_MANAGERS
+from .platform.windows.packages import PKG_MANAGERS as _WIN_PKG_MANAGERS
 
 
 def _ask(prompt: str) -> Optional[str]:
@@ -41,28 +46,13 @@ class Risk(Enum):
     DANGEROUS = "danger"   # 高危：rm -rf, dd, mkfs, 删库, fork bomb...
 
 
-# 高危命令特征（POSIX 部分；Windows 部分在 platform_windows.py）
-_DANGEROUS_PATTERNS = [
-    r"\brm\s+(-[a-zA-Z]*[rf][a-zA-Z]*\s+)?/",   # rm 根目录
-    r"\brm\s+-[a-zA-Z]*[rf]",                    # rm -rf / rm -f
-    r"\bmkfs\b",                                  # 格式化
-    r"\bdd\s+.*of=/dev/",                         # dd 写设备
-    r":\(\)\s*\{\s*:\|:\&\s*\}\s*;:",             # fork bomb
-    r"\b(shutdown|reboot|halt|poweroff)\b",       # 关机重启
-    r"\bDROP\s+TABLE\b",                          # 删表（不区分大小写另处理）
-    r"\bmkfs\.",                                  # 各种文件系统格式化
-    r">\s*/dev/sd[a-z]",                          # 写裸设备
-] + _WIN_DANGEROUS_PATTERNS
+# 高危命令特征（POSIX 部分在 platform/posix/commands.py，Windows 部分在 platform/windows/commands.py）
+_DANGEROUS_PATTERNS = _POSIX_DANGEROUS_PATTERNS + _WIN_DANGEROUS_PATTERNS
 
 # 只读安全命令白名单（首词匹配）。
 # 注意：绝不能包含「命令包装器」（env/xargs/nice/stdbuf/timeout/nohup/watch/sudo...）——
 # 它们的"首词"不代表真实命令，`env sh` 的首词是 env 但跑的是 sh。
-_SAFE_COMMANDS = {
-    "ls", "pwd", "cat", "echo", "df", "du", "ps", "top", "htop", "head",
-    "tail", "grep", "find", "which", "whoami", "date", "uname", "history",
-    "printenv", "wc", "file", "stat", "tree", "hostname", "uptime",
-    "git status", "git log", "git diff", "git branch", "git show",
-} | _WIN_SAFE_COMMANDS
+_SAFE_COMMANDS = _POSIX_SAFE_COMMANDS | _WIN_SAFE_COMMANDS
 
 # 命令包装器：首词是个"运行别的命令"的壳。对其分级必须剥掉壳、取真实命令重新判。
 # 否则 `env sh`、`xargs rm` 会因壳被判只读而漏过。sudo 同理：sudo vim 的真身是 vim。
@@ -539,68 +529,7 @@ def missing_command(returncode: int, output: str) -> Optional[str]:
 # 两者是不同事实源：check 看「仓库里有没有这个包」，installed 看「本机装没装过」。
 # 包名≠命令名（miniconda→conda）时 shutil.which 查不到命令，得靠 installed 才发现已装。
 # {pkg} 为包名占位符；installed 是一组候选命令（任一退出码 0 即视为已装）。
-_PKG_MANAGERS = [
-    {
-        "name": "brew",
-        "install": "brew install {pkg}",
-        "check": ["brew", "info", "{pkg}"],          # 远程 formula 可查，未装也能查
-        # 一条命令同时覆盖 formula 与 cask（brew list 自动两边查），无需分路。
-        # 已实测 rc 语义（见 is_pkg_installed 注释）+ 输出里直接给出真实命令链接。
-        "installed": [["brew", "list", "{pkg}"]],
-        # 输出里形如 `/usr/local/bin/conda -> .../Caskroom/miniconda/.../conda` 的链接，
-        # basename 即真实命令名（包名≠命令名的情形，如 miniconda→conda）。
-        "provided": [["brew", "list", "{pkg}"]],
-    },
-    {
-        "name": "apt",
-        "install": "sudo apt install {pkg}",
-        "check": ["apt", "show", "{pkg}"],           # apt-cache show 同义
-        # apt list --installed 的退出码不可靠（已装/未装都 rc=0，只是列出空结果）。
-        # 已装的可靠判据是输出里有该包的 `[installed]` 行（`python3-requests/... [installed]`）。
-        # 故这条用「输出正则」判定（match）而非退出码——已在 Ubuntu 26.04 实测。
-        "installed": [{
-            "argv": ["apt", "list", "--installed", "{pkg}"],
-            "match": "^{pkg}/",
-        }],
-        # 包名≠命令名时列出包文件，取 /bin|/sbin 下的 basename 即真实命令（python3-requests 无命令，
-        # net-tools→ifconfig 这类有）。与 brew 的 brew list 输出解析同义。
-        "provided": [["dpkg", "-L", "{pkg}"]],
-    },
-    {
-        "name": "dnf",
-        "install": "sudo dnf install {pkg}",
-        "check": ["dnf", "info", "{pkg}"],
-        "installed": [["rpm", "-q", "{pkg}"]],
-        "provided": [["rpm", "-ql", "{pkg}"]],
-    },
-    {
-        "name": "yum",
-        "install": "sudo yum install {pkg}",
-        "check": ["yum", "info", "{pkg}"],
-        "installed": [["rpm", "-q", "{pkg}"]],
-        "provided": [["rpm", "-ql", "{pkg}"]],
-    },
-    {
-        "name": "pacman",
-        "install": "sudo pacman -S {pkg}",
-        "check": ["pacman", "-Si", "{pkg}"],         # 查同步仓库信息，只读
-        "installed": [["pacman", "-Q", "{pkg}"]],     # 查本地已装数据库
-        "provided": [["pacman", "-Ql", "{pkg}"]],
-    },
-    {
-        "name": "zypper",
-        "install": "sudo zypper install {pkg}",
-        "check": ["zypper", "info", "{pkg}"],
-        "installed": [["rpm", "-q", "{pkg}"]],
-        "provided": [["rpm", "-ql", "{pkg}"]],
-    },
-    {
-        "name": "apk",
-        "install": "sudo apk add {pkg}",
-        "check": ["apk", "info", "--description", "{pkg}"],
-        "installed": [["apk", "info", "-e", "{pkg}"]],  # -e 仅判包是否已装
-    },
-] + _WIN_PKG_MANAGERS
+_PKG_MANAGERS = _POSIX_PKG_MANAGERS + _WIN_PKG_MANAGERS
 
 
 def detect_pkg_manager() -> Optional[dict]:

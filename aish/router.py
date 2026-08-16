@@ -17,7 +17,11 @@ import shutil
 from enum import Enum
 
 from .context import which_real
-from .platform_windows import (
+from .platform.posix.commands import (
+    COMMAND_PREFIXES as _POSIX_COMMAND_PREFIXES,
+    SHELL_BUILTINS as _POSIX_SHELL_BUILTINS,
+)
+from .platform.windows.commands import (
     COMMAND_PREFIXES as _WIN_COMMAND_PREFIXES,
     SHELL_BUILTINS as _WIN_SHELL_BUILTINS,
 )
@@ -36,13 +40,7 @@ class Route(Enum):
 # 注意：不含裸 "/"——绝对路径由 classify 里专门的 first_token.startswith("/") 分支
 # 直通（存在与否都算），无需进此前缀表；元命令 /config /status 已在 meta 层按有限
 # 白名单拦下。保留 "./"（相对路径）与 "~"。
-_COMMAND_PREFIXES = (
-    "cd ", "ls", "pwd", "echo ", "cat ", "grep ", "find ", "rm ", "cp ",
-    "mv ", "mkdir ", "touch ", "chmod ", "chown ", "sudo ", "git ", "npm ",
-    "pip ", "python", "curl ", "wget ", "tar ", "zip ", "unzip ", "ps ",
-    "kill ", "top", "df ", "du ", "head ", "tail ", "awk ", "sed ", "export ",
-    "source ", ".", "./", "~", "|", ">", "<", "$(",
-) + _WIN_COMMAND_PREFIXES
+_COMMAND_PREFIXES = _POSIX_COMMAND_PREFIXES + _WIN_COMMAND_PREFIXES
 
 # 纯赋值 / 变量引用，是命令
 _ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
@@ -50,15 +48,7 @@ _ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 # shell 内建命令：没有独立可执行文件，shutil.which 查不到，
 # 若不单独列出，单字输入（如 "history"、"alias"）会被误判成自然语言。
 # 覆盖 POSIX + zsh 常用内建。
-_SHELL_BUILTINS = {
-    "cd", "pwd", "echo", "history", "alias", "unalias", "jobs", "fg", "bg",
-    "set", "unset", "export", "readonly", "local", "typeset", "declare",
-    "source", ".", "eval", "exec", "exit", "return", "break", "continue",
-    "shift", "test", "[", "[[", "type", "which", "whence", "hash", "umask",
-    "ulimit", "wait", "trap", "kill", "let", "read", "printf", "getopts",
-    "pushd", "popd", "dirs", "disown", "suspend", "builtin", "command",
-    "times", "true", "false", ":", "fc", "bindkey", "zle", "setopt", "unsetopt",
-} | _WIN_SHELL_BUILTINS
+_SHELL_BUILTINS = _POSIX_SHELL_BUILTINS | _WIN_SHELL_BUILTINS
 
 # 命令名形状：小写字母/数字开头，可含 . _ + -（如 ffmpeg、python3、docker-compose）
 _CMD_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9._+-]*$")
