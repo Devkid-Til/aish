@@ -318,6 +318,7 @@ class WindowsShellBackend:
             return self.run_fallback(command, echo=echo)
 
         deadline = time.time() + 3600
+        interrupted = False
         try:
             while True:
                 chunk = self._read(0.1)
@@ -370,6 +371,7 @@ class WindowsShellBackend:
                 if self._parser.frame_done:
                     break
         except KeyboardInterrupt:
+            interrupted = True
             self.interrupt()
         finally:
             if overlay is not None:
@@ -381,7 +383,7 @@ class WindowsShellBackend:
                 except OSError:
                     pass
 
-        code = self._parser.exit_code if self._parser.exit_code is not None else 0
+        code = 130 if interrupted else (self._parser.exit_code if self._parser.exit_code is not None else 0)
         from ...prompt import _normalize_newlines, _strip_ansi
         out = _normalize_newlines(_strip_ansi("".join(captured))) if capture else ""
         if tail_capture and len(out) > _TAIL_CAPTURE_CHARS:
@@ -421,12 +423,20 @@ class WindowsShellBackend:
         return proc.returncode, out
 
     def interrupt(self) -> None:
-        """向常驻 pwsh 发 Ctrl+C（\x03）。ConPTY 下对运行中的原生命令未必有效，best-effort。"""
+        """向常驻 pwsh 发 Ctrl+C：winpty 的 sendintr（真 console interrupt）。
+
+        之前写裸 \\x03 只是把一个字符写进输入流，ConPTY 下对正在运行的原生命令
+        （winget 等）往往不生效——sendintr 走 winpty 的 interrupt 通道才真正打断。
+        """
         if self._proc is None:
             return
         try:
-            self._proc.write("\x03")
-        except OSError:
+            sendintr = getattr(self._proc, "sendintr", None)
+            if sendintr is not None:
+                sendintr()
+            else:
+                self._proc.write("\x03")     # 老版本 pywinpty 无 sendintr 时兜底
+        except (OSError, AttributeError):
             pass
 
     def close(self) -> None:

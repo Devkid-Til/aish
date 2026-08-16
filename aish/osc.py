@@ -55,6 +55,8 @@ class OscParser:
         self._osc_buf = ""            # 已收集的 OSC 内容（不含起始 ESC]）
         self._osc_esc_pending = False # OSC 收集中段尾遇到孤立 ESC（可能是 ST 前半）
         self._esc_pending = False     # GROUND 态刚收到一个 ESC，等下一字节判断是不是 OSC/转义
+        self._in_csi = False          # 是否正在收集一条 CSI 序列（ESC[ 之后）
+        self._csi_buf = ""            # 已收集的 CSI 内容（不含起始 ESC[）
         # 第二层：帧语义态
         self.state = IDLE
         self.exit_code: Optional[int] = None   # 最近一帧 D;<code> 的退出码
@@ -118,14 +120,32 @@ class OscParser:
                     self._osc_buf += ch
                 i += 1
                 continue
+            # CSI 收集态：ESC[ 之后，直到 final byte（\x40-\x7e）收尾
+            if self._in_csi:
+                self._csi_buf += ch
+                if "\x40" <= ch <= "\x7e" or len(self._csi_buf) >= 64:
+                    # 完整 CSI：DSR 响应（R 结尾）是终端→host 协议、非命令输出，吞掉
+                    # （否则会漏成 ^[[28;1R 这种乱码）；其余 CSI（颜色/光标等）原样回显。
+                    # 过长（>64）判定为伪 CSI（命令里打印了字面 ESC[），回显兜底。
+                    if ch != "R":
+                        self._emit_visible(_ESC + "[" + self._csi_buf,
+                                           echo_parts, events)
+                    self._in_csi = False
+                    self._csi_buf = ""
+                i += 1
+                continue
             # GROUND 态
             if self._esc_pending:
-                # 上一段尾是个孤立 ESC：现在看这段首字节是不是 ]
+                # 上一段尾是个孤立 ESC：现在看这段首字节是不是 ]（OSC）或 [（CSI）
                 if ch == "]":
                     self._in_osc = True
                     self._osc_buf = ""
+                elif ch == "[":
+                    # ESC[ → CSI：进入收集态（DSR 响应 R 结尾要吞掉）
+                    self._in_csi = True
+                    self._csi_buf = ""
                 else:
-                    # 不是 OSC：那 ESC 是别的转义序列开头（CSI 等），原样当可见输出
+                    # 不是 OSC/CSI：ESC 是别的转义序列开头（字符集等），原样当可见输出
                     self._emit_visible(_ESC, echo_parts, events)
                     # 当前 ch 仍需按 GROUND 重新处理
                     self._esc_pending = False
@@ -140,7 +160,13 @@ class OscParser:
                         self._osc_buf = ""
                         i += 2
                         continue
-                    # 其它转义（CSI/字符集等）：ESC 与后续都当可见输出
+                    if data[i + 1] == "[":
+                        # ESC[ → CSI：进入收集态（DSR 响应 R 结尾要吞掉）
+                        self._in_csi = True
+                        self._csi_buf = ""
+                        i += 2
+                        continue
+                    # 其它转义（字符集等）：ESC 与后续都当可见输出
                     self._emit_visible(ch, echo_parts, events)
                     i += 1
                     continue

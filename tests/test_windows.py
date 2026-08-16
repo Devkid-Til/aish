@@ -322,3 +322,43 @@ def test_windows_pager_builds_fullscreen_app(monkeypatch):
     assert captured.get("ran") is True
     assert captured["kw"].get("full_screen") is True
     assert captured["kw"].get("layout") is not None
+
+
+# ---- Windows 后端：Ctrl+C 中断 ----
+
+def test_windows_backend_interrupt_uses_sendintr():
+    """interrupt 用 pywinpty 的 sendintr（真 Ctrl+C），非写裸 \\x03。"""
+    from aish.platform.windows import shell as w
+
+    class FakeProc:
+        def __init__(self):
+            self.calls = []
+
+        def sendintr(self):
+            self.calls.append("sendintr")
+
+        def write(self, data):
+            self.calls.append(("write", data))
+
+    b = w.WindowsShellBackend()
+    b._proc = FakeProc()
+    b.interrupt()
+    assert "sendintr" in b._proc.calls
+    assert ("write", "\x03") not in b._proc.calls
+
+
+def test_windows_backend_interrupt_falls_back_to_write():
+    """老版本 pywinpty 无 sendintr 时兜底写 \\x03。"""
+    from aish.platform.windows import shell as w
+
+    class FakeProc:
+        def __init__(self):
+            self.written = []
+
+        def write(self, data):
+            self.written.append(data)
+
+    b = w.WindowsShellBackend()
+    b._proc = FakeProc()          # 无 sendintr 属性
+    b.interrupt()
+    assert b._proc.written == ["\x03"]

@@ -186,6 +186,30 @@ def test_color_ansi_in_output_preserved_in_echo():
     assert "\x1b[33m" in captured                # 也进捕获（剥 ANSI 是上层 strip_ansi 的事）
 
 
+def test_dsr_cursor_position_report_swallowed():
+    """DSR 光标位置报告（ESC[28;1R）是终端→host 协议、非命令输出，吞掉不显 ^[。"""
+    p = OscParser()
+    echo, captured, _ = _run_full(p, f"{C}\x1b[28;1Rhello{D0}")
+    assert "\x1b[28;1R" not in echo              # DSR 响应被吞
+    assert "hello" in echo and "hello" in captured
+
+
+def test_csi_other_than_dsr_still_echoed():
+    """颜色/光标 CSI（非 R 结尾）照常回显——不误伤正常控制序列。"""
+    p = OscParser()
+    echo, _, _ = _run_full(p, f"{C}\x1b[33myellow\x1b[0m\x1b[?25l{D0}")
+    assert "\x1b[33m" in echo and "\x1b[0m" in echo and "\x1b[?25l" in echo
+
+
+def test_dsr_split_across_feeds_swallowed():
+    """DSR 响应跨 read 边界拆分也能被完整吞掉。"""
+    p = OscParser()
+    echo1, _ = p.feed(f"{C}\x1b[2")
+    echo2, _ = p.feed("8;1Rdone")
+    assert "\x1b[28;1R" not in echo1 and "\x1b[28;1R" not in echo2
+    assert "done" in echo2
+
+
 # ---- _parse_whence：词身份解析（zsh whence -w / bash type）----
 
 from aish.osc import _parse_whence
