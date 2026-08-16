@@ -1,24 +1,24 @@
-"""Windows App Execution Alias 检测：区分「真命令」与「Store 桩」。
+"""Windows App Execution Alias 检测：区分「真命令」与「Store 重定向器」。
 
 App Execution Alias（winget.EXE、python3.exe 等）都是 0 字节的 reparse point，
-os.path.getsize 分不清「目标 app 已装（真命令）」和「目标 app 未装（运行跳 Store 的桩）」。
-本模块读 reparse point 拿到目标 PackageFamilyName，再用 Get-AppxPackage 查该包是否已装
-——装了就放行，没装就判伪命令。这是机制级判断，覆盖所有 alias，不需要白名单。
+os.path.getsize 分不清。但 reparse 数据里带着目标：真命令指向真实 exe（winget → winget.exe），
+Store 重定向器指向 Redirector（python3 → AppInstallerPythonRedirector.exe，运行跳 Store）。
+
+本质信号：读 reparse point 拿到目标，判断是否「Redirector」。机制级、覆盖所有 alias，
+无需按命令名加白名单。
 """
 
 from __future__ import annotations
 
-import subprocess
-
-# 读 reparse point 拿 PFN（ctypes DeviceIoControl），按路径缓存（alias 数量很少）。
-_pfn_cache: dict = {}
+# 读 reparse point 拿目标文本（UTF-16），按路径缓存（alias 数量很少）。
+_text_cache: dict = {}
 
 
-def _app_exec_alias_pfn(path: str) -> str:
-    """读 0 字节 App Execution Alias 的 reparse point，取目标 PackageFamilyName。
+def _app_exec_alias_text(path: str) -> str:
+    """读 0 字节 App Execution Alias 的 reparse point，返回目标文本（PFN+entry+exe）。
 
-    reparse 数据结构：REPARSE_DATA_BUFFER 头(8B) + AppExecLinkReparseBuffer
-    （ULONG Version=3 + WCHAR PackageId[] UTF-16LE 空结尾 + EntryPoint…）。
+    reparse 结构：REPARSE_DATA_BUFFER 头(8B) + AppExecLinkReparseBuffer
+    （ULONG Version=3 + 若干 UTF-16LE 空结尾字符串：PFN、entry point、可执行路径）。
     """
     import ctypes
     from ctypes import wintypes
@@ -61,36 +61,23 @@ def _app_exec_alias_pfn(path: str) -> str:
         appexec = data[8:8 + reparse_len]
         if len(appexec) < 4:
             return ""
-        # 跳过 Version(4B)，读 UTF-16LE 空结尾的 PFN
-        pfn_utf16 = appexec[4:]
-        pfn = ""
-        for i in range(0, len(pfn_utf16) - 1, 2):
-            lo, hi = pfn_utf16[i], pfn_utf16[i + 1]
-            if lo == 0 and hi == 0:
-                break
-            pfn += chr(lo | (hi << 8))
-        return pfn
+        # 跳过 Version(4B)，剩余是 UTF-16LE 的 PFN/entry/路径字符串
+        return appexec[4:].decode("utf-16-le", "replace")
     finally:
         kernel32.CloseHandle(handle)
 
 
 def is_valid_zero_byte_executable(path: str) -> bool:
-    """判断一个 0 字节文件是否是真命令（App Execution Alias 且目标 app 已装）。
+    """判断一个 0 字节文件是否是真命令（App Execution Alias 且目标不是 Store 重定向器）。
 
     POSIX 无 App Execution Alias，0 字节文件必然不是命令（facade 直接返回 False）。
     """
-    pfn = _pfn_cache.get(path)
-    if pfn is None:
-        pfn = _app_exec_alias_pfn(path)
-        _pfn_cache[path] = pfn
-    if not pfn:
+    text = _text_cache.get(path)
+    if text is None:
+        text = _app_exec_alias_text(path)
+        _text_cache[path] = text
+    if not text:
         return False
-    try:
-        proc = subprocess.run(
-            ["powershell", "-NoProfile", "-Command",
-             f"$p = Get-AppxPackage -PackageFamilyName '{pfn}'; if ($p) {{ 'installed' }}"],
-            capture_output=True, text=True, errors="replace", timeout=10,
-        )
-        return "installed" in (proc.stdout or "")
-    except (OSError, subprocess.TimeoutExpired):
-        return False
+    # Store 重定向器（App Installer 的 PythonRedirector 等）目标名带 Redirector，
+    # 运行跳 Store 而非真命令；真命令（winget → winget.exe）不带。
+    return "redirector" not in text.lower()
