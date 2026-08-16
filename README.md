@@ -76,7 +76,7 @@ aish 把这两件事合进**一个终端**：
 | Ubuntu / Debian | bash, zsh | apt | ✅ 实测（Ubuntu 26.04 / bash 5.3） |
 | CentOS / RHEL / Rocky / Alma | bash, zsh | dnf / yum | ✅ 实测（Rocky 9 / bash 5.1） |
 | Arch / openSUSE / Alpine | bash, zsh | pacman / zypper / apk | ✅ 支持（同一代码路径） |
-| Windows 10/11 | PowerShell 7+（pwsh） | winget / scoop / choco | ⚠️ 新（ConPTY，需真机验证） |
+| Windows 10/11 | PowerShell 7+（pwsh） | winget / scoop / choco | ✅ 实测（ConPTY + PowerShell 7.4） |
 
 要求 **Python ≥ 3.9**；Windows 额外要求 **PowerShell 7+** 与 **Windows 10 1809+**（ConPTY）。
 CI 在 ubuntu / macOS / windows × Python 3.9 / 3.11 / 3.13 上跑全量测试。
@@ -173,21 +173,35 @@ REPL 或单条 `aish /xxx` 均可用：
 
 ## 架构
 
-按职责单文件划分，单向依赖无环：
+三层结构——**通用逻辑走基础设施层，平台特性走平台层**：
+
+### 基础设施层（平台无关，零 `sys.platform` 判断）
 
 | 文件 | 职责 |
 |------|------|
 | `cli.py` | 瘦入口：REPL + 单条 + 子命令 + re-export |
 | `agent.py` | 核心处理 + agentic loop（handle_input 及执行辅助） |
 | `router.py` | 路由：三层递进判断命令 / 自然语言 / 未安装 / 未定义（零 LLM） |
-| `shell_backend.py` | 常驻真 shell（pty + OSC 133 分帧）：认识你、执行、resolve |
 | `llm.py` | LLM 调用：interpret / 翻译 / 诊断（curl 作 HTTP 客户端，多 provider） |
-| `executor.py` | 执行：风险分级 + 确认 + 包管理器 / 未安装检测 |
+| `executor.py` | 执行：风险分级 + 确认 + 包管理器查询流程（数据来自平台层） |
 | `memory.py` | 记忆：闭环存储 + 滚动阈值 + 大输出 offload |
 | `meta.py` | 元命令体系：/config /status /clear /help 分发 |
 | `discovery.py` | 三路探测可用 LLM 后端 |
 | `config.py` | 多配置持久化（0600） |
-| `context.py` | 上下文注入：OS / shell / cwd / git / 已装工具 |
+| `context.py` | 上下文注入：cwd / git / 已装工具（OS/shell 来自平台层） |
+| `osc.py` | OSC 133/7 分帧纯逻辑 + whence 解析（两平台共用） |
+
+### 平台层（`platform/`，按 `sys.platform` 分派）
+
+| 模块 | 职责 |
+|------|------|
+| `platform/base.py` | 接口契约：ShellBackend / PackageManagers / CommandClassifier / PlatformContext |
+| `platform/__init__.py` | 工厂：按平台选实现 + 暴露 facade |
+| `platform/posix/` | macOS / Linux / 国产 Linux OS：`shell.py`（pty 后端）、`commands.py`（命令集）、`packages.py`（brew/apt/dnf/…）、`context.py` |
+| `platform/windows/` | Windows：`shell.py`（ConPTY 后端）、`commands.py`（PowerShell 命令集）、`packages.py`（winget/scoop/choco）、`context.py`、`console.py`（VT） |
+
+新增平台 = 在 `platform/<name>/` 实现 `base.py` 接口 + 注册。国产 Linux OS（UOS/麒麟）
+是 POSIX，只需在 `posix/packages.py` 加一条包管理器数据。
 
 关键技术：常驻 shell 用 **OSC 133** 分帧精确拿到每条命令的退出码与干净输出、
 **OSC 7** 读回当前目录；全屏程序（vim/top/ssh）经 **pyte** 内存屏差量渲染；
