@@ -71,18 +71,13 @@ def test_output_long_collapses_to_summary(monkeypatch, capsys):
 
 
 def test_output_expand_via_slash_o(monkeypatch, capsys):
-    """完整版进暂存，/o（show_last_output）进分页器回看全文。"""
+    """/o（show_last_output）委托平台层 show_paged 回看全文。"""
     _tty(monkeypatch, True)
     big = "\n".join(f"row{i}" for i in range(50))
     R.record_last("mycmd", big)
     shown = []
-    class _FakePager:
-        def __enter__(self): return self
-        def __exit__(self, *a): return False
-    class _FakeConsole:
-        def pager(self, styles=True): return _FakePager()
-        def print(self, t): shown.append(t)
-    monkeypatch.setattr(R, "_get_console", lambda: _FakeConsole())
+    import aish.platform as P
+    monkeypatch.setattr(P, "show_paged", lambda text: shown.append(text))
     R.show_last_output()
     assert shown and "row49" in shown[0] and "mycmd" in shown[0]
 
@@ -102,3 +97,38 @@ def test_output_non_tty_passthrough(monkeypatch, capsys):
     R.render_output(big, command="c", code=0)
     out = capsys.readouterr().out
     assert "row49" in out and "/o 查看" not in out
+
+
+# ---- 平台层分页器（POSIX 实现，/o 委托给它）----
+
+def test_posix_pager_uses_rich(monkeypatch):
+    """POSIX show_paged 走 rich Console.pager（q 退出回原位）。"""
+    from aish.platform.posix import pager as pp
+    shown = []
+
+    class _FakePager:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    class _FakeConsole:
+        def pager(self, styles=True):
+            return _FakePager()
+
+        def print(self, t):
+            shown.append(t)
+
+    monkeypatch.setattr(pp, "_get_console", lambda: _FakeConsole())
+    pp.show_paged("hello world")
+    assert shown == ["hello world"]
+
+
+def test_posix_pager_falls_back(monkeypatch, capsys):
+    """分页器不可用（rich 抛异常）时兜底原样打印，不吞内容。"""
+    from aish.platform.posix import pager as pp
+    monkeypatch.setattr(pp, "_get_console",
+                        lambda: (_ for _ in ()).throw(RuntimeError("boom")))
+    pp.show_paged("plain")
+    assert "plain" in capsys.readouterr().out

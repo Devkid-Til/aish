@@ -20,12 +20,14 @@ if is_windows():
         run_persistent, backend_cwd, prewarm, resolve_in_shell, rehash_shell,
     )
     from .windows.context import os_desc, shell_desc
+    from .windows.pager import show_paged
 else:
     from .posix.shell import PosixShellBackend as ShellBackend
     from .posix.shell import (
         run_persistent, backend_cwd, prewarm, resolve_in_shell, rehash_shell,
     )
     from .posix.context import os_desc, shell_desc
+    from .posix.pager import show_paged
 
 
 def get_backend():
@@ -36,5 +38,5 @@ def get_backend():
 __all__ = [
     "ShellBackend", "run_persistent", "backend_cwd", "prewarm",
     "resolve_in_shell", "rehash_shell", "os_desc", "shell_desc",
-    "get_backend", "is_windows",
+    "get_backend", "is_windows", "show_paged",
 ]
