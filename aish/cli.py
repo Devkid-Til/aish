@@ -23,7 +23,7 @@ from .config import BackendConfig, load_saved
 from .llm import translate_to_command, LLMError
 from .memory import Memory
 from .router import classify, Route
-from .ui import C
+from .ui import C, enable_vt_processing
 
 # ---- 再导出：保持 aish.cli.X 旧路径可用（外部/脚本/测试可能按旧路径引用）----
 from .agent import (  # noqa: F401
@@ -161,6 +161,7 @@ def _cmd_translate(text: str) -> None:
 
 
 def main() -> None:
+    enable_vt_processing()   # Windows 旧控制台开 VT：否则彩色输出显示成原始 ANSI 码（POSIX no-op）
     args = sys.argv[1:]
 
     # ---- 子命令：不触发后端选择交互，先分流 ----
