@@ -244,11 +244,11 @@ def _offer_install(cmd_name: str, rerun: str, *,
         print(f"{C.RED}安装失败（退出码 {code}），未重跑原命令。{C.RESET}")
         return f"命令 `{cmd_name}` 未安装；尝试 `{install_cmd}` 安装但失败（退出码 {code}）。"
 
-    # 装完：清包查询缓存 + 重新枚举已装包全集（更新本地缓存，含新装的包）+ 常驻 shell
+    # 装完：清包查询缓存 + 重新枚举已装包全集（更新磁盘缓存，含新装的包）+ 常驻 shell
     # rehash（新命令本会话即可用），再看「原始词」现在能不能跑。
-    from .executor import _clear_pkg_caches, init_installed_cache
+    from .executor import _clear_pkg_caches, refresh_installed_cache
     _clear_pkg_caches()
-    init_installed_cache()
+    refresh_installed_cache()
     rehash_shell()
     kind = resolve_in_shell(cmd_name)
     if kind != "none":

@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shlex
@@ -600,11 +601,44 @@ def _clear_pkg_caches() -> None:
     _INSTALLED_ENUM_CACHE.clear()
 
 
-def init_installed_cache() -> None:
-    """枚举一次「已装包全集」填充缓存——**唯一**跑 winget list 全集的地方。
+def _installed_cache_file():
+    """已装包全集缓存的磁盘路径（~/.config/aish/installed_packages.json）。"""
+    from .config import CONFIG_DIR
+    return CONFIG_DIR / "installed_packages.json"
 
-    启动时后台调用一次初始化；装完包后重新调用刷新。is_pkg_installed 只读本缓存、
-    不再自己跑子进程（仅缓存为空时兜底调一次本函数，覆盖「启动初始化还没跑完」的竞态）。
+
+def _load_installed_cache_file():
+    """读磁盘缓存 → {tuple(argv): output}；缺失/损坏 → None（回退真枚举）。"""
+    try:
+        data = json.loads(_installed_cache_file().read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    result = {}
+    for k, v in data.items():
+        try:
+            key = tuple(json.loads(k))
+        except (TypeError, ValueError, json.JSONDecodeError):
+            continue
+        result[key] = v if v is None else str(v)
+    return result if result else None
+
+
+def _save_installed_cache_file() -> None:
+    """把内存里的枚举缓存落盘（best-effort，失败静默——缓存只是提速，非正确性）。"""
+    try:
+        f = _installed_cache_file()
+        f.parent.mkdir(parents=True, exist_ok=True)
+        data = {json.dumps(list(k)): v for k, v in _INSTALLED_ENUM_CACHE.items()}
+        f.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _enumerate_installed() -> None:
+    """枚举一次「已装包全集」填内存缓存——**唯一**跑 winget list 全集的地方。
+
     rc 型探测（brew list pkg）本地查询本就快，不预枚举，保持逐词 rc 判定。
     """
     pm = detect_pkg_manager()
@@ -627,6 +661,29 @@ def init_installed_cache() -> None:
             _INSTALLED_ENUM_CACHE[key] = proc.stdout or ""
         except (OSError, subprocess.TimeoutExpired):
             _INSTALLED_ENUM_CACHE[key] = None   # 枚举失败，记空避免重复重试
+
+
+def init_installed_cache() -> None:
+    """启动时初始化「已装包全集」缓存。
+
+    首次启动：枚举 winget list 全集 + 落盘；之后启动：直接读磁盘缓存（0 枚举）。
+    is_pkg_installed 只读内存缓存，不再跑子进程。
+    """
+    if _INSTALLED_ENUM_CACHE:
+        return                          # 已初始化（本进程内）
+    loaded = _load_installed_cache_file()
+    if loaded is not None:
+        _INSTALLED_ENUM_CACHE.update(loaded)
+        return
+    _enumerate_installed()
+    _save_installed_cache_file()
+
+
+def refresh_installed_cache() -> None:
+    """装完新包后：重新枚举 + 更新磁盘缓存（含新装的包）。"""
+    _INSTALLED_ENUM_CACHE.clear()
+    _enumerate_installed()
+    _save_installed_cache_file()
 
 
 def is_pkg_installed(pkg: str, timeout: int = 30) -> bool:

@@ -87,8 +87,8 @@ def repl(cfg: BackendConfig) -> None:
     import threading
     from .platform import prewarm
     threading.Thread(target=prewarm, daemon=True).start()
-    # 同步初始化「已装包全集」缓存（winget list 全集约 2.7s）：初始化完成再进交互，
-    # 之后 is_pkg_installed 纯读缓存、不含兜底枚举（macOS 上 brew 是 rc 型、此处瞬时）。
+    # 初始化「已装包全集」缓存：首次启动枚举 winget list 并落盘（约 2.7s），之后启动
+    # 直接读磁盘缓存（瞬时）；is_pkg_installed 纯读内存缓存。macOS 上 brew 是 rc 型、此处瞬时。
     from .executor import init_installed_cache
     init_installed_cache()
     memory = _build_memory()   # REPL 常驻进程 → 内存态热窗口 + 本地冷层归档
