@@ -25,6 +25,16 @@ def test_strip_ansi_handles_git_empty_param_and_private():
     assert "\x1b" not in P._strip_ansi("\x1b[?1h\x1b=\r\x1b[33mx\x1b[m")
 
 
+# ---- _normalize_newlines ----
+
+def test_normalize_newlines_crlf_and_bare_cr():
+    """CRLF → LF（不产生双换行）；裸 \r（进度条原地重绘）→ \n。"""
+    assert P._normalize_newlines("a\r\nb") == "a\nb"
+    assert P._normalize_newlines("1%\r2%\r3%") == "1%\n2%\n3%"
+    assert P._normalize_newlines("\r  - \r  \\ \r") == "\n  - \n  \\ \n"
+    assert P._normalize_newlines("a\nb") == "a\nb"      # 纯 \n 不变
+
+
 # ---- build_prompt ----
 
 def test_build_prompt_contains_dir_and_symbol(monkeypatch):

@@ -72,6 +72,15 @@ def _strip_ansi(text: str) -> str:
     return _ANSI_RE.sub("", text)
 
 
+def _normalize_newlines(text: str) -> str:
+    """把 CRLF 与裸 \r 统一成 \n。
+
+    进度条类输出（winget/curl/wget/pip/npm）用 \r 原地重绘、不换行；捕获后回放
+    会乱成一行 ^M 交叠。规范成 \n 后每个重绘帧各占一行，/o 与记忆里都读得清。
+    """
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
 def _restore_tty() -> None:
     """Ctrl+C 中断后恢复终端到正常模式。
 

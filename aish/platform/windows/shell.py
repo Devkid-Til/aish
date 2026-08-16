@@ -382,8 +382,8 @@ class WindowsShellBackend:
                     pass
 
         code = self._parser.exit_code if self._parser.exit_code is not None else 0
-        from ...prompt import _strip_ansi
-        out = _strip_ansi("".join(captured)) if capture else ""
+        from ...prompt import _normalize_newlines, _strip_ansi
+        out = _normalize_newlines(_strip_ansi("".join(captured))) if capture else ""
         if tail_capture and len(out) > _TAIL_CAPTURE_CHARS:
             out = out[-_TAIL_CAPTURE_CHARS:]
         return code, out
