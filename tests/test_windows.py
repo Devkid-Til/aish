@@ -89,6 +89,28 @@ def test_is_installable_winget_no_match(monkeypatch):
     assert executor.is_installable("DefinitelyNotARealPkg") is False
 
 
+def test_is_installable_skips_list_when_not_in_repo(monkeypatch):
+    """仓库里没有（search 无结果）→ 直接 False，不跑昂贵的 is_pkg_installed(list)。"""
+    from aish import executor
+
+    monkeypatch.setattr(executor.shutil, "which", lambda n: "winget" if n == "winget" else None)
+    called = []
+
+    def fake_installed(pkg, timeout=30):
+        called.append(pkg)
+        return False
+
+    monkeypatch.setattr(executor, "is_pkg_installed", fake_installed)
+
+    class FakeProc:
+        returncode = 0
+        stdout = "No package found matching input criteria.\n"
+
+    monkeypatch.setattr(executor.subprocess, "run", lambda argv, **kw: FakeProc())
+    assert executor.is_installable("DefinitelyNotARealPkg") is False
+    assert called == []        # 没跑 list：先 search 命中不了就提前返回
+
+
 def test_is_pkg_installed_winget_case_insensitive(monkeypatch):
     """winget list 输出包显示名大小写不定（ffmpeg→FFmpeg），installed 匹配须大小写不敏感。"""
     from aish import executor

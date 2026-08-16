@@ -653,24 +653,25 @@ def is_installable(pkg: str, timeout: int = 30) -> bool:
     返回 True 表示「这是一个真实存在、可安装的包」；查询失败/超时/无包管理器
     一律返回 False（宁可漏判、不误判，交给后续逻辑处理）。
 
-    两道前置本地闸（任一命中即「已装」→ False，不用装），都先于远程探测：
+    顺序（性能关键）：先远程探测「仓库里有没有」（winget search，较快）——不存在
+    直接 False，避免对压根不存在的词（敲错/单字母）跑昂贵的 winget list（真机：
+    list a 60s 超时、search 只要 4s）。只有仓库里真有，才落两道本地闸判「已装」：
       闸1 命令已在本地 PATH（shutil.which 命中）→ 已装。盖「命令名=包名」的常规情形。
       闸2 包已在本地包管理器清单（is_pkg_installed）→ 已装。盖「包名≠命令名」
-          （miniconda→conda，which 查不到命令但包装过）——只读 brew list，不枚举文件。
-    本地状态是最权威、覆盖所有时序的事实源；只有两道闸都没命中，才落到远程
-    「仓库里有没有这个包」探测（brew info 退出码 0 即可装）。
+          （miniconda→conda，which 查不到命令但包装过）。
     """
     if pkg in _INSTALLABLE_CACHE:
         return _INSTALLABLE_CACHE[pkg]
 
     def _compute() -> bool:
+        # 闸1：命令已在本机 PATH（排除 Store 0 字节伪命令）→ 已装，无需安装
         if which_real(pkg):
-            return False                # 闸1：命令已在本机 PATH（排除 Store 0 字节伪命令）→ 已装，无需安装
-        if is_pkg_installed(pkg, timeout=timeout):
-            return False                # 闸2：包已装（包名≠命令名）→ 已装，无需安装
+            return False
         pm = detect_pkg_manager()
         if not pm:
             return False
+        # 远程探测「仓库里有没有」（winget search，较快）。不存在 → 不可装，直接返回，
+        # 省去后面昂贵的 winget list。
         # check 同 installed 支持两种形态：纯命令列表（rc 判定）+ dict(argv+match，输出正则判定）。
         # winget 的 search 无结果也 rc=0，必须靠 match 输出正则判「确实有结果」。
         check = pm["check"]
@@ -694,8 +695,15 @@ def is_installable(pkg: str, timeout: int = 30) -> bool:
             return False
         if match_re is not None:
             pattern = match_re.format(pkg=re.escape(pkg))
-            return bool(re.search(pattern, proc.stdout or "", re.IGNORECASE))
-        return proc.returncode == 0
+            in_repo = bool(re.search(pattern, proc.stdout or "", re.IGNORECASE))
+        else:
+            in_repo = proc.returncode == 0
+        if not in_repo:
+            return False                # 仓库里没有 → 不可装（已省去昂贵的 list）
+        # 闸2：仓库里真有这个包，但可能「已装且包名≠命令名」（miniconda→conda）→ 已装，无需安装
+        if is_pkg_installed(pkg, timeout=timeout):
+            return False
+        return True
 
     result = _compute()
     _INSTALLABLE_CACHE[pkg] = result
