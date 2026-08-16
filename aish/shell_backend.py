@@ -275,13 +275,24 @@ class OscParser:
             events.append(("frame_done", True))
 
     def _handle_osc7(self, body: str, events: List[Tuple[str, object]]) -> None:
-        """解析 7;file://host/path，只取 path（剥掉 file://host）。"""
-        # body 形如 file://hostname/path/to/dir
+        """解析 7;file://host/path，只取 path（剥掉 file://host）。
+
+        兼容两种形态：
+          POSIX   file://hostname/usr/local    → /usr/local（第一个 / 之后是 path）
+          Windows file://hostnameC:\\Users\\x  → C:\\Users\\x（反斜杠，无 /，找盘符 [字母]:）
+        """
         if body.startswith("file://"):
             rest = body[len("file://"):]
-            # 第一个 / 之后是 path（host 可空）
             slash = rest.find("/")
-            path = rest[slash:] if slash >= 0 else ""
+            if slash >= 0:
+                path = rest[slash:]            # POSIX：第一个 / 之后是 path
+            else:
+                # Windows 盘符路径（反斜杠，无 /）：找第一个「字母:」作为 path 起点
+                path = ""
+                for i in range(len(rest) - 1):
+                    if rest[i].isalpha() and rest[i + 1] == ":":
+                        path = rest[i:]
+                        break
         else:
             path = body
         if path:
