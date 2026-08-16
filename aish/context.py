@@ -9,10 +9,11 @@
 from __future__ import annotations
 
 import os
-import platform
 import shutil
 import subprocess
 from pathlib import Path
+
+from .platform import os_desc, shell_desc
 
 
 def _git_info(cwd: str) -> str:
@@ -40,13 +41,33 @@ def _git_info(cwd: str) -> str:
         return ""
 
 
+def which_real(command: str) -> str:
+    """shutil.which 的加固版：排除 Windows Store 的 0 字节「应用执行别名」伪命令。
+
+    Windows 上 python3.exe 常是 Microsoft Store 的 0 字节伪可执行（App Execution Alias），
+    运行会跳 Store / 空输出；shutil.which 会命中它，让 AI 误以为 python3 已装。0 字节
+    的可执行不可能是真命令，故直接判不可用。macOS/Linux 无此伪文件，等价 shutil.which。
+    """
+    path = shutil.which(command)
+    if not path:
+        return ""
+    try:
+        if os.path.getsize(path) == 0:
+            return ""
+    except OSError:
+        return ""
+    return path
+
+
 def _available_tools() -> str:
     """列出常用工具里当前已装的，帮助 AI 优先选用存在的命令。"""
     candidates = [
         "git", "docker", "kubectl", "ffmpeg", "jq", "rg", "fd", "tree",
         "htop", "curl", "wget", "python3", "node", "npm", "go", "rustc",
+        # Windows 工具（POSIX 上 which 查不到，自动跳过）
+        "python", "winget", "scoop", "choco", "pwsh", "powershell",
     ]
-    installed = [c for c in candidates if shutil.which(c)]
+    installed = [c for c in candidates if which_real(c)]
     return "、".join(installed) if installed else ""
 
 
@@ -54,16 +75,8 @@ def collect() -> str:
     """汇总上下文为一段简短文本，供拼进 system prompt。"""
     lines = []
 
-    # 系统 / shell
-    os_name = platform.system()  # Darwin / Linux
-    if os_name == "Darwin":
-        os_desc = f"macOS {platform.mac_ver()[0]}"
-    elif os_name == "Linux":
-        os_desc = "Linux"
-    else:
-        os_desc = os_name
-    shell = os.environ.get("SHELL", "").split("/")[-1] or "sh"
-    lines.append(f"操作系统：{os_desc}；shell：{shell}")
+    # 系统 / shell（平台层提供）
+    lines.append(f"操作系统：{os_desc()}；shell：{shell_desc()}")
 
     # 当前目录（用 ~ 缩短家目录）；优先常驻 shell 的 cwd（cd 跟随）
     cwd = _aish_cwd()
@@ -131,7 +144,7 @@ def _aish_cwd() -> str:
     """当前工作目录：优先取常驻 shell 后端的 cwd（cd 在 shell 里执行，经 OSC 7 读回），
     后端不可用/未启动时回落 os.getcwd()。读取是后端内存属性，不往返问 shell，够快。"""
     try:
-        from .shell_backend import ShellBackend
+        from .platform import ShellBackend
         b = ShellBackend._instance
         if b is not None and b.available:
             return b.cwd

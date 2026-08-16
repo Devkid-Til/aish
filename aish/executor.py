@@ -15,6 +15,19 @@ import subprocess
 from enum import Enum
 from typing import Optional, Tuple
 
+from .context import which_real
+from .platform.posix.commands import (
+    DANGEROUS_PATTERNS as _POSIX_DANGEROUS_PATTERNS,
+    SAFE_COMMANDS as _POSIX_SAFE_COMMANDS,
+)
+from .platform.windows.commands import (
+    DANGEROUS_PATTERNS as _WIN_DANGEROUS_PATTERNS,
+    SAFE_COMMANDS as _WIN_SAFE_COMMANDS,
+    missing_command_windows,
+)
+from .platform.posix.packages import PKG_MANAGERS as _POSIX_PKG_MANAGERS
+from .platform.windows.packages import PKG_MANAGERS as _WIN_PKG_MANAGERS
+
 
 def _ask(prompt: str) -> Optional[str]:
     """统一的用户输入：优雅处理 Ctrl+C / Ctrl+D。
@@ -33,28 +46,13 @@ class Risk(Enum):
     DANGEROUS = "danger"   # 高危：rm -rf, dd, mkfs, 删库, fork bomb...
 
 
-# 高危命令特征
-_DANGEROUS_PATTERNS = [
-    r"\brm\s+(-[a-zA-Z]*[rf][a-zA-Z]*\s+)?/",   # rm 根目录
-    r"\brm\s+-[a-zA-Z]*[rf]",                    # rm -rf / rm -f
-    r"\bmkfs\b",                                  # 格式化
-    r"\bdd\s+.*of=/dev/",                         # dd 写设备
-    r":\(\)\s*\{\s*:\|:\&\s*\}\s*;:",             # fork bomb
-    r"\b(shutdown|reboot|halt|poweroff)\b",       # 关机重启
-    r"\bDROP\s+TABLE\b",                          # 删表（不区分大小写另处理）
-    r"\bmkfs\.",                                  # 各种文件系统格式化
-    r">\s*/dev/sd[a-z]",                          # 写裸设备
-]
+# 高危命令特征（POSIX 部分在 platform/posix/commands.py，Windows 部分在 platform/windows/commands.py）
+_DANGEROUS_PATTERNS = _POSIX_DANGEROUS_PATTERNS + _WIN_DANGEROUS_PATTERNS
 
 # 只读安全命令白名单（首词匹配）。
 # 注意：绝不能包含「命令包装器」（env/xargs/nice/stdbuf/timeout/nohup/watch/sudo...）——
 # 它们的"首词"不代表真实命令，`env sh` 的首词是 env 但跑的是 sh。
-_SAFE_COMMANDS = {
-    "ls", "pwd", "cat", "echo", "df", "du", "ps", "top", "htop", "head",
-    "tail", "grep", "find", "which", "whoami", "date", "uname", "history",
-    "printenv", "wc", "file", "stat", "tree", "hostname", "uptime",
-    "git status", "git log", "git diff", "git branch", "git show",
-}
+_SAFE_COMMANDS = _POSIX_SAFE_COMMANDS | _WIN_SAFE_COMMANDS
 
 # 命令包装器：首词是个"运行别的命令"的壳。对其分级必须剥掉壳、取真实命令重新判。
 # 否则 `env sh`、`xargs rm` 会因壳被判只读而漏过。sudo 同理：sudo vim 的真身是 vim。
@@ -443,7 +441,7 @@ def run_captured(command: str, display=None, use_tty: bool = True) -> Tuple[int,
         import os as _os
         if not _os.environ.get("AISH_NO_PERSISTENT_SHELL"):
             try:
-                from .shell_backend import run_persistent
+                from .platform import run_persistent
                 fullscreen = is_fullscreen_command(command)
                 line_interactive = is_line_interactive_command(command)
                 unbounded = is_unbounded_session_command(command)
@@ -483,7 +481,7 @@ def run_captured(command: str, display=None, use_tty: bool = True) -> Tuple[int,
     try:
         proc = subprocess.run(
             command, shell=True,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
         )
     except KeyboardInterrupt:
         print()
@@ -501,15 +499,25 @@ def missing_command(returncode: int, output: str) -> Optional[str]:
     """从执行结果判断是否「命令未安装」。是则返回缺失的命令名，否则 None。
 
     依据：POSIX shell 对「命令不存在」返回退出码 127，stderr 常见
-    "command not found" / "not found" 字样。
+    "command not found" / "not found" 字样；Windows PowerShell 抛
+    CommandNotFoundException，输出含 "is not recognized as the name of a cmdlet…"。
+    PowerShell 对终止错误的退出码语义与 POSIX 不同（rc 可能是 1 甚至陈旧值），
+    故 Windows 侧**优先按输出特征识别，不看 rc**，避免漏判。
     """
+    out = output or ""
+
+    # Windows PowerShell「命令不存在」：按输出特征识别（rc 不可靠，不卡 rc）。
+    miss = missing_command_windows(out)
+    if miss:
+        return miss
+
+    # POSIX「命令不存在」：rc=127 + "command not found"
     if returncode != 127:
         return None
-    # 尝试从输出里提取缺失的命令名
-    m = re.search(r"[: ]\s*([A-Za-z0-9_.+-]+)\s*:\s*(?:command )?not found", output)
+    m = re.search(r"[: ]\s*([A-Za-z0-9_.+-]+)\s*:\s*(?:command )?not found", out)
     if m:
         return m.group(1)
-    m = re.search(r"command not found[:\s]+([A-Za-z0-9_.+-]+)", output)
+    m = re.search(r"command not found[:\s]+([A-Za-z0-9_.+-]+)", out)
     if m:
         return m.group(1)
     return None  # 是 127 但解析不出名字，调用方可用首词兜底
@@ -521,68 +529,7 @@ def missing_command(returncode: int, output: str) -> Optional[str]:
 # 两者是不同事实源：check 看「仓库里有没有这个包」，installed 看「本机装没装过」。
 # 包名≠命令名（miniconda→conda）时 shutil.which 查不到命令，得靠 installed 才发现已装。
 # {pkg} 为包名占位符；installed 是一组候选命令（任一退出码 0 即视为已装）。
-_PKG_MANAGERS = [
-    {
-        "name": "brew",
-        "install": "brew install {pkg}",
-        "check": ["brew", "info", "{pkg}"],          # 远程 formula 可查，未装也能查
-        # 一条命令同时覆盖 formula 与 cask（brew list 自动两边查），无需分路。
-        # 已实测 rc 语义（见 is_pkg_installed 注释）+ 输出里直接给出真实命令链接。
-        "installed": [["brew", "list", "{pkg}"]],
-        # 输出里形如 `/usr/local/bin/conda -> .../Caskroom/miniconda/.../conda` 的链接，
-        # basename 即真实命令名（包名≠命令名的情形，如 miniconda→conda）。
-        "provided": [["brew", "list", "{pkg}"]],
-    },
-    {
-        "name": "apt",
-        "install": "sudo apt install {pkg}",
-        "check": ["apt", "show", "{pkg}"],           # apt-cache show 同义
-        # apt list --installed 的退出码不可靠（已装/未装都 rc=0，只是列出空结果）。
-        # 已装的可靠判据是输出里有该包的 `[installed]` 行（`python3-requests/... [installed]`）。
-        # 故这条用「输出正则」判定（match）而非退出码——已在 Ubuntu 26.04 实测。
-        "installed": [{
-            "argv": ["apt", "list", "--installed", "{pkg}"],
-            "match": "^{pkg}/",
-        }],
-        # 包名≠命令名时列出包文件，取 /bin|/sbin 下的 basename 即真实命令（python3-requests 无命令，
-        # net-tools→ifconfig 这类有）。与 brew 的 brew list 输出解析同义。
-        "provided": [["dpkg", "-L", "{pkg}"]],
-    },
-    {
-        "name": "dnf",
-        "install": "sudo dnf install {pkg}",
-        "check": ["dnf", "info", "{pkg}"],
-        "installed": [["rpm", "-q", "{pkg}"]],
-        "provided": [["rpm", "-ql", "{pkg}"]],
-    },
-    {
-        "name": "yum",
-        "install": "sudo yum install {pkg}",
-        "check": ["yum", "info", "{pkg}"],
-        "installed": [["rpm", "-q", "{pkg}"]],
-        "provided": [["rpm", "-ql", "{pkg}"]],
-    },
-    {
-        "name": "pacman",
-        "install": "sudo pacman -S {pkg}",
-        "check": ["pacman", "-Si", "{pkg}"],         # 查同步仓库信息，只读
-        "installed": [["pacman", "-Q", "{pkg}"]],     # 查本地已装数据库
-        "provided": [["pacman", "-Ql", "{pkg}"]],
-    },
-    {
-        "name": "zypper",
-        "install": "sudo zypper install {pkg}",
-        "check": ["zypper", "info", "{pkg}"],
-        "installed": [["rpm", "-q", "{pkg}"]],
-        "provided": [["rpm", "-ql", "{pkg}"]],
-    },
-    {
-        "name": "apk",
-        "install": "sudo apk add {pkg}",
-        "check": ["apk", "info", "--description", "{pkg}"],
-        "installed": [["apk", "info", "-e", "{pkg}"]],  # -e 仅判包是否已装
-    },
-]
+_PKG_MANAGERS = _POSIX_PKG_MANAGERS + _WIN_PKG_MANAGERS
 
 
 def detect_pkg_manager() -> Optional[dict]:
@@ -632,7 +579,7 @@ def is_pkg_installed(pkg: str, timeout: int = 8) -> bool:
         try:
             proc = subprocess.run(
                 argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                text=True, timeout=timeout,
+                text=True, errors="replace", timeout=timeout,
             )
         except (OSError, subprocess.TimeoutExpired):
             continue                        # 这路探测失败 → 试下一路
@@ -658,22 +605,38 @@ def is_installable(pkg: str, timeout: int = 8) -> bool:
     本地状态是最权威、覆盖所有时序的事实源；只有两道闸都没命中，才落到远程
     「仓库里有没有这个包」探测（brew info 退出码 0 即可装）。
     """
-    if shutil.which(pkg):
-        return False                    # 闸1：命令已在本机 PATH → 已装，无需安装
+    if which_real(pkg):
+        return False                    # 闸1：命令已在本机 PATH（排除 Store 0 字节伪命令）→ 已装，无需安装
     if is_pkg_installed(pkg, timeout=timeout):
         return False                    # 闸2：包已装（包名≠命令名）→ 已装，无需安装
     pm = detect_pkg_manager()
     if not pm:
         return False
-    argv = [part.format(pkg=pkg) for part in pm["check"]]
+    # check 同 installed 支持两种形态：纯命令列表（rc 判定）+ dict(argv+match，输出正则判定）。
+    # winget 的 search 无结果也 rc=0，必须靠 match 输出正则判「确实有结果」。
+    check = pm["check"]
+    if isinstance(check, dict):
+        argv_tpl, match_re = check["argv"], check.get("match")
+    else:
+        argv_tpl, match_re = check, None
+    argv = [part.format(pkg=pkg) for part in argv_tpl]
     try:
-        proc = subprocess.run(
-            argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            timeout=timeout,
-        )
-        return proc.returncode == 0
+        if match_re is not None:
+            proc = subprocess.run(
+                argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                text=True, errors="replace", timeout=timeout,
+            )
+        else:
+            proc = subprocess.run(
+                argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=timeout,
+            )
     except (OSError, subprocess.TimeoutExpired):
         return False
+    if match_re is not None:
+        pattern = match_re.format(pkg=re.escape(pkg))
+        return bool(re.search(pattern, proc.stdout or "", re.IGNORECASE))
+    return proc.returncode == 0
 
 
 def package_provided_command(pkg: str,
@@ -729,7 +692,7 @@ def package_provided_command(pkg: str,
         try:
             proc = subprocess.run(
                 argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                text=True, timeout=10,
+                text=True, errors="replace", timeout=10,
             )
         except (OSError, subprocess.TimeoutExpired):
             continue

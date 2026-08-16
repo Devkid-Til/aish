@@ -183,6 +183,11 @@ def show_last_output() -> None:
     if not _is_tty():
         print(header + out)
         return
+    # Windows 无 less，rich 的 pager 退回 more.com（交互式）与 prompt_toolkit 抢控制台，
+    # 表现为「什么都不显示」。直打即可——Windows 控制台可滚动，分页非必需。
+    if sys.platform == "win32":
+        print(header + out)
+        return
     try:
         with _get_console().pager(styles=True):
             _get_console().print(header + out)

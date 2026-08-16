@@ -7,7 +7,7 @@
 
 from __future__ import annotations
 
-from aish.shell_backend import (
+from aish.osc import (
     OscParser, IDLE, IN_PROMPT, IN_CMD, IN_OUTPUT,
 )
 
@@ -188,7 +188,7 @@ def test_color_ansi_in_output_preserved_in_echo():
 
 # ---- _parse_whence：词身份解析（zsh whence -w / bash type）----
 
-from aish.shell_backend import _parse_whence
+from aish.osc import _parse_whence
 
 
 def test_parse_whence_zsh_kinds():

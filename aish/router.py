@@ -16,6 +16,16 @@ import re
 import shutil
 from enum import Enum
 
+from .context import which_real
+from .platform.posix.commands import (
+    COMMAND_PREFIXES as _POSIX_COMMAND_PREFIXES,
+    SHELL_BUILTINS as _POSIX_SHELL_BUILTINS,
+)
+from .platform.windows.commands import (
+    COMMAND_PREFIXES as _WIN_COMMAND_PREFIXES,
+    SHELL_BUILTINS as _WIN_SHELL_BUILTINS,
+)
+
 
 class Route(Enum):
     COMMAND = "command"        # 直接当 shell 命令执行
@@ -30,13 +40,7 @@ class Route(Enum):
 # 注意：不含裸 "/"——绝对路径由 classify 里专门的 first_token.startswith("/") 分支
 # 直通（存在与否都算），无需进此前缀表；元命令 /config /status 已在 meta 层按有限
 # 白名单拦下。保留 "./"（相对路径）与 "~"。
-_COMMAND_PREFIXES = (
-    "cd ", "ls", "pwd", "echo ", "cat ", "grep ", "find ", "rm ", "cp ",
-    "mv ", "mkdir ", "touch ", "chmod ", "chown ", "sudo ", "git ", "npm ",
-    "pip ", "python", "curl ", "wget ", "tar ", "zip ", "unzip ", "ps ",
-    "kill ", "top", "df ", "du ", "head ", "tail ", "awk ", "sed ", "export ",
-    "source ", ".", "./", "~", "|", ">", "<", "$(",
-)
+_COMMAND_PREFIXES = _POSIX_COMMAND_PREFIXES + _WIN_COMMAND_PREFIXES
 
 # 纯赋值 / 变量引用，是命令
 _ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
@@ -44,15 +48,7 @@ _ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 # shell 内建命令：没有独立可执行文件，shutil.which 查不到，
 # 若不单独列出，单字输入（如 "history"、"alias"）会被误判成自然语言。
 # 覆盖 POSIX + zsh 常用内建。
-_SHELL_BUILTINS = {
-    "cd", "pwd", "echo", "history", "alias", "unalias", "jobs", "fg", "bg",
-    "set", "unset", "export", "readonly", "local", "typeset", "declare",
-    "source", ".", "eval", "exec", "exit", "return", "break", "continue",
-    "shift", "test", "[", "[[", "type", "which", "whence", "hash", "umask",
-    "ulimit", "wait", "trap", "kill", "let", "read", "printf", "getopts",
-    "pushd", "popd", "dirs", "disown", "suspend", "builtin", "command",
-    "times", "true", "false", ":", "fc", "bindkey", "zle", "setopt", "unsetopt",
-}
+_SHELL_BUILTINS = _POSIX_SHELL_BUILTINS | _WIN_SHELL_BUILTINS
 
 # 命令名形状：小写字母/数字开头，可含 . _ + -（如 ffmpeg、python3、docker-compose）
 _CMD_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9._+-]*$")
@@ -149,7 +145,7 @@ def classify(text: str) -> Route:
     # 例外：命令后面跟的是「疑问」而非操作数时（`tar 命令怎么用`、`git 怎么撤销`），
     #   用户是在「问」这个命令，不是要执行它——不直通，落到后面交给 AI 回答。
     rest = stripped[len(first_token):]
-    if shutil.which(first_token) is not None:      # 已安装的可执行文件
+    if which_real(first_token):      # 已安装的可执行文件（排除 Store 0 字节伪命令）
         if not _is_question_about(rest):
             return Route.COMMAND
         # 是提问：继续往下走（含中文 → NATURAL，英文问句 → UNKNOWN 交 LLM）
@@ -192,7 +188,7 @@ def classify(text: str) -> Route:
     if looks_commandish:
         # L1 查常驻 shell（已加载用户 zshrc）：这个词到底是别名/函数/内建/命令还是无。
         # 主进程的非交互 which 永远看不到别名/函数——只有常驻 shell 认识你的环境。
-        from .shell_backend import resolve_in_shell  # 延迟导入，避免循环依赖
+        from .platform import resolve_in_shell  # 延迟导入，避免循环依赖
         if resolve_in_shell(first_token) != "none":
             return Route.COMMAND                     # 别名/函数/内建/命令 → 直通执行
         # L2 查包管理器：是个真实可装的包 → 未安装引导

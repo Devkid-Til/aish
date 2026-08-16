@@ -102,7 +102,7 @@ def test_run_captured_fullscreen_via_persistent_shell(mods):
     """全屏命令走常驻 shell：capture=False（丢涂鸦）+ stdin 转发，返回 (code, "")。"""
     ex, _ = mods
     seen = {}
-    import aish.shell_backend as sb
+    import aish.platform as sb
     orig = sb.run_persistent
     def fake(command, capture=True, interactive_stdin=False, echo=True, **kw):
         seen.update(command=command, capture=capture,
@@ -126,7 +126,7 @@ def test_run_captured_line_interactive_not_fullscreen(mods):
     """
     ex, _ = mods
     seen = {}
-    import aish.shell_backend as sb
+    import aish.platform as sb
     orig = sb.run_persistent
     def fake(command, capture=True, interactive_stdin=False, echo=True,
              fullscreen=True, tail_capture=False, log_file=None, **kw):
@@ -153,7 +153,7 @@ def test_run_captured_batch_ssh_full_capture(mods):
     不开尾部/日志（输出有界，天然适合全量进记忆）。"""
     ex, _ = mods
     seen = {}
-    import aish.shell_backend as sb
+    import aish.platform as sb
     orig = sb.run_persistent
     def fake(command, capture=True, interactive_stdin=False, echo=True,
              fullscreen=True, tail_capture=False, log_file=None, **kw):
@@ -174,7 +174,7 @@ def test_run_captured_normal_captures_no_stdin(mods):
     """普通命令：capture=True、不转发 stdin。"""
     ex, _ = mods
     seen = {}
-    import aish.shell_backend as sb
+    import aish.platform as sb
     orig = sb.run_persistent
     def fake(command, capture=True, interactive_stdin=False, echo=True, **kw):
         seen.update(capture=capture, interactive_stdin=interactive_stdin, echo=echo)
@@ -192,7 +192,7 @@ def test_run_captured_normal_uses_persistent_shell(mods):
     """普通命令走常驻 shell 后端（阶段 2）：run_persistent 被调用并返回其结果。"""
     ex, _ = mods
     called = []
-    import aish.shell_backend as sb
+    import aish.platform as sb
     orig = sb.run_persistent
     sb.run_persistent = lambda c, capture=True, interactive_stdin=False, echo=True, **kw: called.append((c, echo)) or (0, "ok")
     try:
@@ -207,7 +207,7 @@ def test_run_captured_display_disables_echo(mods):
     """传 display（AI LOOK 折叠展示）→ 后端 echo=False，剥净输出交给 display。"""
     ex, _ = mods
     seen = {}
-    import aish.shell_backend as sb
+    import aish.platform as sb
     orig = sb.run_persistent
     def fake(c, capture=True, interactive_stdin=False, echo=True, **kw):
         seen["echo"] = echo
@@ -254,7 +254,7 @@ def test_run_captured_sudo_forwards_stdin_masked_no_fullscreen(mods):
     + capture=True（行式，保留输出）——修复密码明码/输不进/回车无效。"""
     ex, _ = mods
     seen = {}
-    import aish.shell_backend as sb
+    import aish.platform as sb
     orig = sb.run_persistent
     def fake(command, capture=True, interactive_stdin=False, echo=True, mask_output=False, **kw):
         seen.update(command=command, capture=capture, interactive_stdin=interactive_stdin,
@@ -274,7 +274,7 @@ def test_run_captured_sudo_fullscreen_prefers_fullscreen(mods):
     """sudo vim：真实命令是全屏 → 走全屏内存屏（capture=False），不走密码遮罩。"""
     ex, _ = mods
     seen = {}
-    import aish.shell_backend as sb
+    import aish.platform as sb
     orig = sb.run_persistent
     def fake(command, capture=True, interactive_stdin=False, echo=True, mask_output=False, **kw):
         seen.update(capture=capture, interactive_stdin=interactive_stdin, mask_output=mask_output)

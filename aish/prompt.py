@@ -14,12 +14,16 @@
 from __future__ import annotations
 
 import os
-import pty as _pty
 import re
 import select
 import subprocess
 import sys
 from typing import Tuple
+
+try:
+    import pty as _pty      # POSIX 专属；Windows 无 pty 模块（run_captured_tty 回退 PIPE）
+except ImportError:
+    _pty = None
 
 from .context import prompt_context
 from .ui import C
@@ -100,6 +104,20 @@ def _terminal_safety_net() -> None:
     _restore_tty()
 
 
+def _run_captured_pipe(command: str) -> Tuple[int, str]:
+    """Windows 兜底：无 pty 时用 subprocess.PIPE 捕获（失 TTY 颜色/交互）。"""
+    try:
+        proc = subprocess.run(
+            command, shell=True,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
+        )
+    except KeyboardInterrupt:
+        print()
+        return 130, ""
+    out = proc.stdout or ""
+    return proc.returncode, out
+
+
 def run_captured_tty(command: str) -> Tuple[int, str]:
     """用 pty 执行命令并捕获输出，返回 (退出码, 纯文本输出)。
 
@@ -109,8 +127,10 @@ def run_captured_tty(command: str) -> Tuple[int, str]:
     ANSI 得到纯文本返回（供记忆/回喂，与 run_captured 的返回口径一致）。
 
     Ctrl+C：给子进程发中断，返回 (130, 已捕获部分)。
-    平台：pty 是 Unix 专属（macOS/Linux 均可用）；Windows 由调用方回退 PIPE。
+    平台：pty 是 Unix 专属（macOS/Linux 均可用）；Windows 走 _run_captured_pipe。
     """
+    if _pty is None:
+        return _run_captured_pipe(command)
     pid, master = _pty.fork()
     if pid == 0:
         # 子进程：exec shell 跑命令。stdout/stderr 已被 pty.fork 接到 slave。

@@ -23,6 +23,9 @@ dependencies = [
     # pyte 的 Screen 维护一块 cols×lines 内存屏（光标/alt-screen/颜色全在内存里），
     # aish 把这块屏作为唯一真相源差量渲染到真终端——光标永远精确，不再有残屏。
     "pyte>=0.8",
+    # Windows 常驻 shell 的伪终端（ConPTY）：POSIX 用 pty.fork，Windows 无 fork/pty，
+    # 用 pywinpty（Jupyter 团队维护的 ConPTY 绑定）起常驻 pwsh。仅 win32 安装。
+    'pywinpty>=3.0; sys_platform == "win32"',
 ]
 
 [project.optional-dependencies]

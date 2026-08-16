@@ -30,7 +30,7 @@ def ag_tmp(monkeypatch, tmp_path):
 
 def _fake_backend(monkeypatch, cwd_after):
     """桩一个常驻 shell 后端：cd 后 cwd 变为 cwd_after，模拟 OSC7 已读回。"""
-    import aish.shell_backend as sb
+    import aish.platform as sb
     class _B:
         available = True
         _cwd = cwd_after
@@ -45,7 +45,7 @@ def _fake_backend(monkeypatch, cwd_after):
 
 def test_cd_goes_to_persistent_shell(ag_tmp, tmp_path, monkeypatch):
     """cd 不再主进程拦截，而是直通常驻 shell；命令被执行（run_persistent 收到 cd）。"""
-    import aish.shell_backend as sb
+    import aish.platform as sb
     target = tmp_path / "sub"; target.mkdir()
     sent = []
     class _B:
@@ -72,7 +72,7 @@ def test_prompt_dir_follows_shell_cwd(ag_tmp, tmp_path, monkeypatch):
 
 def test_cd_error_output_from_shell(ag_tmp, monkeypatch):
     """cd 到不存在目录：常驻 shell 返回非 0 与错误文本，进记忆。"""
-    import aish.shell_backend as sb
+    import aish.platform as sb
     class _B:
         available = True
         @property
