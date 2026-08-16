@@ -127,11 +127,17 @@ def repl(cfg: BackendConfig) -> None:
         # prompt_toolkit 历史已自动记录，这里只更新频次缓存避免下次补全重扫。
         from .completion import bump_freq
         bump_freq(s)
-        # 元命令统一分发（与 handle_input 同一套）：已处理则 continue 并取用可能重绑的 cfg。
-        handled, cfg = _dispatch_meta(s, cfg, memory)
-        if handled:
+        try:
+            # 元命令统一分发（与 handle_input 同一套）：已处理则 continue 并取用可能重绑的 cfg。
+            handled, cfg = _dispatch_meta(s, cfg, memory)
+            if handled:
+                continue
+            handle_input(line, cfg, memory)
+        except KeyboardInterrupt:
+            # Ctrl+C 在处理过程中（AI 思考/查证/子进程探测等，非提示符、非运行中命令——
+            # 运行中命令由后端内部拦截返回 130）：取消当前操作、回到提示符，不退出 REPL。
+            print(f"\n{C.GRAY}已取消。{C.RESET}")
             continue
-        handle_input(line, cfg, memory)
 
 
 def _cmd_route(text: str) -> None:
