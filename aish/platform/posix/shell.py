@@ -41,6 +41,12 @@ from ...osc import (
     _ESC, _OSC_START, _BEL, _ST,
 )
 
+# 行为 ABC（唯一接口）：PosixShellBackend 真正继承它，由 ABCMeta 强制接口一致。
+from ..base import ShellBackend
+
+# 动态编码写 stdout（Windows 用 WriteConsoleW，自动适配 GBK/UTF-8）。
+from ...ui import write_stdout
+
 
 # 窗口尺寸变化信号（仅 POSIX；Windows 无此信号）。命令运行期间用它即时同步 pty 尺寸。
 _SIGWINCH = getattr(_signal, "SIGWINCH", None)
@@ -187,7 +193,7 @@ def _detect_shell() -> Optional[str]:
     return None
 
 
-class PosixShellBackend:
+class PosixShellBackend(ShellBackend):
     """常驻 pty 真 shell + OSC 133 分帧执行后端。模块级单例，懒启动。
 
     生命周期：get() 取/建单例 → 起 shell + 注入 + 握手探针 → available。
@@ -516,7 +522,7 @@ class PosixShellBackend:
                         # 星号）。正常输出仍进捕获（剥 ANSI 供记忆/回喂）。
                         visible, events = self._parser.feed(chunk.decode("utf-8", "replace"))
                         if echo and visible:
-                            os.write(1, visible.encode("utf-8", "replace") + b"\r")
+                            write_stdout(visible + "\r")
                         visible = ""                 # 已带遮罩写完，不走下面的普通回显
                     else:
                         visible, events = self._parser.feed(chunk.decode("utf-8", "replace"))
@@ -534,7 +540,7 @@ class PosixShellBackend:
                             except OSError:
                                 log_fh = None
                     if echo and visible:
-                        os.write(1, visible.encode("utf-8", "replace"))
+                        write_stdout(visible)
                     for kind, val in events:
                         if kind == "cwd":
                             self._cwd = str(val)          # OSC7 读回 shell 当前目录

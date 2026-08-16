@@ -120,23 +120,38 @@ def _first_line(text: str) -> str:
 def copy_to_clipboard(text: str) -> bool:
     """把文本复制进系统剪贴板。按平台探测可用工具，都没有返回 False（调用方提示）。
 
-    探测顺序：macOS pbcopy → Wayland wl-copy → X11 xclip → xsel。
-    任一可用即用它；都没有（无 GUI 的纯终端/服务器）返回 False。
+    Windows 用 PowerShell Set-Clipboard（UTF-16 原生，编码无关，不受 GBK/UTF-8 控制台
+    影响）；POSIX 用 pbcopy / wl-copy / xclip / xsel（都是 UTF-8）。
     """
+    import base64
     import shutil
     import subprocess
-    candidates = (
+
+    # Windows：clip.exe 读 stdin 的编码跟控制台代码页绑定，硬编码 UTF-8 在 GBK 控制台
+    # 会乱码。PowerShell Set-Clipboard 走 UTF-16（剪贴板原生格式），编码无关、最稳。
+    if shutil.which("powershell"):
+        b64 = base64.b64encode(text.encode("utf-16-le")).decode("ascii")
+        try:
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-Command",
+                 f"$t=[Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('{b64}'));"
+                 f"Set-Clipboard -Value $t"],
+                capture_output=True, timeout=5,
+            )
+            if proc.returncode == 0:
+                return True
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    # POSIX：pbcopy / wl-copy / xclip / xsel 都是 UTF-8。
+    for argv in (
         ["pbcopy"],                                  # macOS
         ["wl-copy"],                                 # Wayland
         ["xclip", "-selection", "clipboard"],        # X11
         ["xsel", "--clipboard", "--input"],          # X11 备选
-        ["clip"],                                    # Windows clip.exe（从 stdin 读）
-    )
-    for argv in candidates:
+    ):
         if shutil.which(argv[0]):
             try:
-                # 显式 UTF-8 字节：text=True 会用 locale 默认编码（中文 Windows 是 GBK），
-                # clip.exe 却按 UTF-8 读 stdin → 中文乱码。UTF-8 字节对 pbcopy/clip 等都正确。
                 proc = subprocess.run(argv, input=text.encode("utf-8"),
                                       capture_output=True, timeout=5)
                 if proc.returncode == 0:

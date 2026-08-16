@@ -21,7 +21,12 @@ from typing import Optional, Tuple
 
 
 class ShellBackend(ABC):
-    """常驻真 shell 后端：起真 shell、执行命令、读回 cwd、解析命令身份。"""
+    """常驻真 shell 后端：起真 shell、执行命令、读回 cwd。
+
+    这是唯一的「行为」ABC（pty.fork vs ConPTY，代码完全不同）。resolve/rehash 等
+    是各平台模块级函数（resolve_in_shell / rehash_shell），由 facade 暴露，不算
+    后端方法——它们内部都靠 self.run() 实现。
+    """
 
     @property
     @abstractmethod
@@ -38,14 +43,6 @@ class ShellBackend(ABC):
             echo: bool = True, mask_output: bool = False, fullscreen: bool = True,
             tail_capture: bool = False, log_file=None) -> Tuple[int, str]:
         """在常驻 shell 里跑一条命令，返回 (退出码, 剥 ANSI 的干净输出)。"""
-
-    @abstractmethod
-    def resolve(self, word: str) -> str:
-        """查一个词在常驻 shell 里的身份：alias / function / builtin / command / none。"""
-
-    @abstractmethod
-    def rehash(self) -> None:
-        """重建命令哈希/发现（新装命令本会话即可用）。"""
 
     @abstractmethod
     def interrupt(self) -> None:

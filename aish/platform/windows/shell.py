@@ -30,6 +30,12 @@ from typing import List, Optional, Tuple
 # osc.py 是基础设施层纯逻辑（无环），可直接顶部 import。
 from ...osc import OscParser, _real_tty_size, IN_PROMPT
 
+# 行为 ABC（唯一接口）：WindowsShellBackend 真正继承它，由 ABCMeta 强制接口一致。
+from ..base import ShellBackend
+
+# 动态编码写 stdout（Windows 用 WriteConsoleW，自动适配 GBK/UTF-8）。
+from ...ui import write_stdout
+
 _PROBE = "__AISH_PROBE_OK__"
 _HANDSHAKE_TIMEOUT = 3.0
 
@@ -100,7 +106,7 @@ _PS_COMMAND_TYPE_MAP = {
 _RESOLVE_CACHE: dict = {}
 
 
-class WindowsShellBackend:
+class WindowsShellBackend(ShellBackend):
     """常驻 ConPTY pwsh + OSC 133 分帧执行后端。模块级单例，懒启动。
 
     API 与 PosixShellBackend 对齐（run / resolve / cwd / available / interrupt / close），
@@ -336,7 +342,7 @@ class WindowsShellBackend:
                 elif mask_output:
                     visible, events = self._parser.feed(chunk)
                     if echo and visible:
-                        os.write(1, visible.encode("utf-8", "replace") + b"\r")
+                        write_stdout(visible + "\r")
                     visible = ""
                 else:
                     visible, events = self._parser.feed(chunk)
@@ -353,7 +359,7 @@ class WindowsShellBackend:
                         except OSError:
                             log_fh = None
                 if echo and visible:
-                    os.write(1, visible.encode("utf-8", "replace"))
+                    write_stdout(visible)
                 for kind, val in events:
                     if kind == "cwd":
                         self._cwd = str(val)

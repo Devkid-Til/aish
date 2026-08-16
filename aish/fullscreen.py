@@ -24,6 +24,9 @@ from __future__ import annotations
 import os
 from typing import List, Optional
 
+# 动态编码写 stdout（Windows 用 WriteConsoleW，自动适配 GBK/UTF-8）。
+from .ui import write_stdout
+
 # pyte 把 256 色/真彩色统一归一化成小写 hex 字符串（如 "ff8700"、"0a141e"），
 # 命名色给的是颜色名（"red"、"brightgreen"），默认色是 "default"。
 # 命名色 → ANSI 前景色号（30-37 普通 / 90-97 亮色）。
@@ -237,8 +240,8 @@ class FullscreenOverlay:
     def _write(text: str) -> None:
         """写一段 ANSI 到真终端（全屏期间 aish 是唯一写者）。"""
         try:
-            os.write(1, text.encode("utf-8", "replace"))
-        except OSError:
+            write_stdout(text)
+        except (OSError, ValueError):
             pass
 
     # 测试/观察用：当前内存屏内容（剥离为纯文本行）。
