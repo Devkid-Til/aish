@@ -21,8 +21,11 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
+      - name: Show Python environment
+        run: python --version && python -m pip --version
+
       - name: Install package + dev deps
-        run: pip install -e ".[dev]"
+        run: python -m pip install -e ".[dev]"
 
       - name: Run tests
         run: python -m pytest
