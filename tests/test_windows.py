@@ -141,7 +141,7 @@ def test_windows_backend_echo_swallow_and_capture():
     OSC 133 帧语义：A→IN_PROMPT、C→IN_OUTPUT（输出开始）、D→IDLE（带退出码）。
     Windows 注入的 AddToHistoryHandler 发 C、prompt 发 D+OSC7+A，与 POSIX 一致。
     """
-    from aish.shell_backend import OscParser, IN_PROMPT, IN_OUTPUT
+    from aish.osc import OscParser, IN_PROMPT, IN_OUTPUT
 
     p = OscParser()
     p.begin_command()
@@ -163,7 +163,7 @@ def test_windows_backend_echo_swallow_and_capture():
 
 def test_run_persistent_captures_output_and_exit_code():
     """用假 ConPTY 进程跑 _run_persistent：验证写 \r、吞回显、捕获输出、退出码。"""
-    from aish import shell_backend_win as w
+    from aish.platform.windows import shell as w
 
     class FakeProc:
         def __init__(self):
@@ -196,7 +196,7 @@ def test_run_persistent_captures_output_and_exit_code():
 
 
 def test_ps_inject_has_required_hooks():
-    from aish.shell_backend_win import _PS_INJECT
+    from aish.platform.windows.shell import _PS_INJECT
     assert "function global:prompt" in _PS_INJECT
     assert "AddToHistoryHandler" in _PS_INJECT
     assert "133;D" in _PS_INJECT
@@ -242,7 +242,7 @@ def test_resolve_in_shell_get_command(monkeypatch):
 
 
 def test_resolve_in_shell_empty_none():
-    from aish import shell_backend_win as w
+    from aish.platform.windows import shell as w
     w._RESOLVE_CACHE.clear()
     assert w.resolve_in_shell("") == "none"
     assert w.resolve_in_shell("   ") == "none"
@@ -251,7 +251,7 @@ def test_resolve_in_shell_empty_none():
 # ---- OSC7 cwd：Windows 反斜杠盘符路径----
 
 def test_osc7_windows_drive_path():
-    from aish.shell_backend import OscParser
+    from aish.osc import OscParser
     p = OscParser()
     # PowerShell 发的 OSC7 是 file://hostnameC:\path（主机名后直接接盘符，无 / 分隔）
     # 这里 hostname=SUHPPI，path=C:\Users\shiji → 整体 SUHPPIC:\Users\shiji
@@ -260,7 +260,7 @@ def test_osc7_windows_drive_path():
 
 
 def test_osc7_posix_path_still_works():
-    from aish.shell_backend import OscParser
+    from aish.osc import OscParser
     p = OscParser()
     p.feed("\x1b]7;file://hostname/usr/local\x07")
     assert p.cwd == "/usr/local"

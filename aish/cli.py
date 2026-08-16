@@ -47,7 +47,7 @@ def _graceful_exit() -> None:
     """
     print(f"{C.GRAY}再见 👋{C.RESET}")
     try:
-        from .shell_backend import ShellBackend
+        from .platform import ShellBackend
         # 显式 close（幂等）：主动回收常驻 shell，不等进程退出时的 atexit。
         # close 内部吞异常、可重入，atexit 若再触发一次也无害。
         ShellBackend.get().close()
@@ -85,7 +85,7 @@ def repl(cfg: BackendConfig) -> None:
     # 握手的 ~2s 启动成本从第一条命令挪到后台，与下面 memory 构建并发。run() 里的
     # _spawn 锁兜底竞态：若用户手速快到 shell 还没好，首条命令会同步等它 boot 完。
     import threading
-    from .shell_backend import prewarm
+    from .platform import prewarm
     threading.Thread(target=prewarm, daemon=True).start()
     memory = _build_memory()   # REPL 常驻进程 → 内存态热窗口 + 本地冷层归档
     from .prompt import build_prompt

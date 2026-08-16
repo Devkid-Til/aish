@@ -144,7 +144,7 @@ def _aish_cwd() -> str:
     """当前工作目录：优先取常驻 shell 后端的 cwd（cd 在 shell 里执行，经 OSC 7 读回），
     后端不可用/未启动时回落 os.getcwd()。读取是后端内存属性，不往返问 shell，够快。"""
     try:
-        from .shell_backend import ShellBackend
+        from .platform import ShellBackend
         b = ShellBackend._instance
         if b is not None and b.available:
             return b.cwd

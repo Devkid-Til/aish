@@ -441,7 +441,7 @@ def run_captured(command: str, display=None, use_tty: bool = True) -> Tuple[int,
         import os as _os
         if not _os.environ.get("AISH_NO_PERSISTENT_SHELL"):
             try:
-                from .shell_backend import run_persistent
+                from .platform import run_persistent
                 fullscreen = is_fullscreen_command(command)
                 line_interactive = is_line_interactive_command(command)
                 unbounded = is_unbounded_session_command(command)

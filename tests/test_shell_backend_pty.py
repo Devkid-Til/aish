@@ -13,7 +13,7 @@ import threading
 
 import pytest
 
-import aish.shell_backend as sb
+import aish.platform.posix.shell as sb
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="pty 仅 Unix")
 
@@ -21,7 +21,7 @@ pytestmark = pytest.mark.skipif(os.name != "posix", reason="pty 仅 Unix")
 @pytest.fixture()
 def backend():
     """每个测试一个全新后端实例（不共享单例，避免状态串扰）。"""
-    b = sb.ShellBackend()
+    b = sb.PosixShellBackend()
     yield b
     try:
         b.close()
@@ -65,7 +65,7 @@ def test_spawn_idempotent_and_threadsafe(backend):
 
 def test_prewarm_spawns_singleton_idempotent(backend, monkeypatch):
     """prewarm() 触发 spawn 且幂等（二次调用不重复 spawn）。"""
-    monkeypatch.setattr(sb.ShellBackend, "_instance", backend)
+    monkeypatch.setattr(sb.PosixShellBackend, "_instance", backend)
     sb.prewarm()
     assert backend.available is True
     sb.prewarm()                           # 幂等：_booted 已置，不再 spawn

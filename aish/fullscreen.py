@@ -76,7 +76,7 @@ class FullscreenOverlay:
 
     def __init__(self, rows: Optional[int] = None, cols: Optional[int] = None) -> None:
         if rows is None or cols is None:
-            from .shell_backend import _real_tty_size
+            from .osc import _real_tty_size
             rows, cols = _real_tty_size()
         self._rows = rows
         self._cols = cols

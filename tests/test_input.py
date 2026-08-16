@@ -231,7 +231,7 @@ def test_graceful_exit_closes_backend_and_prints(monkeypatch, capsys):
     calls = []
     class _FakeBackend:
         def close(self): calls.append("close")
-    monkeypatch.setattr("aish.shell_backend.ShellBackend.get", classmethod(lambda cls: _FakeBackend()))
+    monkeypatch.setattr("aish.platform.ShellBackend.get", classmethod(lambda cls: _FakeBackend()))
     cli._graceful_exit()
     assert calls == ["close"]                     # 主动回收了常驻 shell
     assert "再见" in capsys.readouterr().out
@@ -239,6 +239,6 @@ def test_graceful_exit_closes_backend_and_prints(monkeypatch, capsys):
     # close 抛异常 → 仍不传播（退出不被回收失败阻碍）
     class _BadBackend:
         def close(self): raise RuntimeError("boom")
-    monkeypatch.setattr("aish.shell_backend.ShellBackend.get", classmethod(lambda cls: _BadBackend()))
+    monkeypatch.setattr("aish.platform.ShellBackend.get", classmethod(lambda cls: _BadBackend()))
     cli._graceful_exit()                          # 不抛栈即通过
     assert "再见" in capsys.readouterr().out

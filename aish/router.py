@@ -188,7 +188,7 @@ def classify(text: str) -> Route:
     if looks_commandish:
         # L1 查常驻 shell（已加载用户 zshrc）：这个词到底是别名/函数/内建/命令还是无。
         # 主进程的非交互 which 永远看不到别名/函数——只有常驻 shell 认识你的环境。
-        from .shell_backend import resolve_in_shell  # 延迟导入，避免循环依赖
+        from .platform import resolve_in_shell  # 延迟导入，避免循环依赖
         if resolve_in_shell(first_token) != "none":
             return Route.COMMAND                     # 别名/函数/内建/命令 → 直通执行
         # L2 查包管理器：是个真实可装的包 → 未安装引导

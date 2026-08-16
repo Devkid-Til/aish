@@ -31,7 +31,7 @@ def no_shell_resolve(monkeypatch):
     三层递进第一层（resolve_in_shell）会驱动常驻 shell——测试一律 mock 成纯函数。
     需要测别名/函数/未定义的用例用自己的 monkeypatch 覆盖返回值。
     """
-    monkeypatch.setattr("aish.shell_backend.resolve_in_shell", lambda word: "none")
+    monkeypatch.setattr("aish.platform.resolve_in_shell", lambda word: "none")
     yield
 
 
@@ -150,31 +150,31 @@ def test_not_installed_requires_commandish_shape(monkeypatch):
 
 def test_alias_resolves_to_command(monkeypatch):
     # ll 这类别名：which 查不到，但常驻 shell 里是 alias → 直通执行
-    monkeypatch.setattr("aish.shell_backend.resolve_in_shell", lambda w: "alias")
+    monkeypatch.setattr("aish.platform.resolve_in_shell", lambda w: "alias")
     assert classify("ll") == Route.COMMAND
 
 
 def test_function_resolves_to_command(monkeypatch):
-    monkeypatch.setattr("aish.shell_backend.resolve_in_shell", lambda w: "function")
+    monkeypatch.setattr("aish.platform.resolve_in_shell", lambda w: "function")
     assert classify("myfn") == Route.COMMAND
 
 
 def test_shell_command_resolves_to_command(monkeypatch):
     # 常驻 shell 里的 command（which 漏掉的）→ 直通
-    monkeypatch.setattr("aish.shell_backend.resolve_in_shell", lambda w: "command")
+    monkeypatch.setattr("aish.platform.resolve_in_shell", lambda w: "command")
     assert classify("sometool") == Route.COMMAND
 
 
 def test_not_installed_when_shell_none_and_installable(monkeypatch):
     # L1 常驻 shell 查无（none）+ L2 包管理器可装 → NOT_INSTALLED
-    monkeypatch.setattr("aish.shell_backend.resolve_in_shell", lambda w: "none")
+    monkeypatch.setattr("aish.platform.resolve_in_shell", lambda w: "none")
     monkeypatch.setattr("aish.executor.is_installable", lambda name: True)
     assert classify("somerealtool") == Route.NOT_INSTALLED
 
 
 def test_undefined_when_nowhere(monkeypatch):
     # L1 常驻 shell 查无 + L2 包管理器也查无 → UNDEFINED（如实告知，不瞎编）
-    monkeypatch.setattr("aish.shell_backend.resolve_in_shell", lambda w: "none")
+    monkeypatch.setattr("aish.platform.resolve_in_shell", lambda w: "none")
     monkeypatch.setattr("aish.executor.is_installable", lambda name: False)
     assert classify("ll") == Route.UNDEFINED
     assert classify("nosuchtool-xyz") == Route.UNDEFINED
@@ -182,7 +182,7 @@ def test_undefined_when_nowhere(monkeypatch):
 
 def test_multiword_sentence_skips_shell_resolve(monkeypatch):
     # 多词英文句子不触发 resolve/brew 查询（性能护栏）——即使它们都被 mock 成「有」
-    monkeypatch.setattr("aish.shell_backend.resolve_in_shell", lambda w: "alias")
+    monkeypatch.setattr("aish.platform.resolve_in_shell", lambda w: "alias")
     monkeypatch.setattr("aish.executor.is_installable", lambda name: True)
     assert classify("show me large files") == Route.UNKNOWN
 

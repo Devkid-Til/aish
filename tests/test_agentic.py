@@ -1042,8 +1042,8 @@ def test_offer_install_success_guidance(cfg_tmp, monkeypatch):
     monkeypatch.setattr(ag, "run_command", lambda cmd: 0)      # 安装成功
     # 新逻辑装完会 rehash + resolve_in_shell（起常驻 pty）——mock 成「原词现在能跑」，
     # 走「重跑成功」分支，不真起 shell。
-    monkeypatch.setattr("aish.shell_backend.rehash_shell", lambda: None)
-    monkeypatch.setattr("aish.shell_backend.resolve_in_shell", lambda w: "command")
+    monkeypatch.setattr("aish.platform.rehash_shell", lambda: None)
+    monkeypatch.setattr("aish.platform.resolve_in_shell", lambda w: "command")
     monkeypatch.setattr(ag, "_execute_checked",
                         lambda cmd, cfg=None, display=None, memory=None: (0, "ok"))
     note = ag._offer_install("foo", rerun="foo arg")
@@ -1062,8 +1062,8 @@ def test_offer_install_pkgname_differs_from_command(cfg_tmp, monkeypatch):
     monkeypatch.setattr(ag, "run_command", lambda cmd: 0)      # 安装成功
     # 装完 rehash 后，原词 miniconda 仍解析不到（none）→ 不瞎跑；
     # package_provided_command 推出真实命令名 conda。
-    monkeypatch.setattr("aish.shell_backend.rehash_shell", lambda: None)
-    monkeypatch.setattr("aish.shell_backend.resolve_in_shell", lambda w: "none")
+    monkeypatch.setattr("aish.platform.rehash_shell", lambda: None)
+    monkeypatch.setattr("aish.platform.resolve_in_shell", lambda w: "none")
     monkeypatch.setattr("aish.executor.package_provided_command", lambda p: "conda")
     # 绝不能调 _execute_checked 去重跑一个不存在的词
     def _no_rerun(*a, **k):

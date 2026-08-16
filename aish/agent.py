@@ -221,7 +221,7 @@ def _offer_install(cmd_name: str, rerun: str, *,
     不进记忆会让模型在后续追问里丢失上下文。
     """
     from .executor import package_provided_command
-    from .shell_backend import rehash_shell, resolve_in_shell
+    from .platform import rehash_shell, resolve_in_shell
     from .render import record_last_command
 
     install_cmd = install_command(cmd_name)
@@ -277,7 +277,7 @@ def _command_not_found_fact(command: str, output: str) -> str:
     brew install lla」那类无视事实的瞎编。
     """
     from .executor import is_installable, detect_pkg_manager
-    from .shell_backend import resolve_in_shell
+    from .platform import resolve_in_shell
     # 宽松判：输出含 "not found" 即按命令未找到处理，词取首词（诊断时 command 首词
     # 即那个跑不了的词）。
     if "not found" not in (output or ""):
