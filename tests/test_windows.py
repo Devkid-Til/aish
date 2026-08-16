@@ -89,6 +89,20 @@ def test_is_installable_winget_no_match(monkeypatch):
     assert executor.is_installable("DefinitelyNotARealPkg") is False
 
 
+def test_is_pkg_installed_winget_case_insensitive(monkeypatch):
+    """winget list 输出包显示名大小写不定（ffmpeg→FFmpeg），installed 匹配须大小写不敏感。"""
+    from aish import executor
+
+    monkeypatch.setattr(executor.shutil, "which", lambda n: "winget" if n == "winget" else None)
+
+    class FakeProc:
+        returncode = 0
+        stdout = "FFmpeg  Gyan.FFmpeg  9.0  winget\n"
+
+    monkeypatch.setattr(executor.subprocess, "run", lambda argv, **kw: FakeProc())
+    assert executor.is_pkg_installed("ffmpeg") is True
+
+
 # ---- 风险模型：Windows 命令----
 
 def test_assess_risk_windows_dangerous():

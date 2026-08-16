@@ -585,7 +585,9 @@ def is_pkg_installed(pkg: str, timeout: int = 30) -> bool:
             continue                        # 这路探测失败 → 试下一路
         if match_re is not None:
             pattern = match_re.format(pkg=re.escape(pkg))
-            if re.search(pattern, proc.stdout or "", re.MULTILINE):
+            # IGNORECASE 与 is_installable 的 check 对齐：winget list 输出的包显示名
+            # 大小写不定（ffmpeg 显示为 FFmpeg），大小写敏感会漏判「已装」。
+            if re.search(pattern, proc.stdout or "", re.MULTILINE | re.IGNORECASE):
                 return True
         elif proc.returncode == 0:
             return True
