@@ -423,6 +423,7 @@ def _show_running():
     返回 finish() 函数：停线程 + 清掉这一行。目的：安装类长命令（winget/brew 装包）
     在 echo=False 时毫无输出，用户会误以为卡死；给个实时耗时提示。
     """
+    import sys
     import threading
     import time
     stop = threading.Event()
@@ -431,7 +432,10 @@ def _show_running():
     def _tick():
         while not stop.is_set():
             elapsed = int(time.time() - start)
-            os.write(1, f"\r\x1b[K⏳ 正在执行… {elapsed}s".encode("utf-8", "replace"))
+            # 走 sys.stdout（随 print 的编码路径）而非 os.write(1, utf-8)：os.write 写原始
+            # 字节、绕过编码层，中文 Windows 的 GBK 控制台会把 UTF-8 字节当 GBK 读 → 乱码。
+            sys.stdout.write(f"\r\x1b[K⏳ 正在执行… {elapsed}s")
+            sys.stdout.flush()
             stop.wait(0.2)
 
     t = threading.Thread(target=_tick, daemon=True)
@@ -440,7 +444,8 @@ def _show_running():
     def _finish():
         stop.set()
         t.join(timeout=0.5)
-        os.write(1, b"\r\x1b[K")   # 清掉指示行，接后续结果/折叠摘要
+        sys.stdout.write("\r\x1b[K")   # 清掉指示行，接后续结果/折叠摘要
+        sys.stdout.flush()
 
     return _finish
 

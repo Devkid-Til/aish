@@ -6,7 +6,12 @@
 设计要点（见 docs/multi-platform-architecture.md）：
   - POSIX 是天然平台边界：macOS + Linux + 国产 OS（UOS/麒麟）都是 POSIX，共用一个实现；
     它们之间的差异（包管理器、shell 口味）是「数据级」，不是「平台级」。
-  - 包管理器 / 注入脚本 / 命令集是「数据」不是「行为」，放各平台包的数据文件里。
+  - 只有「行为」才抽象成 ABC（这里是 ShellBackend：pty.fork vs ConPTY，代码完全不同）。
+    其余能力是「数据」或「函数」，不设 ABC：
+      · 包管理器（detect/install/is_installable/is_installed）→ 数据（platform/*/packages.py），
+        通用算法在基础设施层 executor.py，靠 argv+match 字段区分。
+      · 命令分类（风险分级/缺失识别）→ 数据（platform/*/commands.py）+ executor.py。
+      · 平台上下文（os_desc/shell_desc）→ 各平台模块里的同名函数，facade 直接暴露。
 """
 
 from __future__ import annotations
@@ -49,51 +54,3 @@ class ShellBackend(ABC):
     @abstractmethod
     def close(self) -> None:
         """终止常驻 shell 并回收资源。"""
-
-
-class PackageManagers(ABC):
-    """包管理器：检测当前平台可用的管理器 + 安装/可装/已装/提供命令查询。"""
-
-    @abstractmethod
-    def detect(self) -> Optional[dict]:
-        """返回当前平台第一个可用的包管理器配置 dict，找不到返回 None。"""
-
-    @abstractmethod
-    def install_command(self, pkg: str) -> Optional[str]:
-        """给出安装某包的完整命令；无可用管理器返回 None。"""
-
-    @abstractmethod
-    def is_installable(self, pkg: str) -> bool:
-        """某命令是否可通过当前包管理器安装（只读，不真正安装）。"""
-
-    @abstractmethod
-    def is_installed(self, pkg: str) -> bool:
-        """某**包**是否已装在本机（包名≠命令名时也能查到）。"""
-
-    @abstractmethod
-    def provided_command(self, pkg: str) -> Optional[str]:
-        """推断刚装好的包提供的「真实命令名」（包名≠命令名是常态）。"""
-
-
-class CommandClassifier(ABC):
-    """命令分类：风险分级 + 命令缺失识别。"""
-
-    @abstractmethod
-    def assess_risk(self, command: str) -> object:
-        """对一条命令做风险分级（SAFE / WRITE / DANGEROUS）。"""
-
-    @abstractmethod
-    def missing_command(self, returncode: int, output: str) -> Optional[str]:
-        """从执行结果判断是否「命令未安装」，是则返回缺失命令名。"""
-
-
-class PlatformContext(ABC):
-    """平台上下文：OS/shell 描述 + 已装工具，注入 LLM。"""
-
-    @abstractmethod
-    def describe(self) -> str:
-        """返回一段简短上下文文本（OS/shell/cwd/git/已装工具/事实/归档）。"""
-
-    @abstractmethod
-    def shell_desc(self) -> str:
-        """当前 shell 描述（zsh/bash/PowerShell/cmd…）。"""
