@@ -291,3 +291,34 @@ def test_which_real_filters_zero_byte_store_stub(monkeypatch):
 
     monkeypatch.setattr(context.os.path, "getsize", lambda p: 104952)
     assert context.which_real("python3") == stub        # 真文件 → 正常返回
+
+
+# ---- Windows 分页器（prompt_toolkit 全屏分页，/o 委托给它）----
+
+def test_windows_pager_strips_ansi():
+    from aish.platform.windows import pager as wp
+    assert wp._strip_ansi("\x1b[1mhello\x1b[0m world") == "hello world"
+    assert wp._strip_ansi("\x1b[90mgray\x1b[0m") == "gray"
+    assert wp._strip_ansi("plain") == "plain"
+
+
+def test_windows_pager_builds_fullscreen_app(monkeypatch):
+    """show_paged 构造全屏 Application 并 run（真正 run 需 TTY，此处 stub）。"""
+    from aish.platform.windows import pager as wp
+    import prompt_toolkit
+
+    captured = {}
+
+    class FakeApp:
+        def __init__(self, **kw):
+            captured["kw"] = kw
+
+        def run(self):
+            captured["ran"] = True
+
+    monkeypatch.setattr(prompt_toolkit, "Application", FakeApp)
+    wp.show_paged("\x1b[1mcmd\x1b[0m\nline1\nline2")
+
+    assert captured.get("ran") is True
+    assert captured["kw"].get("full_screen") is True
+    assert captured["kw"].get("layout") is not None
