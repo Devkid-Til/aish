@@ -168,7 +168,7 @@ def test_run_persistent_captures_output_and_exit_code():
 
     class FakeProc:
         def __init__(self):
-            self.written = b""
+            self.written = ""
             self.alive = True
 
         def write(self, data):
@@ -181,9 +181,9 @@ def test_run_persistent_captures_output_and_exit_code():
     b._available = True
     b._proc = FakeProc()
     b._queue = queue.Queue()
-    # 脚本化读流：回显(吞) → C → 输出 → D;42
-    for c in (b"dir", b"\x1b]133;C;aid=1\x07", b"foo.txt\r\n",
-              b"\x1b]133;D;42;aid=1\x07"):
+    # 脚本化读流（pywinpty 3.0 的 read 返回 str）：回显(吞) → C → 输出 → D;42
+    for c in ("dir", "\x1b]133;C;aid=1\x07", "foo.txt\r\n",
+              "\x1b]133;D;42;aid=1\x07"):
         b._queue.put(c)
 
     code, out = b._run_persistent(
@@ -191,7 +191,7 @@ def test_run_persistent_captures_output_and_exit_code():
         output_tap=None, mask_output=False, fullscreen=False,
         tail_capture=False, log_file=None)
 
-    assert b._proc.written == b"dir\r"      # Windows 控制台 Enter = CR
+    assert b._proc.written == "dir\r"       # pywinpty write 收 str；Windows Enter = CR
     assert code == 42
     assert "foo.txt" in out
 

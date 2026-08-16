@@ -219,7 +219,7 @@ class WindowsShellBackend:
         self._parser.begin_command()
         self._parser.state = IN_PROMPT         # 吞掉探针命令的回显
         try:
-            self._proc.write(f" Write-Output {_PROBE}\r".encode())
+            self._proc.write(f" Write-Output {_PROBE}\r")
         except OSError:
             return False
         deadline = time.time() + _HANDSHAKE_TIMEOUT
@@ -228,7 +228,7 @@ class WindowsShellBackend:
             chunk = self._read(0.2)
             if not chunk:
                 continue
-            _, events = self._parser.feed(chunk.decode("utf-8", "replace"))
+            _, events = self._parser.feed(chunk)
             for kind, val in events:
                 if kind == "output":
                     captured += str(val)
@@ -297,7 +297,7 @@ class WindowsShellBackend:
         try:
             to_send = command
             # Windows 控制台 Enter = CR；pwsh 的 PSReadLine 以 \r 提交一行。
-            self._proc.write(to_send.encode("utf-8", "replace") + b"\r")
+            self._proc.write(to_send + "\r")
         except OSError:
             if overlay is not None:
                 overlay.exit()
@@ -316,16 +316,16 @@ class WindowsShellBackend:
                         break
                     continue
                 if overlay is not None:
-                    overlay.feed(chunk)
-                    _, events = self._parser.feed(chunk.decode("utf-8", "replace"))
+                    overlay.feed(chunk.encode("utf-8", "replace"))
+                    _, events = self._parser.feed(chunk)
                     visible = ""
                 elif mask_output:
-                    visible, events = self._parser.feed(chunk.decode("utf-8", "replace"))
+                    visible, events = self._parser.feed(chunk)
                     if echo and visible:
                         os.write(1, visible.encode("utf-8", "replace") + b"\r")
                     visible = ""
                 else:
-                    visible, events = self._parser.feed(chunk.decode("utf-8", "replace"))
+                    visible, events = self._parser.feed(chunk)
                 if output_tap is not None:
                     output_tap(chunk)
                 if log_fh is not None and visible:
@@ -379,7 +379,7 @@ class WindowsShellBackend:
                 data = os.read(0, 1024)
                 if not data:
                     break
-                self._proc.write(data)
+                self._proc.write(data.decode("utf-8", "replace"))
             except OSError:
                 break
 
@@ -409,7 +409,7 @@ class WindowsShellBackend:
         if self._proc is None:
             return
         try:
-            self._proc.write(b"\x03")
+            self._proc.write("\x03")
         except OSError:
             pass
 

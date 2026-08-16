@@ -25,7 +25,7 @@ dependencies = [
     "pyte>=0.8",
     # Windows 常驻 shell 的伪终端（ConPTY）：POSIX 用 pty.fork，Windows 无 fork/pty，
     # 用 pywinpty（Jupyter 团队维护的 ConPTY 绑定）起常驻 pwsh。仅 win32 安装。
-    'pywinpty>=2.0; sys_platform == "win32"',
+    'pywinpty>=3.0; sys_platform == "win32"',
 ]
 
 [project.optional-dependencies]
