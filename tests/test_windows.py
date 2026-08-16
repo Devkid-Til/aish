@@ -72,7 +72,7 @@ def test_is_installable_winget_match_form(monkeypatch):
     monkeypatch.setattr(executor.subprocess, "run", fake_run)
     # winget 的 check 走 match 输出正则（rc=0 但无结果也不可信）
     assert executor.is_installable("WindowsTerminal") is True
-    assert calls and calls[0][:3] == ["winget", "search", "--id"]
+    assert calls and calls[0][:2] == ["winget", "search"]  # 名称搜索（非 --id 精确匹配）
 
 
 def test_is_installable_winget_no_match(monkeypatch):

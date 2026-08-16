@@ -130,6 +130,7 @@ def copy_to_clipboard(text: str) -> bool:
         ["wl-copy"],                                 # Wayland
         ["xclip", "-selection", "clipboard"],        # X11
         ["xsel", "--clipboard", "--input"],          # X11 备选
+        ["clip"],                                    # Windows clip.exe（从 stdin 读）
     )
     for argv in candidates:
         if shutil.which(argv[0]):
