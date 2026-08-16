@@ -262,6 +262,7 @@ class OscParser:
             self.state = IN_CMD
         elif mark == "C":
             self.state = IN_OUTPUT
+            events.append(("output_start", True))   # 输出开始：Windows 端据此丢弃此前的回显
         elif mark == "D":
             # D 的第一个分号参数是退出码（可能是空/非数字——兜底 0）
             try:

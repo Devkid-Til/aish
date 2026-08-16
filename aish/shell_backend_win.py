@@ -177,7 +177,7 @@ class WindowsShellBackend:
             target=self._reader_loop, args=(self._stop_reader,), daemon=True)
         self._reader_thread.start()
 
-        self._drain_startup()
+        self._drain_startup(wait_prompt=True)
         self._available = self._handshake()
         self._parser = OscParser()
 
@@ -199,8 +199,20 @@ class WindowsShellBackend:
         except queue.Empty:
             return b""
 
-    def _drain_startup(self, quiet: float = 0.4) -> None:
-        """排空 pwsh 启动残留（banner/欢迎语等）直到静默，再重置解析器。"""
+    def _drain_startup(self, quiet: float = 0.4, wait_prompt: bool = False) -> None:
+        """排空 pwsh 启动残留（banner/欢迎语等）直到静默，再重置解析器。
+
+        wait_prompt=True 时：等首个提示符标记（A）出现才算「启动完成」——pwsh 的注入
+        （dot-source profile + PSReadLine 设置）比 0.4s 静默窗口慢，若只按静默判断，
+        初始 prompt 的 D;aid=0 会漏进握手探测、导致提前 frame_done。
+        """
+        if wait_prompt:
+            deadline = time.time() + 8.0
+            while time.time() < deadline:
+                chunk = self._read(0.2)
+                if chunk and "\x1b]133;A;" in chunk:
+                    break
+        # 再排静默（吃掉 prompt 之后的尾巴）
         while True:
             if not self._read(quiet):
                 break
@@ -233,6 +245,8 @@ class WindowsShellBackend:
             for kind, val in events:
                 if kind == "output":
                     captured += str(val)
+                elif kind == "output_start":
+                    captured = ""            # 输出真正开始：丢弃此前的回显
             if self._parser.frame_done:
                 return _PROBE in captured
         return False
@@ -344,6 +358,9 @@ class WindowsShellBackend:
                 for kind, val in events:
                     if kind == "cwd":
                         self._cwd = str(val)
+                    elif kind == "output_start":
+                        captured.clear()       # 输出真正开始：丢弃此前的回显
+                        captured_chars = 0
                     elif kind == "output" and capture:
                         captured.append(str(val))
                         captured_chars += len(str(val))
