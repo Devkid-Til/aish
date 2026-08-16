@@ -16,6 +16,7 @@ import subprocess
 from typing import List, Optional, Tuple
 
 from .config import BackendConfig
+from .context import which_real
 
 
 class LLMError(Exception):
@@ -424,7 +425,7 @@ def parse_interpretation(raw: str) -> Interpretation:
     # 3) 兜底：清理后首词是真实命令 → 命令；否则 → 回答
     cleaned = _clean_command(text)
     first = cleaned.split()[0] if cleaned.split() else ""
-    if first and shutil.which(first):
+    if first and which_real(first):
         return Interpretation("command", cleaned)
     return Interpretation("answer", text)
 

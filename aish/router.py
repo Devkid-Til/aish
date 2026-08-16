@@ -16,6 +16,8 @@ import re
 import shutil
 from enum import Enum
 
+from .context import which_real
+
 
 class Route(Enum):
     COMMAND = "command"        # 直接当 shell 命令执行
@@ -161,7 +163,7 @@ def classify(text: str) -> Route:
     # 例外：命令后面跟的是「疑问」而非操作数时（`tar 命令怎么用`、`git 怎么撤销`），
     #   用户是在「问」这个命令，不是要执行它——不直通，落到后面交给 AI 回答。
     rest = stripped[len(first_token):]
-    if shutil.which(first_token) is not None:      # 已安装的可执行文件
+    if which_real(first_token):      # 已安装的可执行文件（排除 Store 0 字节伪命令）
         if not _is_question_about(rest):
             return Route.COMMAND
         # 是提问：继续往下走（含中文 → NATURAL，英文问句 → UNKNOWN 交 LLM）

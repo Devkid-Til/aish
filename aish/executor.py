@@ -15,6 +15,8 @@ import subprocess
 from enum import Enum
 from typing import Optional, Tuple
 
+from .context import which_real
+
 
 def _ask(prompt: str) -> Optional[str]:
     """统一的用户输入：优雅处理 Ctrl+C / Ctrl+D。
@@ -726,8 +728,8 @@ def is_installable(pkg: str, timeout: int = 8) -> bool:
     本地状态是最权威、覆盖所有时序的事实源；只有两道闸都没命中，才落到远程
     「仓库里有没有这个包」探测（brew info 退出码 0 即可装）。
     """
-    if shutil.which(pkg):
-        return False                    # 闸1：命令已在本机 PATH → 已装，无需安装
+    if which_real(pkg):
+        return False                    # 闸1：命令已在本机 PATH（排除 Store 0 字节伪命令）→ 已装，无需安装
     if is_pkg_installed(pkg, timeout=timeout):
         return False                    # 闸2：包已装（包名≠命令名）→ 已装，无需安装
     pm = detect_pkg_manager()

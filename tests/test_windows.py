@@ -274,7 +274,7 @@ def test_which_real_filters_zero_byte_store_stub(monkeypatch):
     stub = r"C:\Users\x\AppData\Local\Microsoft\WindowsApps\python3.exe"
     monkeypatch.setattr(context.shutil, "which", lambda c: stub)
     monkeypatch.setattr(context.os.path, "getsize", lambda p: 0)
-    assert context._which_real("python3") == ""          # 0 字节伪文件 → 判不可用
+    assert context.which_real("python3") == ""          # 0 字节伪文件 → 判不可用
 
     monkeypatch.setattr(context.os.path, "getsize", lambda p: 104952)
-    assert context._which_real("python3") == stub        # 真文件 → 正常返回
+    assert context.which_real("python3") == stub        # 真文件 → 正常返回

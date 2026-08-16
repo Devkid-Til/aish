@@ -40,12 +40,12 @@ def _git_info(cwd: str) -> str:
         return ""
 
 
-def _which_real(command: str) -> str:
+def which_real(command: str) -> str:
     """shutil.which 的加固版：排除 Windows Store 的 0 字节「应用执行别名」伪命令。
 
     Windows 上 python3.exe 常是 Microsoft Store 的 0 字节伪可执行（App Execution Alias），
     运行会跳 Store / 空输出；shutil.which 会命中它，让 AI 误以为 python3 已装。0 字节
-    的可执行不可能是真命令，故直接判不可用。
+    的可执行不可能是真命令，故直接判不可用。macOS/Linux 无此伪文件，等价 shutil.which。
     """
     path = shutil.which(command)
     if not path:
@@ -66,7 +66,7 @@ def _available_tools() -> str:
         # Windows 工具（POSIX 上 which 查不到，自动跳过）
         "python", "winget", "scoop", "choco", "pwsh", "powershell",
     ]
-    installed = [c for c in candidates if _which_real(c)]
+    installed = [c for c in candidates if which_real(c)]
     return "、".join(installed) if installed else ""
 
 

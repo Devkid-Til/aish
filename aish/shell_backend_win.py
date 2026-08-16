@@ -459,8 +459,17 @@ def resolve_in_shell(word: str) -> str:
     kind = "none"
     try:
         # Get-Command 查全类型；无则静默返回空，CommandType 首项即身份。
-        cmd = (f"$c = Get-Command {word} -ErrorAction SilentlyContinue -CommandType All "
-               f"| Select-Object -First 1; if ($c) {{ $c.CommandType }}")
+        # 额外过滤 Store 0 字节伪命令：Application 类型若 Source 是 0 字节文件（App Execution
+        # Alias，如 python3.exe），判为 none——它「在 PATH 里」但不是真命令。
+        cmd = (
+            f"$c = Get-Command {word} -ErrorAction SilentlyContinue -CommandType All "
+            f"| Select-Object -First 1; "
+            f"if ($c) {{ "
+            f"  $isStub = $c.CommandType -eq 'Application' -and $c.Source -and "
+            f"            (Test-Path $c.Source) -and ((Get-Item $c.Source).Length -eq 0); "
+            f"  if (-not $isStub) {{ $c.CommandType }} "
+            f"}}"
+        )
         code, out = WindowsShellBackend.get().run(cmd, capture=True, echo=False)
         if code == 0 and out:
             kind = _PS_COMMAND_TYPE_MAP.get(out.strip(), "command")
