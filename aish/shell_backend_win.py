@@ -27,9 +27,10 @@ import threading
 import time
 from typing import List, Optional, Tuple
 
-# OscParser / _real_tty_size 是纯逻辑（shell_backend 顶部定义），直接复用。
-# 本模块由 shell_backend 末尾导入，届时这些符号已定义，无循环导入。
-from .shell_backend import OscParser, _real_tty_size, IN_PROMPT
+
+# OscParser/_real_tty_size/IN_PROMPT 从 shell_backend 惰性导入——但**不在顶部，而在文件末尾**
+# （见文件底部注释）：顶部 import 会在「直接 import 本模块」时与 shell_backend 底部的
+# win32 分派形成循环导入。放末尾后，无论哪种 import 顺序，双方符号都已定义、无环。
 
 _PROBE = "__AISH_PROBE_OK__"
 _HANDSHAKE_TIMEOUT = 3.0
@@ -471,3 +472,8 @@ def rehash_shell() -> None:
         WindowsShellBackend.get().run(cmd, capture=True, echo=False)
     except Exception:
         pass
+
+
+# 惰性补 import：放文件末尾而非顶部，避免循环导入（见文件顶部注释）。
+# 方法体里 OscParser/_real_tty_size/IN_PROMPT 的 LOAD_GLOBAL 在运行时才解析，届时已就位。
+from .shell_backend import OscParser, _real_tty_size, IN_PROMPT  # noqa: E402,F401
