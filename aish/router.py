@@ -17,6 +17,10 @@ import shutil
 from enum import Enum
 
 from .context import which_real
+from .platform_windows import (
+    COMMAND_PREFIXES as _WIN_COMMAND_PREFIXES,
+    SHELL_BUILTINS as _WIN_SHELL_BUILTINS,
+)
 
 
 class Route(Enum):
@@ -38,11 +42,7 @@ _COMMAND_PREFIXES = (
     "pip ", "python", "curl ", "wget ", "tar ", "zip ", "unzip ", "ps ",
     "kill ", "top", "df ", "du ", "head ", "tail ", "awk ", "sed ", "export ",
     "source ", ".", "./", "~", "|", ">", "<", "$(",
-    # ---- Windows / PowerShell 命令前缀（POSIX 上无害）----
-    "dir ", "del ", "copy ", "move ", "ren ", "rd ", "md ", "cls", "type ",
-    "Get-", "Set-", "Remove-", "New-", "Copy-", "Move-", "Write-", "Select-",
-    "ForEach-", "Where-", "Clear-", "Invoke-", "Test-", "Start-", "Stop-", "Out-",
-)
+) + _WIN_COMMAND_PREFIXES
 
 # 纯赋值 / 变量引用，是命令
 _ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
@@ -58,15 +58,7 @@ _SHELL_BUILTINS = {
     "ulimit", "wait", "trap", "kill", "let", "read", "printf", "getopts",
     "pushd", "popd", "dirs", "disown", "suspend", "builtin", "command",
     "times", "true", "false", ":", "fc", "bindkey", "zle", "setopt", "unsetopt",
-    # ---- PowerShell 内建/别名（POSIX 上无害；Windows 上让 dir/del/copy 等不靠 which 直通）----
-    "dir", "del", "erase", "copy", "move", "ren", "rename", "rd", "rmdir",
-    "md", "mkdir", "cls", "clear", "type", "where", "cat", "cp", "mv", "rm",
-    "Get-ChildItem", "Get-Content", "Get-Location", "Get-Process", "Get-Service",
-    "Get-Date", "Get-Command", "Get-Help", "Get-Alias", "Set-Location",
-    "Remove-Item", "Copy-Item", "Move-Item", "New-Item", "Write-Output",
-    "Write-Host", "Select-String", "ForEach-Object", "Where-Object", "Clear-Host",
-    "Test-Path", "Get-Item", "Invoke-WebRequest", "Set-ExecutionPolicy",
-}
+} | _WIN_SHELL_BUILTINS
 
 # 命令名形状：小写字母/数字开头，可含 . _ + -（如 ffmpeg、python3、docker-compose）
 _CMD_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9._+-]*$")

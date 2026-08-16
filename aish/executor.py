@@ -16,6 +16,12 @@ from enum import Enum
 from typing import Optional, Tuple
 
 from .context import which_real
+from .platform_windows import (
+    DANGEROUS_PATTERNS as _WIN_DANGEROUS_PATTERNS,
+    SAFE_COMMANDS as _WIN_SAFE_COMMANDS,
+    PKG_MANAGERS as _WIN_PKG_MANAGERS,
+    missing_command_windows,
+)
 
 
 def _ask(prompt: str) -> Optional[str]:
@@ -35,7 +41,7 @@ class Risk(Enum):
     DANGEROUS = "danger"   # 高危：rm -rf, dd, mkfs, 删库, fork bomb...
 
 
-# 高危命令特征
+# 高危命令特征（POSIX 部分；Windows 部分在 platform_windows.py）
 _DANGEROUS_PATTERNS = [
     r"\brm\s+(-[a-zA-Z]*[rf][a-zA-Z]*\s+)?/",   # rm 根目录
     r"\brm\s+-[a-zA-Z]*[rf]",                    # rm -rf / rm -f
@@ -46,15 +52,7 @@ _DANGEROUS_PATTERNS = [
     r"\bDROP\s+TABLE\b",                          # 删表（不区分大小写另处理）
     r"\bmkfs\.",                                  # 各种文件系统格式化
     r">\s*/dev/sd[a-z]",                          # 写裸设备
-    # ---- Windows 高危命令（POSIX 上不出现，无害；Windows 上兜住 cmd/PowerShell 破坏面）----
-    r"\bRemove-Item\b[^\r\n]*-(Recurse|Force)",   # PowerShell 递归/强删（rm -rf 的 cmdlet 原形）
-    r"\bdel\s+/[sq]",                             # cmd 删除（del /s /q）
-    r"\brd\s+/[sq]",                              # cmd 删目录（rd /s /q）
-    r"\bformat\s+[a-z]:",                         # 格式化磁盘（format c:）
-    r"\bdiskpart\b",                              # 磁盘分区工具
-    r"\bStop-Computer\b",                         # 关机
-    r"\bRestart-Computer\b",                      # 重启
-]
+] + _WIN_DANGEROUS_PATTERNS
 
 # 只读安全命令白名单（首词匹配）。
 # 注意：绝不能包含「命令包装器」（env/xargs/nice/stdbuf/timeout/nohup/watch/sudo...）——
@@ -64,12 +62,7 @@ _SAFE_COMMANDS = {
     "tail", "grep", "find", "which", "whoami", "date", "uname", "history",
     "printenv", "wc", "file", "stat", "tree", "hostname", "uptime",
     "git status", "git log", "git diff", "git branch", "git show",
-    # ---- Windows 只读命令 / cmdlet（POSIX 上不出现，无害）----
-    "dir", "type", "where", "findstr", "tasklist", "systeminfo",
-    "Get-ChildItem", "Get-Content", "Get-Location", "Get-Process", "Get-Service",
-    "Get-Date", "Get-Command", "Get-History", "Get-Help", "Get-Alias",
-    "Select-String", "Write-Output", "Test-Path", "Get-Item",
-}
+} | _WIN_SAFE_COMMANDS
 
 # 命令包装器：首词是个"运行别的命令"的壳。对其分级必须剥掉壳、取真实命令重新判。
 # 否则 `env sh`、`xargs rm` 会因壳被判只读而漏过。sudo 同理：sudo vim 的真身是 vim。
@@ -524,15 +517,9 @@ def missing_command(returncode: int, output: str) -> Optional[str]:
     out = output or ""
 
     # Windows PowerShell「命令不存在」：按输出特征识别（rc 不可靠，不卡 rc）。
-    m = re.search(
-        r"(?:the term|无法将)\s*['\"“「]?([A-Za-z0-9_.+-]+)['\"”」]?\s*(?:is not recognized|识别为)",
-        out, re.IGNORECASE)
-    if m:
-        return m.group(1)
-    if "CommandNotFoundException" in out:
-        m = re.search(r"['\"]([A-Za-z0-9_.+-]+)['\"]", out)
-        if m:
-            return m.group(1)
+    miss = missing_command_windows(out)
+    if miss:
+        return miss
 
     # POSIX「命令不存在」：rc=127 + "command not found"
     if returncode != 127:
@@ -613,46 +600,7 @@ _PKG_MANAGERS = [
         "check": ["apk", "info", "--description", "{pkg}"],
         "installed": [["apk", "info", "-e", "{pkg}"]],  # -e 仅判包是否已装
     },
-    # ---- Windows 包管理器（POSIX 上 shutil.which 查不到，自动跳过）----
-    # winget 的 search/list 无结果也可能 rc=0，故 check/installed 都用 match 输出正则。
-    # winget 包 id 不透明（Microsoft.WindowsTerminal），无法从 id 反推命令名 → provided 缺省，
-    # package_provided_command 对 winget 返回 None，交 LLM 兜底（包名≠命令名在 winget 少见）。
-    {
-        "name": "winget",
-        "install": "winget install --id {pkg}",
-        "check": {
-            "argv": ["winget", "search", "--id", "{pkg}"],
-            "match": r"{pkg}",
-        },
-        "installed": [{
-            "argv": ["winget", "list", "--id", "{pkg}"],
-            "match": r"{pkg}",
-        }],
-    },
-    # scoop：用户态（免管理员），最像 Homebrew。命令名≈包名，shims 在 ~/scoop/shims。
-    {
-        "name": "scoop",
-        "install": "scoop install {pkg}",
-        "check": {
-            "argv": ["scoop", "search", "{pkg}"],
-            "match": r"{pkg}",
-        },
-        "installed": [{
-            "argv": ["scoop", "list", "{pkg}"],
-            "match": r"^{pkg}\s",
-        }],
-    },
-    # choco：需管理员。命令名≈包名，shims 在 %ChocolateyInstall%\bin。
-    {
-        "name": "choco",
-        "install": "choco install {pkg}",
-        "check": ["choco", "search", "{pkg}", "--exact"],   # --exact 精确查，rc=0 即存在
-        "installed": [{
-            "argv": ["choco", "list", "--local-only", "{pkg}"],
-            "match": r"^{pkg}\s",
-        }],
-    },
-]
+] + _WIN_PKG_MANAGERS
 
 
 def detect_pkg_manager() -> Optional[dict]:
