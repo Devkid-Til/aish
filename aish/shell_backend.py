@@ -34,35 +34,18 @@ try:
 except ImportError:
     _pty = None
 
-# OSC 序列边界：以 ESC ] 开始，以 BEL(\x07) 或 ESC \ 终止。
-_ESC = "\x1b"
-_OSC_START = "\x1b]"
-_BEL = "\x07"
-_ST = "\x1b\\"
+# OSC 分帧纯逻辑（OscParser/帧状态/终端尺寸）抽到 osc.py（基础设施层，两平台共用）。
+# 此处 re-export 保持 `from aish.shell_backend import OscParser / IN_PROMPT` 等旧路径可用。
+from .osc import (
+    OscParser, IDLE, IN_PROMPT, IN_CMD, IN_OUTPUT, _real_tty_size,
+    _ESC, _OSC_START, _BEL, _ST,
+)
 
-# 帧段（第二层状态机的状态）：
-IDLE = "idle"            # 帧外（命令刚结束/尚未开始）
-IN_PROMPT = "prompt"     # A→B：shell 自己的提示符段——不回显不捕获（否则与 aish 提示符重复）
-IN_CMD = "cmd"           # B→C：命令回显/行编辑控制序列——回显但不进干净输出
-IN_OUTPUT = "output"     # C→D：干净输出——回显 + 捕获
 
 # 窗口尺寸变化信号（仅 POSIX；Windows 无此信号）。命令运行期间用它即时同步 pty 尺寸。
 _SIGWINCH = getattr(_signal, "SIGWINCH", None)
 
 
-def _real_tty_size() -> Tuple[int, int]:
-    """读真终端 (rows, cols)。非 TTY 时给一个合理兜底（80×24），绝不返回 0×0。
-
-    全屏程序（vim/top）拿 0×0 会按 80×24 兜底、不换行——aish 的 pty 必须与真终端
-    尺寸一致，pyte 内存屏也用同一尺寸，三者对齐渲染才不错位。
-    """
-    try:
-        sz = os.get_terminal_size(1)         # 以 stdout 为准（aish 输出到它）
-        if sz.columns > 0 and sz.lines > 0:
-            return sz.lines, sz.columns
-    except OSError:
-        pass
-    return 24, 80
 
 
 def _set_winsize(fd: int, rows: int, cols: int) -> None:
@@ -95,209 +78,6 @@ def _wrap_line_interactive(command: str) -> str:
             f"stty -echo 2>/dev/null; (exit $__aish_rc)")
 
 
-class OscParser:
-    """OSC 133/OSC 7 增量解析器：feed(字节串) → 切出帧段与事件。
-
-    用法：循环里 select 读 pty master，把 chunk 喂给 feed()；它返回本 chunk 里
-    「可见输出段（按帧过滤）」与「发生的事件列表」（退出码/cwd/帧结束）。
-
-    两层状态机：
-      第一层(字节拆分)：GROUND 遇 ESC]→收集 OSC，直到 BEL 或 ESC\\ 得完整 payload。
-      第二层(帧语义)：对完整 OSC payload 分类，驱动 IDLE/IN_PROMPT/IN_CMD/IN_OUTPUT 迁移，
-                     并据此决定每段可见字节「回显吗、捕获吗」。
-    """
-
-    def __init__(self) -> None:
-        # 第一层：OSC 收集态
-        self._in_osc = False          # 是否正在收集一条 OSC 序列
-        self._osc_buf = ""            # 已收集的 OSC 内容（不含起始 ESC]）
-        self._osc_esc_pending = False # OSC 收集中段尾遇到孤立 ESC（可能是 ST 前半）
-        self._esc_pending = False     # GROUND 态刚收到一个 ESC，等下一字节判断是不是 OSC/转义
-        # 第二层：帧语义态
-        self.state = IDLE
-        self.exit_code: Optional[int] = None   # 最近一帧 D;<code> 的退出码
-        self.cwd: Optional[str] = None         # 最近 OSC 7 报的工作目录（已剥 host）
-        self.frame_done = False                # 收到合法 D（带 aid）置真
-
-    def begin_command(self) -> None:
-        """发起一条命令前调用：清上一帧结果。帧边界由带 aid 的 A/C/D 标记驱动，
-        解析器无需记期望 aid（逐命令重置下，命令边界本身即足够）。"""
-        self.exit_code = None
-        self.frame_done = False
-
-    # ---- 主入口 ----
-
-    def feed(self, data: str) -> Tuple[str, List[Tuple[str, object]]]:
-        """喂一段字节流，返回 (本段应回显的可见文本, 事件列表)。
-
-        事件：(kind, value)，kind ∈ {"exit", "cwd", "frame_done", "output"}。
-        "output" 事件的 value 是捕获进干净输出的文本段（IN_OUTPUT 段）。
-        """
-        echo_parts: List[str] = []
-        events: List[Tuple[str, object]] = []
-        i = 0
-        n = len(data)
-        while i < n:
-            ch = data[i]
-            if self._in_osc:
-                # 段首：上一段 OSC 收集到一半以孤立 ESC 结尾（疑似 ST 前半被拆）
-                if self._osc_esc_pending:
-                    self._osc_esc_pending = False
-                    if ch == "\\":
-                        # 确认是 ST：收尾这条 OSC
-                        self._handle_osc(self._osc_buf, echo_parts, events)
-                        self._in_osc = False
-                        self._osc_buf = ""
-                        i += 1
-                        continue
-                    # 不是 \：那条 OSC 非法作废；当前 ch 按 OSC 收集态重新判
-                # OSC 收集态：直到 BEL 或 ESC\ 收尾
-                if ch == _BEL:
-                    self._handle_osc(self._osc_buf, echo_parts, events)
-                    self._in_osc = False
-                    self._osc_buf = ""
-                elif ch == _ESC:
-                    if i + 1 < n and data[i + 1] == "\\":
-                        # 完整 ST（ESC\）收尾
-                        self._handle_osc(self._osc_buf, echo_parts, events)
-                        self._in_osc = False
-                        self._osc_buf = ""
-                        i += 1                  # 连同 \ 一起消费
-                    elif i + 1 >= n:
-                        # ESC 是段尾：可能是被拆到下次 read 的 ST 前半——先不累积，
-                        # 标记待决，下次 feed 若是 \ 则收尾，否则这条 OSC 作废。
-                        self._osc_esc_pending = True
-                    else:
-                        # ESC 后不是 \：非法 OSC 内容，作废本条，重回 GROUND 重新判
-                        self._in_osc = False
-                        self._osc_buf = ""
-                        continue                # 不消费 ch，按 GROUND 重处理这个 ESC
-                else:
-                    self._osc_buf += ch
-                i += 1
-                continue
-            # GROUND 态
-            if self._esc_pending:
-                # 上一段尾是个孤立 ESC：现在看这段首字节是不是 ]
-                if ch == "]":
-                    self._in_osc = True
-                    self._osc_buf = ""
-                else:
-                    # 不是 OSC：那 ESC 是别的转义序列开头（CSI 等），原样当可见输出
-                    self._emit_visible(_ESC, echo_parts, events)
-                    # 当前 ch 仍需按 GROUND 重新处理
-                    self._esc_pending = False
-                    continue
-                self._esc_pending = False
-                i += 1
-                continue
-            if ch == _ESC:
-                if i + 1 < n:
-                    if data[i + 1] == "]":
-                        self._in_osc = True
-                        self._osc_buf = ""
-                        i += 2
-                        continue
-                    # 其它转义（CSI/字符集等）：ESC 与后续都当可见输出
-                    self._emit_visible(ch, echo_parts, events)
-                    i += 1
-                    continue
-                # ESC 是本段最后一字节：记下，等下段判断（跨 read 边界的 OSC 头）
-                self._esc_pending = True
-                i += 1
-                continue
-            # 普通可见字节
-            self._emit_visible(ch, echo_parts, events)
-            i += 1
-        return "".join(echo_parts), events
-
-    # ---- 内部 ----
-
-    def _emit_visible(self, text: str, echo_parts: List[str],
-                      events: List[Tuple[str, object]]) -> None:
-        """按当前帧段决定这段可见字节：回显吗？捕获进干净输出吗？"""
-        if self.state == IN_PROMPT:
-            return                                # shell 自己的提示符：不回显不捕获
-        echo_parts.append(text)                   # IN_CMD / IN_OUTPUT / IDLE：回显
-        if self.state == IN_OUTPUT:
-            events.append(("output", text))       # 只有干净输出段进捕获
-
-    def _handle_osc(self, payload: str, echo_parts: List[str],
-                    events: List[Tuple[str, object]]) -> None:
-        """处理一条完整 OSC payload（已去掉 ESC] 与终止符）。OSC 序列本身永不回显。"""
-        if payload.startswith("133;"):
-            self._handle_133(payload[4:], events)
-        elif payload.startswith("7;"):
-            self._handle_osc7(payload[2:], events)
-        # 其它 OSC（设标题等）：不影响帧状态，也不回显（控制序列不是给人看的）
-
-    def _handle_133(self, body: str, events: List[Tuple[str, object]]) -> None:
-        """解析 133;<X>[;params]，驱动帧迁移。params 里可能带 aid=<seq>。
-
-        设计：aish 驱动 shell 时 PS1 为空、无 readline 输入——命令不回显、无 B 段，
-        真实帧是 C(输出开始)→D(结束)。B/A 仅作状态记录，退出码唯一权威是 D。
-        只认**带 aid 的标记**（aish 注入的都带 aid=<seq>）；命令输出里伪造/回放的
-        无 aid 133 序列（cat 日志、终端录屏）一律忽略，不驱动帧——既不丢退出码，
-        也不会把帧提前关掉截断输出。
-        """
-        parts = body.split(";")
-        mark = parts[0]
-        params = {}
-        for p in parts[1:]:
-            if "=" in p:
-                k, v = p.split("=", 1)
-                params[k] = v
-        aid = params.get("aid")
-        # 帧切换只看「带 aid 的标记」（aish 注入的标记都带 aid=<seq>）。不带 aid 的
-        # 133 序列一律视为命令输出里的伪造/杂音（cat 日志、终端回放等），忽略不驱动帧。
-        # 因 aish 驱动时 PS1 为空、无 readline，每个 OscParser 只服务一条命令、重置后
-        # 就处在「等 C」的状态——帧边界本身（A/C/D）已足够切换，无需也不做 aid 自学习
-        # （自学习是跨命令复用解析器时的陈旧防护；逐命令重置下它反而会被上一条命令
-        #  残留的 A;aid=<prev> 带偏——那才是真正的失同步挂死根源）。
-        if aid is None:
-            return
-        if mark == "A":
-            self.state = IN_PROMPT
-        elif mark == "B":
-            self.state = IN_CMD
-        elif mark == "C":
-            self.state = IN_OUTPUT
-            events.append(("output_start", True))   # 输出开始：Windows 端据此丢弃此前的回显
-        elif mark == "D":
-            # D 的第一个分号参数是退出码（可能是空/非数字——兜底 0）
-            try:
-                self.exit_code = int(parts[1]) if len(parts) > 1 else 0
-            except ValueError:
-                self.exit_code = 0
-            self.state = IDLE
-            self.frame_done = True
-            events.append(("exit", self.exit_code))
-            events.append(("frame_done", True))
-
-    def _handle_osc7(self, body: str, events: List[Tuple[str, object]]) -> None:
-        """解析 7;file://host/path，只取 path（剥掉 file://host）。
-
-        兼容两种形态：
-          POSIX   file://hostname/usr/local    → /usr/local（第一个 / 之后是 path）
-          Windows file://hostnameC:\\Users\\x  → C:\\Users\\x（反斜杠，无 /，找盘符 [字母]:）
-        """
-        if body.startswith("file://"):
-            rest = body[len("file://"):]
-            slash = rest.find("/")
-            if slash >= 0:
-                path = rest[slash:]            # POSIX：第一个 / 之后是 path
-            else:
-                # Windows 盘符路径（反斜杠，无 /）：找第一个「字母:」作为 path 起点
-                path = ""
-                for i in range(len(rest) - 1):
-                    if rest[i].isalpha() and rest[i + 1] == ":":
-                        path = rest[i:]
-                        break
-        else:
-            path = body
-        if path:
-            self.cwd = path
-            events.append(("cwd", path))
 
 
 # ============================================================================
