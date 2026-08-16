@@ -19,11 +19,13 @@ if is_windows():
     from .windows.shell import (
         run_persistent, backend_cwd, prewarm, resolve_in_shell, rehash_shell,
     )
+    from .windows.context import os_desc, shell_desc
 else:
     from .posix.shell import PosixShellBackend as ShellBackend
     from .posix.shell import (
         run_persistent, backend_cwd, prewarm, resolve_in_shell, rehash_shell,
     )
+    from .posix.context import os_desc, shell_desc
 
 
 def get_backend():
@@ -33,5 +35,6 @@ def get_backend():
 
 __all__ = [
     "ShellBackend", "run_persistent", "backend_cwd", "prewarm",
-    "resolve_in_shell", "rehash_shell", "get_backend", "is_windows",
+    "resolve_in_shell", "rehash_shell", "os_desc", "shell_desc",
+    "get_backend", "is_windows",
 ]

@@ -7,8 +7,6 @@
 
 from __future__ import annotations
 
-import os
-
 
 class C:
     """ANSI 颜色/样式常量。用法：f"{C.RED}错误{C.RESET}"。"""
@@ -19,25 +17,3 @@ class C:
     GRAY = "\033[90m"
     BOLD = "\033[1m"
     RESET = "\033[0m"
-
-
-def enable_vt_processing() -> None:
-    """Windows 旧控制台默认不解析 ANSI 转义（VT 序列），彩色输出会显示成原始 `[90m` 等。
-
-    Windows 10+ 的控制台其实支持 VT，但需显式开 ENABLE_VIRTUAL_TERMINAL_PROCESSING 标志。
-    prompt_toolkit 初始化时会开，但 aish 的 banner 与命令输出早于它、且走 os.write 直写
-    stdout，故在入口处主动开一次，保证全程彩色正常。POSIX 上 no-op（终端本就解析 ANSI）。
-    """
-    if os.name != "nt":
-        return
-    try:
-        import ctypes
-        kernel32 = ctypes.windll.kernel32
-        ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004
-        for handle_id in (-11, -12):            # STD_OUTPUT_HANDLE / STD_ERROR_HANDLE
-            handle = kernel32.GetStdHandle(handle_id)
-            mode = ctypes.c_uint32()
-            if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
-                kernel32.SetConsoleMode(handle, mode.value | ENABLE_VIRTUAL_TERMINAL_PROCESSING)
-    except Exception:
-        pass

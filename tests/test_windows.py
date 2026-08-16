@@ -125,13 +125,12 @@ def test_classify_windows_builtins():
 # ---- context：Windows shell 识别----
 
 def test_shell_desc_windows(monkeypatch):
-    from aish import context
-    monkeypatch.setattr(context.platform, "system", lambda: "Windows")
+    from aish.platform.windows import context as wctx
     monkeypatch.delenv("PSModulePath", raising=False)
     monkeypatch.setenv("COMSPEC", "C:\\Windows\\System32\\cmd.exe")
-    assert context._shell_desc() == "cmd.exe"
+    assert wctx.shell_desc() == "cmd.exe"
     monkeypatch.setenv("PSModulePath", "C:\\Program Files\\PowerShell\\7\\Modules")
-    assert context._shell_desc() == "PowerShell"
+    assert wctx.shell_desc() == "PowerShell"
 
 
 # ---- Windows 后端：回显抑制状态机（核心设计）----

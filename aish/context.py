@@ -9,10 +9,11 @@
 from __future__ import annotations
 
 import os
-import platform
 import shutil
 import subprocess
 from pathlib import Path
+
+from .platform import os_desc, shell_desc
 
 
 def _git_info(cwd: str) -> str:
@@ -70,32 +71,12 @@ def _available_tools() -> str:
     return "、".join(installed) if installed else ""
 
 
-def _shell_desc() -> str:
-    """当前 shell 描述：POSIX 取 $SHELL；Windows 无 $SHELL，用 $PSModulePath/COMSPEC 判断。"""
-    if platform.system() == "Windows":
-        # PowerShell 会设 $PSModulePath（5.1 与 7+ 都有）；否则退回 cmd（COMSPEC）。
-        if os.environ.get("PSModulePath"):
-            return "PowerShell"
-        return os.environ.get("COMSPEC", "").split("\\")[-1] or "cmd"
-    return os.environ.get("SHELL", "").split("/")[-1] or "sh"
-
-
 def collect() -> str:
     """汇总上下文为一段简短文本，供拼进 system prompt。"""
     lines = []
 
-    # 系统 / shell
-    os_name = platform.system()  # Darwin / Linux / Windows
-    if os_name == "Darwin":
-        os_desc = f"macOS {platform.mac_ver()[0]}"
-    elif os_name == "Linux":
-        os_desc = "Linux"
-    elif os_name == "Windows":
-        os_desc = f"Windows {platform.release()}"
-    else:
-        os_desc = os_name
-    shell = _shell_desc()
-    lines.append(f"操作系统：{os_desc}；shell：{shell}")
+    # 系统 / shell（平台层提供）
+    lines.append(f"操作系统：{os_desc()}；shell：{shell_desc()}")
 
     # 当前目录（用 ~ 缩短家目录）；优先常驻 shell 的 cwd（cd 跟随）
     cwd = _aish_cwd()
