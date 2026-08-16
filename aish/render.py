@@ -135,8 +135,10 @@ def copy_to_clipboard(text: str) -> bool:
     for argv in candidates:
         if shutil.which(argv[0]):
             try:
-                proc = subprocess.run(argv, input=text,
-                                      capture_output=True, text=True, timeout=5)
+                # 显式 UTF-8 字节：text=True 会用 locale 默认编码（中文 Windows 是 GBK），
+                # clip.exe 却按 UTF-8 读 stdin → 中文乱码。UTF-8 字节对 pbcopy/clip 等都正确。
+                proc = subprocess.run(argv, input=text.encode("utf-8"),
+                                      capture_output=True, timeout=5)
                 if proc.returncode == 0:
                     return True
             except (OSError, subprocess.TimeoutExpired):
