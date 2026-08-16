@@ -126,6 +126,23 @@ def test_is_pkg_installed_winget_case_insensitive(monkeypatch):
     assert executor.is_pkg_installed("ffmpeg") is True
 
 
+def test_is_pkg_installed_winget_exact_name_match(monkeypatch):
+    """精确匹配 Name 列：单字母 a 不能命中名字含 a 的包（Obsidian）。"""
+    from aish import executor
+
+    monkeypatch.setattr(executor.shutil, "which", lambda n: "winget" if n == "winget" else None)
+
+    class FakeProc:
+        returncode = 0
+        stdout = "FFmpeg  Gyan.FFmpeg  9.0  winget\nObsidian  Obsidian.Obsidian  1.0  winget\n"
+
+    monkeypatch.setattr(executor.subprocess, "run", lambda argv, **kw: FakeProc())
+    executor.init_installed_cache()
+    assert executor.is_pkg_installed("ffmpeg") is True       # 精确命中 FFmpeg
+    assert executor.is_pkg_installed("Obsidian") is True     # 精确命中 Obsidian
+    assert executor.is_pkg_installed("a") is False           # 不是包名，不子串命中
+
+
 # ---- 风险模型：Windows 命令----
 
 def test_assess_risk_windows_dangerous():

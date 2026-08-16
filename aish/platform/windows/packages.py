@@ -21,7 +21,9 @@ PKG_MANAGERS = [
         },
         "installed": [{
             "argv": ["winget", "list", "{pkg}"],
-            "match": r"{pkg}",
+            # 精确匹配 Name 列（行首 + 空白）：枚举全集后按名精确匹配。子串匹配会让
+            # 单字母 "a" 命中所有名字含 a 的包（Obsidian 等）→ 误判「已装」。
+            "match": r"^{pkg}\s",
         }],
     },
     # scoop：用户态（免管理员），最像 Homebrew。命令名≈包名，shims 在 ~/scoop/shims。
