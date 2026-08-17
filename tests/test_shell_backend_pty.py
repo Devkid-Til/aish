@@ -555,3 +555,57 @@ def test_terminal_query_answered_back_to_pty(backend):
     assert code == 0
     assert "GOT:1b5b313b3152" in out          # \x1b[1;1R 的 hex
 
+
+def test_run_captured_tty_forwards_stdin():
+    """回落路径 run_captured_tty(interactive_stdin=True)：把 aish fd0 的按键转发进 pty。
+
+    场景二回归：用户自己 ssh 进远端时，按键必须逐键转发进 pty（raw 模式），否则远端
+    交互「敲不进去」。用一个读 stdin 并回显的子进程验证字节确被转发（预填 fd0，
+    转发循环读到即送进 pty，字节缓冲在 pty 里直到子进程读取——时序无关、确定性）。
+    """
+    from aish.prompt import run_captured_tty
+    r, w = os.pipe()
+    old_stdin = os.dup(0)
+    try:
+        os.dup2(r, 0)
+        os.write(w, b"typed-line-xyz\n")
+        code, out = run_captured_tty(
+            "python3 -c 'import sys; v=sys.stdin.readline().rstrip(\"\\n\"); print(\"GOT:\"+v)'",
+            interactive_stdin=True)
+    finally:
+        os.dup2(old_stdin, 0)
+        os.close(old_stdin)
+        os.close(r)
+        os.close(w)
+    assert code == 0
+    assert "GOT:typed-line-xyz" in out
+
+
+def test_run_captured_tty_restores_termios_after_interactive():
+    """回落路径交互命令结束后，主进程终端 termios 的关键位（ECHO/ICANON）恢复原样。
+
+    场景二回归：raw 模式残留会让用户退回 aish 后「输入不回显、光标乱跑」。fd 0 必须
+    是真 tty（pty slave）才会走 _enter_raw_stdin 的 raw 分支——用独立 pty 驱动。用
+    `echo done`（不读 stdin）验证 finally 的还原路径，避免喂入时序依赖。
+    """
+    import pty as _pty_mod
+    import termios
+    from aish.prompt import run_captured_tty
+    m, s = _pty_mod.openpty()
+    old_stdin = os.dup(0)
+    try:
+        os.dup2(s, 0)                          # fd 0 → 真 tty，触发 raw 分支
+        before = termios.tcgetattr(0)
+        code, out = run_captured_tty("echo done", interactive_stdin=True)
+        after = termios.tcgetattr(0)
+    finally:
+        os.dup2(old_stdin, 0)
+        os.close(old_stdin)
+        os.close(m)
+        os.close(s)
+    assert code == 0
+    # 只断言影响「输入不回显/光标乱跑」的关键位，不比整值相等——PENDIN 等驱动状态位
+    # 会因 termios 模式切换本身而合法变化，与代码是否还原无关。
+    assert bool(after[3] & termios.ECHO) == bool(before[3] & termios.ECHO)
+    assert bool(after[3] & termios.ICANON) == bool(before[3] & termios.ICANON)
+

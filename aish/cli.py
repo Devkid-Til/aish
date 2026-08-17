@@ -94,6 +94,8 @@ def repl(cfg: BackendConfig) -> None:
     memory = _build_memory()   # REPL 常驻进程 → 内存态热窗口 + 本地冷层归档
     from .prompt import build_prompt
     from .input import read_line, read_line_prefill, _get_session
+    from .suggest import trigger_prediction
+    trigger_prediction(cfg, memory)   # 启动首屏：预测第一条「下一步命令」（历史兜底即时，LLM 异步）
     prefill = ""        # Ctrl+C 后待恢复的半截输入
     while True:
         try:
@@ -137,6 +139,7 @@ def repl(cfg: BackendConfig) -> None:
             if handled:
                 continue
             handle_input(line, cfg, memory)
+            trigger_prediction(cfg, memory)   # 命令跑完 → 预测下一步（下一空提示符浮现幽灵）
         except KeyboardInterrupt:
             # Ctrl+C 在处理过程中（AI 思考/查证/子进程探测等，非提示符、非运行中命令——
             # 运行中命令由后端内部拦截返回 130）：取消当前操作、回到提示符，不退出 REPL。

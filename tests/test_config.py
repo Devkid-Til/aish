@@ -199,6 +199,7 @@ def test_load_settings_defaults_and_override(monkeypatch, tmp_path):
         "max_facts": 50, "max_fact_len": 200,
         "keep_session_logs": 20, "keep_history_files": 30,
         "readonly_whitelist": m._DEFAULT_READONLY,
+        "predict_next_command": True, "suggest_candidates": 3,
     }
     assert m.SETTINGS_FILE.exists()              # 自举落盘
     m.SETTINGS_FILE.write_text('{"max_look_rounds": 8, "max_total_actions": -1}',

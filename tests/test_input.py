@@ -166,6 +166,18 @@ def test_remove_last_history_pops_exit(monkeypatch):
         inp._history = None
 
 
+def test_record_history_appends(monkeypatch):
+    """record_history 把已执行命令追加进历史（供 agent 补记，与手敲同一份历史）。"""
+    monkeypatch.setattr(inp, "load_settings", lambda: {"persist_history": False})
+    inp._history = None
+    try:
+        inp.record_history("git status")
+        inp.record_history("ls -la")
+        assert inp.history_strings() == ["git status", "ls -la"]
+    finally:
+        inp._history = None
+
+
 # ---- 历史落盘 + 脱敏门禁（persist_history）----
 
 def test_get_history_persist_false_is_inmemory(monkeypatch):

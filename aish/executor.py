@@ -364,6 +364,29 @@ def is_unbounded_session_command(command: str) -> bool:
     return first in _LINE_INTERACTIVE_COMMANDS
 
 
+# ssh 家族里「会向用户索要输入但**有自然终点**」的命令：host-key 确认 / 密码 / 口令都
+# 需要把用户按键转发进 pty（否则命令永久挂起等输入、且 `_show_running` 计时一直走），
+# 但它们拷完/装完即退、不是无界会话——故**单独一类**，只驱动 stdin 转发 + 实时回显，
+# 不进 is_unbounded_session_command（那会误建会话日志 + 尾部环形缓冲，把长输出截断）。
+_PROMPT_INTERACTIVE_COMMANDS = {"scp", "rsync", "ssh-copy-id", "ssh-add", "sshfs"}
+
+
+def needs_stdin_forwarding(command: str) -> bool:
+    """命令是否需要把用户按键转发进 pty：行式交互（ssh/telnet/REPL/su）+ ssh 家族索输入命令。
+
+    与 is_line_interactive_command 的差别：本函数额外覆盖 _PROMPT_INTERACTIVE_COMMANDS
+    （scp/rsync/ssh-copy-id/ssh-add/sshfs）——它们不是无界会话，但同样会向用户索要
+    host-key/密码/口令，stdin 不转发就会挂死等输入。供 run_captured 判断「要不要
+    interactive_stdin + 实时回显」，不参与 is_unbounded_session_command 的判定。
+    """
+    if is_line_interactive_command(command):
+        return True
+    tokens = _unwrap(command.strip().split())
+    if not tokens:
+        return False
+    return tokens[0] in _PROMPT_INTERACTIVE_COMMANDS
+
+
 # ssh 的「值旗标」（后跟一个独立参数的选项）——解析「host 之后还有没有远程命令」
 # 时要连值一起跳过。连体形式（-p2222）不在此列：直接整词跳过即可。
 _SSH_VALUE_FLAGS = {"-B", "-b", "-c", "-D", "-E", "-F", "-I", "-i", "-J",
@@ -473,14 +496,22 @@ def run_captured(command: str, display=None, use_tty: bool = True) -> Tuple[int,
         #   密码提示（sudo/su/doas）：行式交互 + mask_output 遮罩（密码不留痕）。
         # display 非空 → echo=False 走 display 折叠（AI 探查）。
         import os as _os
+        # 交互命令分类**先于**后端选择计算（回落独立 pty 也要用 interactive 转发 stdin，
+        # 否则 AISH_NO_PERSISTENT_SHELL 或后端异常时交互命令拿不到 stdin 转发 → 挂死）。
+        fullscreen = is_fullscreen_command(command)
+        line_interactive = is_line_interactive_command(command)
+        unbounded = is_unbounded_session_command(command)
+        prompt_forward = needs_stdin_forwarding(command)  # 行式交互 + ssh 家族索输入
+        password = needs_password_prompt(command) and not (fullscreen or line_interactive)
+        interactive = fullscreen or prompt_forward or password
+        # 交互命令必须实时回显、可交互：AI 提案路径会传 display（静默折叠进 /o），
+        # 但 ssh/vim/sudo 密码这类被静默会不可见、输出被塞进 /o、用户没法输入——
+        # 强制 live 模式（echo=True、不进 /o、不起「运行中」计时）。
+        if interactive:
+            display = None
         if not _os.environ.get("AISH_NO_PERSISTENT_SHELL"):
             try:
                 from .platform import run_persistent
-                fullscreen = is_fullscreen_command(command)
-                line_interactive = is_line_interactive_command(command)
-                unbounded = is_unbounded_session_command(command)
-                password = needs_password_prompt(command) and not (fullscreen or line_interactive)
-                interactive = fullscreen or line_interactive or password
                 log_path = None
                 if unbounded:
                     from .config import new_session_log
@@ -515,7 +546,7 @@ def run_captured(command: str, display=None, use_tty: bool = True) -> Tuple[int,
                 pass                            # 后端异常 → 回落独立 pty
         try:
             from .prompt import run_captured_tty
-            return run_captured_tty(command)
+            return run_captured_tty(command, interactive_stdin=interactive)
         except Exception:
             pass                                # pty 失败 → 回退 PIPE
     try:

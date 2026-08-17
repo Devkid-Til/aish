@@ -17,7 +17,7 @@ from .ui import C
 # 拦截面也必须有限，不能「凡 / 开头皆 meta」把绝对路径执行堵死。
 _META_COMMANDS = {
     "/config", "/status", "/clear", "/help",
-    "/o", "/output", "/copy", "/history", "/remember", "/facts",
+    "/o", "/output", "/copy", "/history", "/find", "/remember", "/facts",
 }
 
 
@@ -35,6 +35,7 @@ def _print_meta_help() -> None:
     print(f"  {C.GREEN}/o{C.RESET}      回看最近一次命令的完整输出（进分页器，q 退出）")
     print(f"  {C.GREEN}/copy{C.RESET}   复制最近一次 AI 回答；/copy out 复制最近命令输出")
     print(f"  {C.GREEN}/history{C.RESET} 查看命令历史（含跨会话）；/history <词> 按关键词过滤")
+    print(f"  {C.GREEN}/find <描述>{C.RESET}  用自然语言搜历史命令（语义搜索）")
     print(f"  {C.GREEN}/remember <事实>{C.RESET}  记一条跨会话偏好/事实（注入 AI 背景）")
     print(f"  {C.GREEN}/facts{C.RESET}   查看持久事实（/facts clear 清空）")
     print(f"  {C.GREEN}/help{C.RESET}    显示本帮助")
@@ -66,6 +67,8 @@ def _dispatch_meta(text: str, cfg: BackendConfig,
         _cmd_copy(s)
     elif first == "/history":
         _cmd_history(s)
+    elif first == "/find":
+        _cmd_find(s, cfg)
     elif first == "/remember":
         from .config import add_fact
         fact = s[len("/remember"):].strip()
@@ -153,6 +156,30 @@ def _cmd_history(text: str) -> None:
     start = len(items) - len(show) + 1
     for i, c in enumerate(show, start):
         print(f"  {C.GRAY}{i:>3}{C.RESET}  {c}")
+
+
+def _cmd_find(text: str, cfg: BackendConfig) -> None:
+    """`/find <自然语言>`：语义搜索命令历史，找出最相关的历史命令。
+
+    与 /history（关键词过滤）互补：这个是「按意思找」，比如「之前那个打包的命令」。
+    结果只展示、不执行——用户看上哪条自行 ↑ 或复制。
+    """
+    query = text.split(None, 1)[1].strip() if len(text.split(None, 1)) > 1 else ""
+    if not query:
+        print(f"{C.YELLOW}用法：/find <自然语言描述>{C.RESET}")
+        print(f"{C.GRAY}例：/find 之前那个打包的命令{C.RESET}")
+        return
+    from .suggest import search_history
+    try:
+        matches = search_history(query, cfg)
+    except Exception:
+        matches = []
+    if not matches:
+        print(f"{C.GRAY}没找到匹配的历史命令。{C.RESET}")
+        return
+    print(f"{C.BOLD}匹配的历史命令：{C.RESET}")
+    for i, m in enumerate(matches, 1):
+        print(f"  {C.GREEN}{i}){C.RESET} {m}")
 
 
 # 常见模型的上下文窗口（近似，best-effort）。用于把「上次请求 prompt token」换算成占用

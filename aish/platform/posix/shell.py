@@ -421,7 +421,8 @@ class PosixShellBackend(ShellBackend):
         """
         self._spawn()
         if not self._available or self._fd is None:
-            return self.run_fallback(command, echo=echo)
+            return self.run_fallback(command, echo=echo,
+                                     interactive_stdin=interactive_stdin)
         return self._run_persistent(command, capture, interactive_stdin, echo,
                                     output_tap=output_tap, mask_output=mask_output,
                                     fullscreen=fullscreen, tail_capture=tail_capture,
@@ -506,7 +507,8 @@ class PosixShellBackend(ShellBackend):
             if overlay is not None:
                 overlay.exit()
             self._teardown_fullscreen(stop_fwd, fwd_thread, old_termios)
-            return self.run_fallback(command, echo=echo)
+            return self.run_fallback(command, echo=echo,
+                                     interactive_stdin=interactive_stdin)
 
         # SIGWINCH：命令运行期间拖窗口即时生效。不装成全局常驻 handler——prompt_toolkit
         # 用 asyncio loop 的 add_signal_handler 接管 SIGWINCH、退出时 remove 成 SIG_DFL
@@ -753,10 +755,11 @@ class PosixShellBackend(ShellBackend):
             else:
                 break
 
-    def run_fallback(self, command: str, echo: bool = True) -> Tuple[int, str]:
+    def run_fallback(self, command: str, echo: bool = True,
+                     interactive_stdin: bool = False) -> Tuple[int, str]:
         """降级模式：每条命令 sh -c 独立 pty（=旧行为，无状态）。复用 prompt 的实现。"""
         from ...prompt import run_captured_tty
-        return run_captured_tty(command)
+        return run_captured_tty(command, interactive_stdin=interactive_stdin)
 
     def _ensure_terminal_colors(self) -> None:
         """惰性查询真终端的 fg/bg 颜色（OSC 10/11），缓存供回答命令的颜色查询。

@@ -299,6 +299,27 @@ def test_loop_ask_then_command(cfg_tmp, monkeypatch):
     assert executed == ["scp test.a jiaqi@10.211.55.32:~/"]
 
 
+def test_agent_cmd_recorded_into_history(cfg_tmp, monkeypatch):
+    """AI 提案并确认执行的 CMD 要补记进 REPL 历史（↑/history 翻得到）。
+
+    回归：agent 执行的命令绕过 read_line（不经过提示符），此前从不进历史——
+    用户 ↑ 翻不到、/history 里也没有。
+    """
+    _, ag, _, _ = cfg_tmp
+    from aish.llm import Interpretation
+    monkeypatch.setattr(ag, "interpret", _mk_interp([
+        Interpretation("command", "git status --short"),
+        Interpretation("answer", "ok"),
+    ]))
+    monkeypatch.setattr(ag, "confirm", lambda *a, **k: True)
+    monkeypatch.setattr(ag, "_execute_checked",
+                        lambda cmd, cfg=None, display=None, memory=None: (0, "ok"))
+    recorded = []
+    monkeypatch.setattr("aish.input.record_history", lambda cmd: recorded.append(cmd))
+    ag.handle_input("看看改了什么", _FakeCfg(), Memory())
+    assert recorded == ["git status --short"]
+
+
 def test_loop_ask_user_aborts(cfg_tmp, monkeypatch):
     """ASK 时用户中断（_ask 返回 None）→ 取消本轮，不强行继续 loop。"""
     _, ag, _, _ = cfg_tmp
@@ -1016,6 +1037,43 @@ def test_uninstallable_word_not_offered_install(cfg_tmp, monkeypatch):
     assert "不提供安装建议" in mem.turns[0].output
 
 
+def test_relative_path_not_treated_as_missing_command(cfg_tmp, monkeypatch):
+    """相对路径（./board.sh）失败「No such file」≠「命令不存在」——不得误报「不是命令」。
+
+    真机惨案：./board.sh list 在 cwd 无此文件时，bash 已报 No such file，aish 又补一句
+    「`./board.sh` 不是命令/别名/函数，包管理器里也查不到」——答非所问。含 / 即路径
+    （命令名不含 /），直接跳过命令缺失诊断，保留 shell 自己的报错即可。
+    """
+    _, ag, _, _ = cfg_tmp
+    monkeypatch.setattr(ag, "run_captured",
+                        lambda cmd, display=None: (127, "bash: ./board.sh: No such file or directory"))
+    # missing_command 对 "No such file" 正则抓不到 → None；调用方用首词 ./board.sh 兜底。
+    monkeypatch.setattr(ag, "missing_command", lambda code, out: None)
+    monkeypatch.setattr("aish.executor.is_installable", lambda pkg, timeout=8: False)
+    monkeypatch.setattr("aish.executor.is_pkg_installed", lambda pkg, timeout=8: False)
+    monkeypatch.setattr(ag, "_ask", lambda prompt: "")           # 跳过 ? 诊断
+    code, out = ag._execute_checked("./board.sh list", _FakeCfg(), diagnose=True)
+    assert code == 127
+    assert "No such file" in out               # shell 自己的报错原样保留
+    assert "不是命令" not in out               # 不补「不是命令」废话
+    assert "不存在" not in out
+
+
+def test_absolute_path_still_skips_missing_command_diagnostic(cfg_tmp, monkeypatch):
+    """/abs 绝对路径失败「No such file」同样不误报「不是命令」（回归旧 /usage 惨案）。"""
+    _, ag, _, _ = cfg_tmp
+    monkeypatch.setattr(ag, "run_captured",
+                        lambda cmd, display=None: (127, "bash: /no/such: No such file or directory"))
+    monkeypatch.setattr(ag, "missing_command", lambda code, out: None)
+    monkeypatch.setattr("aish.executor.is_installable", lambda pkg, timeout=8: False)
+    monkeypatch.setattr("aish.executor.is_pkg_installed", lambda pkg, timeout=8: False)
+    monkeypatch.setattr(ag, "_ask", lambda prompt: "")
+    code, out = ag._execute_checked("/no/such", _FakeCfg(), diagnose=True)
+    assert code == 127
+    assert "不是命令" not in out
+    assert "不存在" not in out
+
+
 def test_installed_pkg_name_points_to_real_command(cfg_tmp, monkeypatch):
     """L2 闸另一支：包已装但包名≠命令名（miniconda→conda）→ 指出真实命令名，不重装。"""
     _, ag, _, _ = cfg_tmp
@@ -1397,4 +1455,64 @@ def test_handle_input_absolute_path_executes_single_shot(cfg_tmp, monkeypatch):
     monkeypatch.setattr(ag, "run_captured", lambda cmd, display=None: ran.append(cmd) or (0, ""))
     ag.handle_input("/etc/hosts", cur, Memory())
     assert ran == ["/etc/hosts"]
+
+
+# ---- 状态机显式化：驱动循环的状态序列（回归重构后的流转路径）----
+
+def _recording_transition(monkeypatch, ag):
+    """包一层 transition：记录 (from, to) 转移，其余委托给真实 agentic.transition。"""
+    import aish.agentic as agentic
+    seq = []
+    real = agentic.transition
+    def rec(frm, to):
+        seq.append((frm, to))
+        return real(frm, to)
+    monkeypatch.setattr(ag, "transition", rec)
+    return seq
+
+
+def test_loop_state_sequence_look_then_answer(cfg_tmp, monkeypatch):
+    """LOOK（安全）→ INTERPRET → ANSWER 的显式状态链，逐跳连续且合法。"""
+    _, ag, _, _ = cfg_tmp
+    from aish.llm import Interpretation
+    import aish.agentic as agentic
+    monkeypatch.setattr(ag, "interpret", _mk_interp([
+        Interpretation("look", "ls"),
+        Interpretation("answer", "目录里有 aish 和 tests"),
+    ]))
+    monkeypatch.setattr(ag, "run_captured", lambda cmd, display=None: (0, "aish\ntests"))
+    seq = _recording_transition(monkeypatch, ag)
+
+    ag.handle_input("这个目录里有什么", _FakeCfg(), Memory())
+
+    path = [agentic.State.INTERPRET]
+    for frm, to in seq:
+        assert frm == path[-1]                    # 转移必须连续（无跳变）
+        path.append(to)
+    assert [s.value for s in path] == ["interpret", "look", "interpret", "answer"]
+
+
+def test_loop_state_sequence_look_wrapup(cfg_tmp, monkeypatch):
+    """探查到顶 → WRAPUP 强制收尾 → ANSWER：新的 WRAPUP 态被显式走到。"""
+    _, ag, _, _ = cfg_tmp
+    from aish.llm import Interpretation
+    import aish.agentic as agentic
+    monkeypatch.setattr(ag, "interpret", _mk_interp([
+        Interpretation("look", "ls"),
+        Interpretation("look", "ls -l"),
+        Interpretation("look", "ls -la"),       # 第 3 次提案触发 look_spin（同意图已成功 2 次）
+        Interpretation("answer", "两文件"),
+    ]))
+    monkeypatch.setattr(ag, "run_captured", lambda cmd, display=None: (0, "a\nb"))
+    seq = _recording_transition(monkeypatch, ag)
+
+    ag.handle_input("看看", _FakeCfg(), Memory())
+
+    path = [agentic.State.INTERPRET]
+    for frm, to in seq:
+        assert frm == path[-1]
+        path.append(to)
+    assert [s.value for s in path] == ["interpret", "look", "interpret",
+                                       "look", "interpret", "look",
+                                       "wrapup", "answer"]
 

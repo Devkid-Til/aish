@@ -344,6 +344,9 @@ _DEFAULT_SETTINGS = {
     # ---- 只读白名单（agentic loop「眼睛」可自主执行的命令前缀，词边界对齐匹配）----
     # 空数组 = 全部禁用自主只读；支持 "git status" 复合前缀（裸 git 非只读，故不列）。
     "readonly_whitelist": list(_DEFAULT_READONLY),
+    # ---- 幽灵建议（空提示符预测下一步命令）----
+    "predict_next_command": True,   # 命令跑完/启动首屏时预测下一步（Tab 采纳，Ctrl+N/P 循环）
+    "suggest_candidates": 3,        # 预测候选个数
 }
 
 

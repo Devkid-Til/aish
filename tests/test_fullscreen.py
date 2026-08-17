@@ -230,7 +230,7 @@ def test_run_captured_persistent_disabled_falls_back(mods, monkeypatch):
     called = []
     import aish.prompt as P
     orig_tty = P.run_captured_tty
-    P.run_captured_tty = lambda c: called.append(c) or (0, "ok")
+    P.run_captured_tty = lambda c, **kw: called.append(c) or (0, "ok")
     try:
         code, out = ex.run_captured("ls")
     finally:

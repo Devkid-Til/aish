@@ -12,8 +12,10 @@ from __future__ import annotations
 
 import re
 
+from dataclasses import dataclass, field
 from typing import List, Optional
 
+from .agentic import State, TERMINAL, transition
 from .config import BackendConfig, load_readonly_whitelist
 from .executor import (
     assess_risk, run_command, run_captured, confirm, Risk,
@@ -520,10 +522,11 @@ def _execute_checked(command: str, cfg: BackendConfig | None = None,
     if miss is None and code == 127:
         # 退出码 127 但解析不出名字 → 用首词兜底
         miss = command.split()[0] if command.split() else None
-    # 绝对路径（miss 以 / 开头）跳过命令缺失诊断：shell 已报 no such file / is a
-    # directory，够清楚了；路径不是「命令名」，再查包管理器只会得出「不是命令/别名/
-    # 函数」这种答非所问的废话（真机 /usage 惨案：zsh 已说 no such file，aish 又补一句）。
-    if miss and not miss.startswith("/"):
+    # 路径（含 /，绝对 /xxx 或相对 ./xxx ../xxx）跳过命令缺失诊断：shell 已报 no such
+    # file / is a directory，够清楚了；路径不是「命令名」（命令名不含 /），再查包管理器
+    # 只会得出「不是命令/别名/函数」这种答非所问的废话（真机 /usage 与 ./board.sh 惨案：
+    # shell 已说 no such file，aish 又补一句「不是命令」）。
+    if miss and "/" not in miss:
         # L2 闸（与路由路径同一道，对齐 Ubuntu command-not-found / Homebrew handler
         # 的「先查库再建议」哲学）：只有「真实存在、可安装」的包才提安装。
         # 此前没有这道闸——正则从失败输出里抓到什么词都敢建议 brew install
@@ -730,6 +733,325 @@ def handle_input(user_input: str, cfg: BackendConfig,
     _agentic_loop(text, cfg, memory)
 
 
+# ---- agentic loop 状态机：场景侧 ----
+# 状态枚举/转移表见 aish/agentic.py；这里只放「真正调 interpret/执行/确认」的场景 handler。
+# 每个 handler 干完活返回下一状态；驱动循环到 TERMINAL = {ANSWER, CANCEL} 停止。
+# 注意：handler 必须引用 agent.py 的模块级名字（interpret/run_captured/confirm/_ask/…），
+# 测试靠 monkeypatch.setattr(agent_mod, "…") 打桩——搬进新模块用 from 捕获引用会破坏打桩。
+
+
+@dataclass
+class _Loop:
+    """一轮 agentic loop 的运行上下文（取代原散落的 9 个局部变量）。"""
+    text: str
+    cfg: BackendConfig
+    memory: Memory | None
+    history: list
+    max_looks: int
+    max_actions: int
+    result: Interpretation | None = None
+    wrapup: _Wrapup | None = None
+    looks_used: int = 0
+    actions_used: int = 0
+    executed_cmds: set = field(default_factory=set)
+    fp_counts: dict = field(default_factory=dict)
+    fp_succeeded: set = field(default_factory=set)
+    failed_cmds: set = field(default_factory=set)
+    fp_failed: dict = field(default_factory=dict)
+    code_success_seen: bool = False
+    looked: List[tuple] = field(default_factory=list)
+
+
+@dataclass
+class _Wrapup:
+    """强制收尾（WRAPUP）三处来源的差异字段，让 _state_wrapup 共用一条路径。
+
+    三处来源（max_total_actions / look_spin / max_look_rounds）的收尾提示、尾部打印、
+    LLMError 落记忆文案、是否在空回答时仍落记忆，各不相同。
+    """
+    prompt: str          # 追加进 history 的 user 刹车提示
+    trailing: str        # 收尾后的灰色提示
+    error_note: str      # 收尾 interpret 抛 LLMError 时落记忆的说明（含 {e} 占位）
+    kb_msg: str          # KeyboardInterrupt 时的打印
+    record_empty: bool   # final.text 为空时是否仍落记忆
+
+
+def _build_loop(text: str, cfg: BackendConfig, memory: Memory | None,
+                failed_command: str | None) -> _Loop:
+    """构造 loop 上下文：拷贝历史、注入即时模式情境、预置失败重试基准。"""
+    history = memory.to_messages() if memory is not None else []
+    history = list(history)          # 拷贝，loop 内的探查结果只进这份临时历史
+    if memory is None:
+        # 即时/无记忆模式（单条调用）：把「无记忆、可用 LOOK 主动查」的情境指引
+        # 并入当前这条输入（而不是单独一条 user 消息）——否则 history 为空时会出现
+        # 「情境(user) + 输入(user)」两条相连，破坏 Anthropic 的角色交替约束。
+        text = f"{_EPHEMERAL_CONTEXT}\n\n【用户的提问】\n{text}"
+    from .config import load_settings
+    _limits = load_settings()        # 刹车阈值：settings.json 可配，缺键补默认
+    failed_cmds: set = set()
+    fp_failed: dict = {}
+    if failed_command:               # 失败诊断入口：预置基准（原命令 = 已失败一次）
+        failed_cmds.add(failed_command)
+        fp_failed[_cmd_fingerprint(failed_command)] = 1
+    return _Loop(
+        text=text, cfg=cfg, memory=memory, history=history,
+        max_looks=_limits["max_look_rounds"],
+        max_actions=_limits["max_total_actions"],
+        failed_cmds=failed_cmds, fp_failed=fp_failed,
+    )
+
+
+def _state_interpret(loop: _Loop) -> State:
+    """INTERPRET：调 interpret 拿 result.kind；动作总数到顶则转 WRAPUP 强制收尾。"""
+    if loop.actions_used >= loop.max_actions:
+        _log_brake("max_total_actions", f"actions={loop.actions_used}, input={loop.text[:120]}")
+        loop.wrapup = _Wrapup(
+            prompt=(f"你已连续执行 {loop.actions_used} 个动作，达到上限，不能再执行任何命令了。"
+                    "请基于目前掌握的信息，立即用 ANSWER: 给出最终回答；若信息不足，"
+                    "说明已查到什么、还差什么、建议用户怎么做。"),
+            trailing=f"（已自主执行 {loop.actions_used} 个动作。想继续，输入「继续」。）",
+            error_note="已达动作上限；收尾时 AI 后端请求失败（{e}），未产生结论。",
+            kb_msg="已达动作上限，停止。",
+            record_empty=False,
+        )
+        return State.WRAPUP
+
+    print(f"{C.GRAY}🤖 AI 理解中…{C.RESET}")
+    try:
+        loop.result = interpret(loop.text, loop.cfg, history=loop.history)
+    except LLMError as e:
+        print(f"{C.RED}❌ {e}{C.RESET}")
+        # 失败也落记忆：否则模型不知道这轮后端请求挂了（记忆里既无 curl 也无失败），
+        # 下一轮被追问「为什么执行 curl」时会矢口否认——真机发生过。
+        if loop.memory is not None:
+            _rec.record_answer(
+                loop.memory, loop.text,
+                f"本轮处理中断：AI 后端请求失败（{e}）。这是 aish 调用 LLM API 的"
+                f"网络请求出错，不是执行了任何 shell 命令；本轮未产生任何动作或回答。")
+        return State.CANCEL
+    except KeyboardInterrupt:
+        print(f"\n{C.GRAY}已取消。{C.RESET}")
+        return State.CANCEL
+
+    if loop.result.kind == "answer":
+        if loop.result.text:
+            render_markdown(loop.result.text)
+            if loop.memory is not None:
+                _record_turn(loop.memory, loop.text, loop.result.text, "answer", loop.looked)
+        else:
+            print(f"{C.RED}❌ AI 没有给出回应，换个说法试试。{C.RESET}")
+        return State.ANSWER
+    if loop.result.kind == "ask":
+        return State.ASK
+    if loop.result.kind == "look":
+        return State.LOOK
+    return State.CMD
+
+
+def _state_ask(loop: _Loop) -> State:
+    """ASK：AI 主动澄清。把问题抛给用户、回答喂回 loop 继续。不计入空转，仍受总闸兜底。"""
+    question = loop.result.text
+    if not question:
+        return State.CANCEL
+    ans = _ask(f"{C.BLUE}🤖 {question}{C.RESET} ")
+    if ans is None:
+        print(f"{C.GRAY}已取消。{C.RESET}")
+        return State.CANCEL
+    loop.history.append({"role": "assistant", "content": f"ASK: {question}"})
+    loop.history.append({"role": "user", "content": f"[我的回答] {ans}"})
+    loop.actions_used += 1
+    return State.INTERPRET
+
+
+def _state_look(loop: _Loop) -> State:
+    """LOOK：仅当双重把关（白名单前缀 + 风险=SAFE）通过才自动执行；否则降级 CMD 或收尾。"""
+    look_cmd = loop.result.text
+    if not look_cmd:
+        return State.CANCEL
+    look_fp = _cmd_fingerprint(look_cmd)
+    look_spin = look_fp in loop.fp_succeeded and loop.fp_counts.get(look_fp, 0) >= 2
+    if _is_safe_look(look_cmd) and loop.looks_used < loop.max_looks and not look_spin:
+        loop.looks_used += 1
+        loop.actions_used += 1
+        loop.fp_counts[look_fp] = loop.fp_counts.get(look_fp, 0) + 1
+        print(f"{C.GRAY}👀 AI 自动查看:{C.RESET} {C.BOLD}{look_cmd}{C.RESET}")
+        code, out = run_captured(
+            look_cmd,
+            display=lambda t: render_output(t, look_cmd, 0))
+        record_last(look_cmd, out)
+        if code == 0:
+            loop.fp_succeeded.add(look_fp)
+        loop.looked.append((look_cmd, out))
+        fb = (f"[查看结果] 命令 `{look_cmd}`，退出码 {code}，执行于 {_now()}。\n"
+              f"输出：\n{out or '（无输出）'}")
+        loop.history.append({"role": "assistant", "content": f"LOOK: {look_cmd}"})
+        loop.history.append({"role": "user", "content": fb})
+        return State.INTERPRET
+    if (loop.looks_used >= loop.max_looks or look_spin) and _is_safe_look(look_cmd):
+        if look_spin:
+            _log_brake("look_spin", look_cmd)
+            brake_msg = (f"你已多次查看同一目标（`{look_cmd}` 的变体），信息已经足够，"
+                         "不能再执行命令了。")
+        else:
+            _log_brake("max_look_rounds", f"looks={loop.looks_used}, input={loop.text[:120]}")
+            brake_msg = (f"你已达到自动探查上限（{loop.max_looks} 次），不能再执行命令了。")
+        loop.wrapup = _Wrapup(
+            prompt=(brake_msg +
+                    "请基于目前已经收集到的信息直接给出最好的回答；若信息仍不足，"
+                    "明确说明「我查到了 X，但还差 Y」，并建议用户下一步怎么做。"),
+            trailing=f"（我已探查 {loop.looks_used} 轮。想让我继续深入，输入「继续」。）",
+            error_note="探查收尾时 AI 后端请求失败（{e}），未产生结论。",
+            kb_msg="已取消。",
+            record_empty=True,
+        )
+        return State.WRAPUP
+    # 不在白名单/非 SAFE：降级为 CMD，走用户确认流程
+    loop.result = Interpretation("command", look_cmd)
+    return State.CMD
+
+
+def _state_cmd(loop: _Loop) -> State:
+    """CMD：形状校验 → 重复/空转/失败重试刹车 → 风险分级 + 用户确认 → 执行。"""
+    command = loop.result.text
+    if not command:
+        print(f"{C.RED}❌ AI 没能生成命令，换个说法试试。{C.RESET}")
+        return State.CANCEL
+
+    shape_issue = _command_shape_issue(command)
+    if shape_issue:
+        _log_brake("cmd_shape_rejected", command)
+        print(f"{C.GRAY}（AI 提案不像可执行命令（{shape_issue}），已打回重做。）{C.RESET}")
+        loop.history.append({"role": "assistant", "content": f"CMD: {command}"})
+        loop.history.append({"role": "user", "content": (
+            f"你给出的 CMD 不是一条可执行的命令（{shape_issue}），没有执行。"
+            "若用户是在问用法/概念，请直接用 ANSWER: 给出解释；若确需执行命令，"
+            "请重新给出一条真实、具体的命令——占位符（如 user@host）要换成真实值，"
+            "换不了真实值就说明还缺信息，用 ASK: 问用户。")})
+        loop.actions_used += 1
+        return State.INTERPRET
+
+    fp = _cmd_fingerprint(command)
+    if command in loop.failed_cmds or loop.fp_failed.get(fp, 0) >= 2:
+        _log_brake("fix_repeat_failed", command)
+        print(f"{C.GRAY}（`{command}` 这一意图刚才已失败，不再重复尝试。）{C.RESET}")
+        loop.history.append({"role": "assistant", "content": f"CMD: {command}"})
+        loop.history.append({"role": "user", "content": (
+            "你给出的命令和刚才失败的那条是同一意图（可能只换了旗标），不要再试它。"
+            "若有根本不同的方案就给 CMD:；否则直接 ANSWER: 说明原因和建议。")})
+        loop.actions_used += 1
+        return State.INTERPRET
+    if loop.code_success_seen and command in loop.executed_cmds:
+        _log_brake("cmd_repeat", command)
+        print(f"{C.GRAY}（已完成，不再重复执行 `{command}`。）{C.RESET}")
+        if loop.memory is not None:
+            _record_turn(loop.memory, loop.text, f"CMD: {command}（已完成，自动收尾）",
+                         "answer", loop.looked)
+        return State.ANSWER
+    if fp in loop.fp_succeeded and loop.fp_counts.get(fp, 0) >= 2:
+        _log_brake("cmd_spin", command)
+        fp_desc = " ".join([fp[0], *sorted(fp[1])]) if len(fp) > 1 else fp[0]
+        print(f"{C.GRAY}（`{fp_desc}` 已执行多次，不再换参数重复；有新目标请直接说。）{C.RESET}")
+        if loop.memory is not None:
+            _record_turn(loop.memory, loop.text,
+                         f"CMD: {command}（同一意图已多次成功执行，换皮空转被自动收尾）",
+                         "answer", loop.looked)
+        return State.ANSWER
+
+    risk = assess_risk(command)
+    tag = {
+        Risk.SAFE: f"{C.GREEN}[只读]{C.RESET}",
+        Risk.WRITE: f"{C.YELLOW}[写入]{C.RESET}",
+        Risk.DANGEROUS: f"{C.RED}[高危]{C.RESET}",
+    }[risk]
+    print(f"{C.BLUE}💡 建议命令{C.RESET} {tag} {C.BOLD}{command}{C.RESET}")
+
+    sec = _security_lowering_note(command)
+    if sec:
+        print(f"{C.YELLOW}⚠️  此命令含降安全旗标，会关闭{sec}{C.RESET}")
+        ans = _ask("确认要这样做吗？输入 yes 才会执行 [yes/N]: ")
+        confirmed = ans is not None and ans.lower() == "yes"
+    else:
+        confirmed = confirm(command, risk)
+
+    if confirmed:
+        loop.actions_used += 1
+        loop.executed_cmds.add(command)
+        loop.fp_counts[fp] = loop.fp_counts.get(fp, 0) + 1
+        # AI 提案的命令绕过 read_line（不经过提示符），需显式补记进 REPL 历史——
+        # 否则 agent 执行过的命令 ↑ 翻不到、/history 里也没有（与手敲命令对齐）。
+        from .input import record_history
+        record_history(command)
+        code, out = _execute_checked(
+            command, loop.cfg,
+            display=lambda t: render_output(t, command, 0),
+            memory=loop.memory)
+        record_last(command, out)
+        if code == 0:
+            loop.code_success_seen = True
+            loop.fp_succeeded.add(fp)
+        else:
+            loop.failed_cmds.add(command)
+            loop.fp_failed[fp] = loop.fp_failed.get(fp, 0) + 1
+        if loop.memory is not None:
+            _finalize_command_turn(loop.memory, loop.text, command, code, out, loop.looked)
+        loop.history.append({"role": "assistant", "content": f"CMD: {command}"})
+        if code == 0:
+            followup = (
+                f"[执行结果] 命令 `{command}`，退出码 0（成功），执行于 {_now()}。"
+                f"\n输出：\n{out or '（无输出）'}"
+                "\n命令已成功、用户要的东西已显示。**直接 ANSWER: 一句话确认完成即可**——"
+                "不要再执行任何命令，也不要换成它的变体（除非上面输出明显没满足用户）。"
+            )
+        else:
+            followup = (
+                f"[执行结果] 命令 `{command}`，退出码 {code}（失败），执行于 {_now()}。"
+                f"\n输出：\n{out or '（无输出）'}"
+                "\n命令失败了。分析原因：若能换一条命令解决则 CMD:（只换一条），"
+                "否则 ANSWER: 说明失败原因与建议。"
+            )
+        loop.history.append({"role": "user", "content": followup})
+        return State.INTERPRET
+    else:
+        print(f"{C.GRAY}已取消。{C.RESET}")
+        if loop.memory is not None:
+            _record_turn(loop.memory, loop.text, f"CMD: {command}（用户取消未执行）",
+                         "answer", loop.looked)
+        return State.CANCEL
+
+
+def _state_wrapup(loop: _Loop) -> State:
+    """WRAPUP：强制收尾——带已有信息再 interpret 一次给最终回答。"""
+    loop.history.append({"role": "user", "content": loop.wrapup.prompt})
+    try:
+        final = interpret(loop.text, loop.cfg, history=loop.history)
+    except LLMError as e:
+        print(f"{C.RED}❌ {e}{C.RESET}")
+        if loop.memory is not None:
+            _record_turn(loop.memory, loop.text,
+                         loop.wrapup.error_note.format(e=e), "answer", loop.looked)
+        return State.CANCEL
+    except KeyboardInterrupt:
+        print(f"\n{C.GRAY}{loop.wrapup.kb_msg}{C.RESET}")
+        return State.CANCEL
+    if final.text:
+        render_markdown(final.text)
+    else:
+        print(f"{C.RED}❌ AI 没能给出结论。{C.RESET}")
+    print(f"{C.GRAY}{loop.wrapup.trailing}{C.RESET}")
+    if loop.memory is not None and (loop.wrapup.record_empty or final.text):
+        _record_turn(loop.memory, loop.text, final.text, "answer", loop.looked)
+    return State.ANSWER
+
+
+_HANDLERS = {
+    State.INTERPRET: _state_interpret,
+    State.ASK: _state_ask,
+    State.LOOK: _state_look,
+    State.CMD: _state_cmd,
+    State.WRAPUP: _state_wrapup,
+}
+
+
 def _agentic_loop(text: str, cfg: BackendConfig, memory: Memory | None,
                   failed_command: str | None = None) -> None:
     """agentic loop：AI 可自主「看一眼」(LOOK) 收集上下文，再作答/操作。
@@ -738,299 +1060,10 @@ def _agentic_loop(text: str, cfg: BackendConfig, memory: Memory | None,
     同一条 interpret → LOOK/ASK/CMD/ANSWER 处理，不再有独立的诊断 prompt/解析。
     failed_command：进入 loop 前已失败的那条命令原文（失败诊断传入），用于预置
     「失败重试刹车」基准：逐字同串直接刹、换旗标变体（指纹相同）失败 ≥2 次才刹。
+
+    实现是显式状态机：状态/转移表见 aish/agentic.py，场景 handler 见上面的 _state_*。
     """
-    history = memory.to_messages() if memory is not None else []
-    history = list(history)          # 拷贝，loop 内的探查结果只进这份临时历史
-    if memory is None:
-        # 即时/无记忆模式（单条调用）：把「无记忆、可用 LOOK 主动查」的
-        # 情境指引并入当前这条输入（而不是单独一条 user 消息）——否则 history 为空时
-        # 会出现「情境(user) + 输入(user)」两条相连，破坏 Anthropic 的角色交替约束。
-        text = f"{_EPHEMERAL_CONTEXT}\n\n【用户的提问】\n{text}"
-    from .config import load_settings
-    _limits = load_settings()        # 刹车阈值：settings.json 可配，缺键补默认
-    max_looks = _limits["max_look_rounds"]
-    max_actions = _limits["max_total_actions"]
-
-    looks_used = 0                   # 已自主执行的只读命令数
-    actions_used = 0                 # 自主动作总数（LOOK+CMD 合计），防失控死循环
-    executed_cmds = set()            # 本轮 loop 已执行过的命令（精确串），用于防空转
-    fp_counts: dict = {}             # 意图指纹 → 本轮执行次数（换旗标的变体也计入）
-    fp_succeeded = set()             # 已成功过的意图指纹——成功后允许一次变体细化，
-                                     # 再重复即「换皮空转」硬刹车
-    failed_cmds: set = set()         # 本轮已失败的原样命令串（逐字同串重试 → 直接刹）
-    fp_failed: dict = {}             # 意图指纹 → 本轮已失败的次数（变体失败 ≥2 才刹）
-    if failed_command:               # 失败诊断入口：预置基准（原命令 = 已失败一次）
-        failed_cmds.add(failed_command)
-        fp_failed[_cmd_fingerprint(failed_command)] = 1
-    code_success_seen = False        # 本轮是否已有命令成功执行（退出码 0）——成功后模型
-                                     # 再重复同一条即触发硬刹车收尾
-    looked: List[tuple] = []         # 本轮 AI 自主探查结果 [(cmd, out), ...]，落记忆用
-
-    while True:
-        # 失控刹车：自主动作总数到顶 → 强制收尾，不再给 AI 继续执行的机会。
-        # 防 AI 失控一直返回 SAFE 命令（confirm 对 SAFE 直接放行）无干预空转烧 API。
-        if actions_used >= max_actions:
-            _log_brake("max_total_actions", f"actions={actions_used}, input={text[:120]}")
-            history.append({"role": "user", "content": (
-                f"你已连续执行 {actions_used} 个动作，达到上限，不能再执行任何命令了。"
-                "请基于目前掌握的信息，立即用 ANSWER: 给出最终回答；若信息不足，"
-                "说明已查到什么、还差什么、建议用户怎么做。"
-            )})
-            try:
-                final = interpret(text, cfg, history=history)
-                if final.text:
-                    render_markdown(final.text)
-                else:
-                    print(f"{C.RED}❌ AI 没能给出结论。{C.RESET}")
-                if memory is not None and final.text:
-                    _record_turn(memory, text, final.text, "answer", looked)
-            except LLMError as e:
-                # 收尾这一步本身挂了：已有探查成果（looked）与失败事实必须落记忆，
-                # 否则本轮对后续对话整体不可见（模型会以为什么都没发生过）。
-                print(f"{C.RED}❌ {e}{C.RESET}")
-                if memory is not None:
-                    _record_turn(memory, text,
-                                 f"已达动作上限；收尾时 AI 后端请求失败（{e}），"
-                                 f"未产生结论。", "answer", looked)
-            except KeyboardInterrupt:
-                print(f"\n{C.GRAY}已达动作上限，停止。{C.RESET}")
-            print(f"{C.GRAY}（已自主执行 {actions_used} 个动作。想继续，输入「继续」。）{C.RESET}")
-            return
-
-        print(f"{C.GRAY}🤖 AI 理解中…{C.RESET}")
-        try:
-            result = interpret(text, cfg, history=history)
-        except LLMError as e:
-            print(f"{C.RED}❌ {e}{C.RESET}")
-            # 失败也落记忆：否则模型不知道这轮后端请求挂了（记忆里既无 curl 也无
-            # 失败），下一轮被追问「为什么执行 curl」时会矢口否认——真机发生过。
-            # 记上后模型能如实解释「那是我自己的后端请求失败，不是 shell 命令」。
-            if memory is not None:
-                _rec.record_answer(
-                    memory, text,
-                    f"本轮处理中断：AI 后端请求失败（{e}）。这是 aish 调用 LLM API 的"
-                    f"网络请求出错，不是执行了任何 shell 命令；本轮未产生任何动作或回答。")
-            return
-        except KeyboardInterrupt:
-            print(f"\n{C.GRAY}已取消。{C.RESET}")
-            return
-
-        # C) ANSWER：信息够了，给最终回答，结束本轮
-        if result.kind == "answer":
-            if result.text:
-                render_markdown(result.text)
-                if memory is not None:
-                    _record_turn(memory, text, result.text, "answer", looked)
-            else:
-                print(f"{C.RED}❌ AI 没有给出回应，换个说法试试。{C.RESET}")
-            return
-
-        # A0) ASK：意图模糊、缺只有用户才知道的关键参数（要哪个文件/去哪台/确认歧义），
-        #    AI 主动澄清。把问题抛给用户、回答喂回 loop 继续——不再靠反复 LOOK 猜。
-        #    ASK 不计入空转（它是有效推进），但仍受总闸（max_actions）兜底。
-        if result.kind == "ask":
-            question = result.text
-            if not question:
-                return
-            ans = _ask(f"{C.BLUE}🤖 {question}{C.RESET} ")
-            if ans is None:
-                # 用户中断（Ctrl+C/Ctrl+D）→ 取消本轮，不强行继续
-                print(f"{C.GRAY}已取消。{C.RESET}")
-                return
-            # 把「AI 问了什么 + 用户答了什么」都喂回历史，AI 据此继续（该给 CMD 了）。
-            history.append({"role": "assistant", "content": f"ASK: {question}"})
-            history.append({"role": "user", "content": f"[我的回答] {ans}"})
-            actions_used += 1
-            continue
-
-        # A) LOOK：AI 想先「看一眼」。仅当双重把关（白名单前缀 + 风险=SAFE）通过
-        #    才自动执行；否则降级为 CMD 走用户确认。
-        if result.kind == "look":
-            look_cmd = result.text
-            if not look_cmd:
-                return
-            # 换皮空转检测：同一意图指纹（可执行名+位置参数，忽略旗标）已成功、
-            # 且已执行过 ≥2 次——`ls`✓→`ls -l`→`ls -la` 式的原地打转。
-            # 允许一次变体细化（拿到结果换个视角再看一眼是合理的），再重复即刹车。
-            look_fp = _cmd_fingerprint(look_cmd)
-            look_spin = look_fp in fp_succeeded and fp_counts.get(look_fp, 0) >= 2
-            if _is_safe_look(look_cmd) and looks_used < max_looks and not look_spin:
-                looks_used += 1
-                actions_used += 1
-                fp_counts[look_fp] = fp_counts.get(look_fp, 0) + 1
-                print(f"{C.GRAY}👀 AI 自动查看:{C.RESET} {C.BOLD}{look_cmd}{C.RESET}")
-                # 静默摘要 + 完整版进暂存（/o 回看）：AI 看过的几百行不刷屏。
-                # 完整输出仍进 looked/history 回喂 AI——展示与数据分离。
-                code, out = run_captured(
-                    look_cmd,
-                    display=lambda t: render_output(t, look_cmd, 0))
-                record_last(look_cmd, out)
-                if code == 0:
-                    fp_succeeded.add(look_fp)
-                looked.append((look_cmd, out))   # 收集进本轮记忆（跨轮可见的关键）
-                # 探查结果回喂 AI（带时间戳），进临时历史，继续 loop
-                fb = f"[查看结果] 命令 `{look_cmd}`，退出码 {code}，执行于 {_now()}。\n输出：\n{out or '（无输出）'}"
-                history.append({"role": "assistant", "content": f"LOOK: {look_cmd}"})
-                history.append({"role": "user", "content": fb})
-                continue
-            # 不安全 或 已到探查上限/换皮空转 → 不当自动 LOOK
-            if (looks_used >= max_looks or look_spin) and _is_safe_look(look_cmd):
-                # 策略 B：到顶强制带已有信息收尾，并留「继续」活口（策略 C）
-                if look_spin:
-                    _log_brake("look_spin", look_cmd)
-                    brake_msg = (
-                        f"你已多次查看同一目标（`{look_cmd}` 的变体），信息已经足够，"
-                        "不能再执行命令了。")
-                else:
-                    _log_brake("max_look_rounds", f"looks={looks_used}, input={text[:120]}")
-                    brake_msg = (
-                        f"你已达到自动探查上限（{max_looks} 次），不能再执行命令了。")
-                history.append({"role": "user", "content": (
-                    brake_msg +
-                    "请基于目前已经收集到的信息直接给出最好的回答；若信息仍不足，"
-                    "明确说明「我查到了 X，但还差 Y」，并建议用户下一步怎么做。"
-                )})
-                try:
-                    final = interpret(text, cfg, history=history)
-                except LLMError as e:
-                    # 收尾挂在后端：已有探查成果与失败事实落记忆（不同 503 一样丢整轮）。
-                    print(f"{C.RED}❌ {e}{C.RESET}")
-                    if memory is not None:
-                        _record_turn(memory, text,
-                                     f"探查收尾时 AI 后端请求失败（{e}），未产生结论。",
-                                     "answer", looked)
-                    return
-                except KeyboardInterrupt:
-                    print(f"\n{C.GRAY}已取消。{C.RESET}")
-                    return
-                if final.text:
-                    render_markdown(final.text)
-                else:
-                    print(f"{C.RED}❌ AI 没能给出结论。{C.RESET}")
-                print(f"{C.GRAY}（我已探查 {looks_used} 轮。想让我继续深入，输入「继续」。）{C.RESET}")
-                if memory is not None:
-                    _record_turn(memory, text, final.text, "answer", looked)
-                return
-            # 不在白名单/非 SAFE：降级为 CMD，走下面的确认流程
-            result = Interpretation("command", look_cmd)
-
-        # B) CMD：会产生实际效果，风险分级 + 用户确认（无论 loop 第几轮都要确认）
-        command = result.text
-        if not command:
-            print(f"{C.RED}❌ AI 没能生成命令，换个说法试试。{C.RESET}")
-            return
-
-        # 形状校验（static-first）：提案明显不是「一条能跑的命令」（多行/全角标点/
-        # 中文命令头/占位符模板）时不展示、不确认、不执行——回喂原因让模型重来
-        # （MARCO 的 reflection 模式）。真机惨案：「ssh怎么用」被翻成
-        # CMD「SSH 基本用法：」，一个 Markdown 标题进了 shell。
-        shape_issue = _command_shape_issue(command)
-        if shape_issue:
-            _log_brake("cmd_shape_rejected", command)
-            print(f"{C.GRAY}（AI 提案不像可执行命令（{shape_issue}），已打回重做。）{C.RESET}")
-            history.append({"role": "assistant", "content": f"CMD: {command}"})
-            history.append({"role": "user", "content": (
-                f"你给出的 CMD 不是一条可执行的命令（{shape_issue}），没有执行。"
-                "若用户是在问用法/概念，请直接用 ANSWER: 给出解释；若确需执行命令，"
-                "请重新给出一条真实、具体的命令——占位符（如 user@host）要换成真实值，"
-                "换不了真实值就说明还缺信息，用 ASK: 问用户。")})
-            actions_used += 1             # 计入总闸，防「打回→重犯」死循环
-            continue
-
-        # 重复/空转硬刹车**先于**展示与 confirm（兜底，防模型不理 prompt 规则 6/7）：
-        # 顺序矛盾曾是真 bug——先 confirm 再刹车，WRITE/高危命令会让用户答完 yes
-        # 又被告知「不再重复执行」，自相矛盾。两种刹车形态：
-        #   精确重复：本轮已成功执行过这条**原样**命令，模型又要跑 → 直接收尾；
-        #   换皮空转：同一意图指纹（忽略旗标）已成功且已执行 ≥2 次——
-        #             `ls`✓→`ls -l`→`ls -la` 的变体绕不过去（修前精确匹配认不出）。
-        fp = _cmd_fingerprint(command)
-        # 失败重试刹车：同一命令原样重试（逐字同串）直接刹；换旗标变体（指纹相同）
-        # 失败 ≥2 次才刹——保留旧 _fix_already_failed 的防重试语义，又给「改旗标修错」
-        # 留一次机会（git log --online → --oneline 是修错，不是失败后蒙混重试）。
-        if command in failed_cmds or fp_failed.get(fp, 0) >= 2:
-            _log_brake("fix_repeat_failed", command)
-            print(f"{C.GRAY}（`{command}` 这一意图刚才已失败，不再重复尝试。）{C.RESET}")
-            history.append({"role": "assistant", "content": f"CMD: {command}"})
-            history.append({"role": "user", "content": (
-                "你给出的命令和刚才失败的那条是同一意图（可能只换了旗标），不要再试它。"
-                "若有根本不同的方案就给 CMD:；否则直接 ANSWER: 说明原因和建议。")})
-            actions_used += 1
-            continue
-        if code_success_seen and command in executed_cmds:
-            _log_brake("cmd_repeat", command)
-            print(f"{C.GRAY}（已完成，不再重复执行 `{command}`。）{C.RESET}")
-            if memory is not None:
-                _record_turn(memory, text, f"CMD: {command}（已完成，自动收尾）",
-                             "answer", looked)
-            return
-        if fp in fp_succeeded and fp_counts.get(fp, 0) >= 2:
-            _log_brake("cmd_spin", command)
-            fp_desc = " ".join([fp[0], *sorted(fp[1])]) if len(fp) > 1 else fp[0]
-            print(f"{C.GRAY}（`{fp_desc}` 已执行多次，不再换参数重复；"
-                  f"有新目标请直接说。）{C.RESET}")
-            if memory is not None:
-                _record_turn(memory, text,
-                             f"CMD: {command}（同一意图已多次成功执行，换皮空转被自动收尾）",
-                             "answer", looked)
-            return
-
-        risk = assess_risk(command)
-        tag = {
-            Risk.SAFE: f"{C.GREEN}[只读]{C.RESET}",
-            Risk.WRITE: f"{C.YELLOW}[写入]{C.RESET}",
-            Risk.DANGEROUS: f"{C.RED}[高危]{C.RESET}",
-        }[risk]
-        print(f"{C.BLUE}💡 建议命令{C.RESET} {tag} {C.BOLD}{command}{C.RESET}")
-
-        # 降安全旗标：把「用安全换通畅」的交易显式化——升级为逐字 yes 确认，并明说被
-        # 关掉的是什么，不混在普通 Y/n 里放过（旧 _diagnose 的安全闸上移进主 loop）。
-        sec = _security_lowering_note(command)
-        if sec:
-            print(f"{C.YELLOW}⚠️  此命令含降安全旗标，会关闭{sec}{C.RESET}")
-            ans = _ask("确认要这样做吗？输入 yes 才会执行 [yes/N]: ")
-            confirmed = ans is not None and ans.lower() == "yes"
-        else:
-            confirmed = confirm(command, risk)
-
-        if confirmed:
-            actions_used += 1
-            executed_cmds.add(command)
-            fp_counts[fp] = fp_counts.get(fp, 0) + 1
-            code, out = _execute_checked(
-                command, cfg,
-                display=lambda t: render_output(t, command, 0),
-                memory=memory)
-            record_last(command, out)
-            if code == 0:
-                code_success_seen = True             # 已有成功执行：再重复同一条将触发硬刹车
-                fp_succeeded.add(fp)
-            else:
-                failed_cmds.add(command)             # 原样失败串，下一轮逐字重试直接刹
-                fp_failed[fp] = fp_failed.get(fp, 0) + 1  # 变体失败计数，≥2 才刹
-            if memory is not None:
-                _finalize_command_turn(memory, text, command, code, out, looked)
-            # 命令执行完，把结果回喂临时历史。**默认让它收尾**：成功即要求 ANSWER，
-            # 不再发「继续 LOOK/CMD」的开放式邀请——那是模型原地空转的诱因。
-            history.append({"role": "assistant", "content": f"CMD: {command}"})
-            if code == 0:
-                followup = (
-                    f"[执行结果] 命令 `{command}`，退出码 0（成功），执行于 {_now()}。"
-                    f"\n输出：\n{out or '（无输出）'}"
-                    "\n命令已成功、用户要的东西已显示。**直接 ANSWER: 一句话确认完成即可**——"
-                    "不要再执行任何命令，也不要换成它的变体（除非上面输出明显没满足用户）。"
-                )
-            else:
-                followup = (
-                    f"[执行结果] 命令 `{command}`，退出码 {code}（失败），执行于 {_now()}。"
-                    f"\n输出：\n{out or '（无输出）'}"
-                    "\n命令失败了。分析原因：若能换一条命令解决则 CMD:（只换一条），"
-                    "否则 ANSWER: 说明失败原因与建议。"
-                )
-            history.append({"role": "user", "content": followup})
-            continue
-        else:
-            print(f"{C.GRAY}已取消。{C.RESET}")
-            if memory is not None:
-                _record_turn(memory, text, f"CMD: {command}（用户取消未执行）",
-                             "answer", looked)
-            return
+    loop = _build_loop(text, cfg, memory, failed_command)
+    state = State.INTERPRET
+    while state not in TERMINAL:
+        state = transition(state, _HANDLERS[state](loop))

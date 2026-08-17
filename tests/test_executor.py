@@ -405,3 +405,60 @@ def test_load_installed_cache_drops_none(monkeypatch, tmp_path):
     monkeypatch.setattr(executor, "_installed_cache_file", lambda: f)
     f.write_text('{"[\\"winget\\", \\"list\\", \\"{pkg}\\"]": null}', encoding="utf-8")
     assert executor._load_installed_cache_file() is None   # null 被丢弃 → 视为无缓存 → 重新枚举
+
+
+# ---- 交互命令分类（场景一/二 回归：ssh 家族被静默折叠进 /o、计时挂死、远端敲不进）----
+
+from aish.executor import (needs_stdin_forwarding, is_line_interactive_command,
+                           is_unbounded_session_command, is_fullscreen_command,
+                           needs_password_prompt)
+
+
+def test_needs_stdin_forwarding_ssh_family():
+    """ssh 家族「索要输入但非无界会话」的命令也要转发 stdin（否则挂死等输入、计时一直走）。"""
+    for cmd in ("scp a b host:", "rsync -avz x host:y", "ssh-copy-id host",
+                "ssh-add ~/.ssh/id_rsa", "sshfs host:/mnt /mnt"):
+        assert needs_stdin_forwarding(cmd), cmd
+
+
+def test_needs_stdin_forwarding_line_interactive():
+    """行式交互（ssh/telnet/REPL/su）天然要转发 stdin。"""
+    for cmd in ("ssh host", "ssh host 'ls'", "telnet host", "python3", "su -"):
+        assert needs_stdin_forwarding(cmd), cmd
+
+
+def test_needs_stdin_forwarding_plain_command_false():
+    """普通命令不转发 stdin（不误判成交互，避免不必要的 raw 模式）。"""
+    for cmd in ("ls -l", "echo hi", "git status", "cat file.txt"):
+        assert not needs_stdin_forwarding(cmd), cmd
+
+
+def test_ssh_batch_vs_unbounded():
+    """批处理 ssh（带远程命令）非无界会话；裸 ssh 登录才是无界会话。"""
+    assert not is_unbounded_session_command("ssh host 'ls -l'")
+    assert not is_unbounded_session_command("ssh -p 2222 host 'cat /etc/os-release'")
+    assert is_unbounded_session_command("ssh host")
+    assert is_unbounded_session_command("ssh -p 2222 host")
+
+
+def test_ssh_batch_still_line_interactive():
+    """批处理 ssh 仍需转发 stdin（密码/host-key 确认走 /dev/tty，不转发会永久挂起）。"""
+    assert is_line_interactive_command("ssh host 'ls'")
+    assert needs_stdin_forwarding("ssh host 'ls'")
+
+
+def test_fullscreen_vs_line_interactive_disjoint():
+    """python3 无参是行式 REPL（不进内存屏），vim/top 才是真·全屏。"""
+    assert is_line_interactive_command("python3")
+    assert not is_fullscreen_command("python3")
+    assert is_fullscreen_command("vim")
+    assert is_fullscreen_command("top")
+
+
+def test_password_prompt_classification():
+    """sudo/su/doas 触发密码提示（mask 遮罩），普通命令不触发。"""
+    assert needs_password_prompt("sudo apt update")
+    assert needs_password_prompt("su - root")
+    assert needs_password_prompt("doas make install")
+    assert not needs_password_prompt("ls -l")
+

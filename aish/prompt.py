@@ -96,6 +96,28 @@ def _restore_tty() -> None:
         pass
 
 
+def _enter_raw_stdin():
+    """把主进程终端(fd 0)设为 raw，返回原 termios 供恢复。非 TTY 返回 None。
+
+    与 shell 后端 _enter_raw_stdin 同语义：只关 ECHO/ICANON，保留 OPOST/ONLCR，
+    否则远端发来的裸 \\n 不翻 \\r\\n、交互程序退出清屏会错位。仅交互命令（ssh 登录等）
+    需要——canonical 模式下按键被缓冲到回车才送，且回显被 shell 吃掉，远端敲不进。
+    """
+    try:
+        import termios
+        import tty
+        if not os.isatty(0):
+            return None
+        old = termios.tcgetattr(0)
+        tty.setraw(0)
+        attrs = termios.tcgetattr(0)
+        attrs[1] |= termios.OPOST | termios.ONLCR   # 恢复输出后处理（\\n → \\r\\n）
+        termios.tcsetattr(0, termios.TCSANOW, attrs)
+        return old
+    except Exception:
+        return None
+
+
 def _terminal_safety_net() -> None:
     """直通命令退出后的幂等兜底：防止异常死亡留下全屏/raw 残局。
 
@@ -127,7 +149,7 @@ def _run_captured_pipe(command: str) -> Tuple[int, str]:
     return proc.returncode, out
 
 
-def run_captured_tty(command: str) -> Tuple[int, str]:
+def run_captured_tty(command: str, interactive_stdin: bool = False) -> Tuple[int, str]:
     """用 pty 执行命令并捕获输出，返回 (退出码, 纯文本输出)。
 
     命令的 stdout/stderr 接到一个伪终端的从端（slave），于是命令以为自己在
@@ -157,9 +179,21 @@ def run_captured_tty(command: str) -> Tuple[int, str]:
 
     buf = bytearray()
     reaped_status = None                       # 循环内已 waitpid 拿到的退出态（避免二次 waitpid 竞态）
+    # 交互命令（ssh 登录等）：主进程终端设 raw + 把 fd 0 的按键转发进 pty。这样用户
+    # 自己 ssh 进远端后能逐键输入——否则 canonical 模式按键被缓冲到回车才送、回显被
+    # shell 吃掉，远端交互「敲不进去」（场景二：用户自己 ssh 登录远端无法输入）。
+    old_termios = _enter_raw_stdin() if interactive_stdin else None
     try:
         while True:
-            r, _, _ = select.select([master], [], [], 0.1)
+            rfds = [master] + ([0] if interactive_stdin else [])
+            r, _, _ = select.select(rfds, [], [], 0.1)
+            if interactive_stdin and 0 in r:
+                try:
+                    data = os.read(0, 1024)
+                    if data:
+                        os.write(master, data)
+                except OSError:
+                    pass                       # stdin 关闭/读失败：停止转发，不中断命令
             if master in r:
                 try:
                     chunk = os.read(master, 65536)
@@ -170,12 +204,12 @@ def run_captured_tty(command: str) -> Tuple[int, str]:
                 buf.extend(chunk)
                 # 实时回显：保留 ANSI 颜色，用户看到的和真终端一致
                 os.write(1, chunk)
-            # 子进程已退出且 master 读尽 → 收工
+            # 子进程已退出且 master 读尽 → 收工（stdin 可读不算「还有输出要排」）
             if reaped_status is None:
                 done, status = os.waitpid(pid, os.WNOHANG)
                 if done == pid:
                     reaped_status = status     # 存下退出态；本次可能还有残留字节没读尽
-            if reaped_status is not None and not r:
+            if reaped_status is not None and master not in r:
                 break
     except KeyboardInterrupt:
         print()
@@ -204,6 +238,12 @@ def run_captured_tty(command: str) -> Tuple[int, str]:
         _restore_tty()
         return 130, _strip_ansi(buf.decode("utf-8", "replace"))
     finally:
+        if old_termios is not None:
+            try:
+                import termios
+                termios.tcsetattr(0, termios.TCSADRAIN, old_termios)
+            except Exception:
+                pass
         try:
             os.close(master)
         except OSError:
