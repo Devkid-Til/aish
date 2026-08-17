@@ -38,7 +38,8 @@ except ImportError:
 # 此处 re-export 保持 `from aish.shell_backend import OscParser / IN_PROMPT` 等旧路径可用。
 from ...osc import (
     OscParser, IDLE, IN_PROMPT, IN_CMD, IN_OUTPUT, _real_tty_size,
-    _ESC, _OSC_START, _BEL, _ST,
+    _ESC, _OSC_START, _BEL, _ST, terminal_query_response,
+    _DEFAULT_FG, _DEFAULT_BG,
 )
 
 # 行为 ABC（唯一接口）：PosixShellBackend 真正继承它，由 ABCMeta 强制接口一致。
@@ -66,6 +67,23 @@ def _set_winsize(fd: int, rows: int, cols: int) -> None:
         fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
     except Exception:
         pass
+
+
+def _parse_osc_color(buf: bytes, code: str) -> str:
+    """从真终端响应里解析 OSC 10;/11; 的颜色值（rgb:RRRR/GGGG/BBBB）。找不到返回空串。
+
+    真终端对 `ESC]10;?` / `ESC]11;?` 的应答形如 `ESC]11;rgb:1e1e/1e1e/1e1e` + ST/BEL。
+    """
+    marker = ("\x1b]" + code).encode()
+    idx = buf.find(marker)
+    if idx < 0:
+        return ""
+    start = idx + len(marker)
+    end_st = buf.find(b"\x1b\\", start)
+    end_bel = buf.find(b"\x07", start)
+    ends = [e for e in (end_st, end_bel) if e >= 0]
+    end = min(ends) if ends else len(buf)
+    return buf[start:end].decode("utf-8", "replace")
 
 
 def _wrap_line_interactive(command: str) -> str:
@@ -216,6 +234,10 @@ class PosixShellBackend(ShellBackend):
         self._spawn_lock = threading.Lock()    # 串行化 _spawn（预热线程 vs 首条命令）
         self._tmp_paths: List[str] = []        # spawn 产生的临时 rc 路径，close 时清理
         self._overlay = None                   # 当前活跃的全屏内存屏（SIGWINCH 时同步 resize）
+        # 真终端颜色（OSC 10/11 应答用）：惰性查询真终端后缓存；默认暗色，查不到也不影响。
+        self._fg = _DEFAULT_FG
+        self._bg = _DEFAULT_BG
+        self._colors_queried = False
 
     @classmethod
     def get(cls) -> "PosixShellBackend":
@@ -496,7 +518,98 @@ class PosixShellBackend(ShellBackend):
             prev_winch = _signal.getsignal(_SIGWINCH)
             _signal.signal(_SIGWINCH, self._on_winch)
 
+        # 每段 pty 字节的统一消费：喂 parser（拿 visible/events），按通路回显/落盘/捕获。
+        # 抽成闭包供「主读循环」与「中断后排水」复用——两者消费口径必须一致，否则残留
+        # 输出的回显/捕获语义分裂（I2）。闭包内改 captured_chars/log_written/log_fh，
+        # 故需 nonlocal；captured 是列表、就地 mutate，无需 nonlocal。
+        def _consume(chunk: bytes) -> None:
+            nonlocal captured_chars, log_written, log_fh
+            if overlay is not None:
+                # 全屏内存屏通路：原始字节喂 pyte Screen + 差量渲染，不直泼。
+                # OSC 133 控制序列会让 Screen 出几个无用脏格，但全屏程序自己
+                # 进 alt-screen 时会清屏重画覆盖掉，无害。解析器仍需喂（拿退出码）。
+                overlay.feed(chunk)
+                _, events = self._parser.feed(chunk.decode("utf-8", "replace"))
+                visible = ""
+            elif mask_output:
+                # 密码提示遮罩通路：stdin 已转发（密码进 pty），但 pty 输出不透
+                # 明显示——绘出可见文本（让用户看到 "Password:" 提示）后立刻把
+                # 光标挪回行首。密码提示期间终端是逐键模式，aish 每读一段输出就
+                # 把光标拉回行首，用户敲的密码因此不在真终端留痕（既不明码也不
+                # 星号）。正常输出仍进捕获（剥 ANSI 供记忆/回喂）。
+                visible, events = self._parser.feed(chunk.decode("utf-8", "replace"))
+                if echo and visible:
+                    write_stdout(visible + "\r")
+                visible = ""                 # 已带遮罩写完，不走下面的普通回显
+            else:
+                visible, events = self._parser.feed(chunk.decode("utf-8", "replace"))
+            if output_tap is not None:
+                output_tap(chunk)   # 就绪检测等观察用；复用主循环字节流
+            if log_fh is not None and visible:
+                # 全量轨：按段写日志，超封顶即截断标记一次后停笔
+                if log_written < _SESSION_LOG_MAX_BYTES:
+                    try:
+                        log_fh.write(visible)
+                        log_fh.flush()
+                        log_written += len(visible)
+                        if log_written >= _SESSION_LOG_MAX_BYTES:
+                            log_fh.write("\n[日志已达单文件上限，后续输出未记录]\n")
+                    except OSError:
+                        log_fh = None
+            if echo and visible:
+                write_stdout(visible)
+            for kind, val in events:
+                if kind == "cwd":
+                    self._cwd = str(val)          # OSC7 读回 shell 当前目录
+                elif kind == "query":
+                    # 终端查询（gh/ls 探终端能力）：aish 扮演终端模拟器，把应答写回 pty，
+                    # 命令从其 stdin 读到（就像面对真终端）。颜色查询先惰性探真终端色。
+                    if val in ("osc_bg", "osc_fg"):
+                        self._ensure_terminal_colors()
+                    resp = terminal_query_response(val, self._fg, self._bg)
+                    if resp:
+                        try:
+                            os.write(self._fd, resp.encode("utf-8", "replace"))
+                        except OSError:
+                            pass
+                elif kind == "output" and capture:
+                    captured.append(str(val))
+                    captured_chars += len(str(val))
+                    if tail_capture and captured_chars > _TAIL_CAPTURE_CHARS * 2:
+                        # 尾部环形缓冲：超两倍界即重建只留尾部（摊还 O(1)）
+                        tail = "".join(captured)[-_TAIL_CAPTURE_CHARS:]
+                        captured.clear()
+                        captured.append(tail)
+                        captured_chars = len(tail)
+
+        def _drain_until_done(timeout: float) -> None:
+            """中断后排水：读掉被 kill 命令的残留输出 + shell precmd 发的 D;<code>。
+
+            I2：不排掉残留字节，下一条命令会先读到它们、被当成自己的输出毒化
+            （gh 被 Ctrl+C 打断后，敲 tar 却显示 gh 的 usage——已实测）。I1：读
+            D;<code> 拿真退出码（130=128+SIGINT），否则 exit_code 停在 None、被
+            下面 `else (130 if interrupted else 0)` 兜成 130（语义对，但拿不到
+            shell 报的精确码，如个别命令转 SIGTERM 的 143）。_consume 复用主循环
+            口径，残留输出照常回显/捕获。
+            """
+            if self._fd is None:
+                return
+            end = time.time() + timeout
+            while time.time() < end:
+                r, _, _ = select.select([self._fd], [], [], 0.1)
+                if self._fd in r:
+                    try:
+                        chunk = os.read(self._fd, 65536)
+                    except OSError:
+                        return
+                    if not chunk:
+                        return
+                    _consume(chunk)
+                    if self._parser.frame_done:
+                        return
+
         deadline = time.time() + 3600          # 长命令兜底上限；正常命令远早于此
+        interrupted = False
         try:
             while True:
                 r, _, _ = select.select([self._fd], [], [], 0.1)
@@ -507,61 +620,21 @@ class PosixShellBackend(ShellBackend):
                         break
                     if not chunk:
                         break
-                    if overlay is not None:
-                        # 全屏内存屏通路：原始字节喂 pyte Screen + 差量渲染，不直泼。
-                        # OSC 133 控制序列会让 Screen 出几个无用脏格，但全屏程序自己
-                        # 进 alt-screen 时会清屏重画覆盖掉，无害。解析器仍需喂（拿退出码）。
-                        overlay.feed(chunk)
-                        _, events = self._parser.feed(chunk.decode("utf-8", "replace"))
-                        visible = ""
-                    elif mask_output:
-                        # 密码提示遮罩通路：stdin 已转发（密码进 pty），但 pty 输出不透
-                        # 明显示——绘出可见文本（让用户看到 "Password:" 提示）后立刻把
-                        # 光标挪回行首。密码提示期间终端是逐键模式，aish 每读一段输出就
-                        # 把光标拉回行首，用户敲的密码因此不在真终端留痕（既不明码也不
-                        # 星号）。正常输出仍进捕获（剥 ANSI 供记忆/回喂）。
-                        visible, events = self._parser.feed(chunk.decode("utf-8", "replace"))
-                        if echo and visible:
-                            write_stdout(visible + "\r")
-                        visible = ""                 # 已带遮罩写完，不走下面的普通回显
-                    else:
-                        visible, events = self._parser.feed(chunk.decode("utf-8", "replace"))
-                    if output_tap is not None:
-                        output_tap(chunk)   # 就绪检测等观察用；复用主循环字节流
-                    if log_fh is not None and visible:
-                        # 全量轨：按段写日志，超封顶即截断标记一次后停笔
-                        if log_written < _SESSION_LOG_MAX_BYTES:
-                            try:
-                                log_fh.write(visible)
-                                log_fh.flush()
-                                log_written += len(visible)
-                                if log_written >= _SESSION_LOG_MAX_BYTES:
-                                    log_fh.write("\n[日志已达单文件上限，后续输出未记录]\n")
-                            except OSError:
-                                log_fh = None
-                    if echo and visible:
-                        write_stdout(visible)
-                    for kind, val in events:
-                        if kind == "cwd":
-                            self._cwd = str(val)          # OSC7 读回 shell 当前目录
-                        elif kind == "output" and capture:
-                            captured.append(str(val))
-                            captured_chars += len(str(val))
-                            if tail_capture and captured_chars > _TAIL_CAPTURE_CHARS * 2:
-                                # 尾部环形缓冲：超两倍界即重建只留尾部（摊还 O(1)）
-                                tail = "".join(captured)[-_TAIL_CAPTURE_CHARS:]
-                                captured.clear()
-                                captured.append(tail)
-                                captured_chars = len(tail)
+                    _consume(chunk)
                     if self._parser.frame_done:
                         break
                 if time.time() > deadline:
+                    interrupted = True
                     self.interrupt()
+                    _drain_until_done(1.0)     # 中断后排水：收 D;<code> + 排残留（I1/I2）
                     break
             self._drain_trailing_a()           # 吃掉帧尾残留的 A 标记，留给下条命令干净 IDLE
         except KeyboardInterrupt:
-            # 终端直接把 SIGINT 给了 aish（边角）：转发进 pty 前台组
+            # 终端直接把 SIGINT 给了 aish（边角）：转发进 pty 前台组，再排水收尾
+            interrupted = True
             self.interrupt()
+            _drain_until_done(1.0)             # 中断后排水（同上）
+            self._drain_trailing_a()           # 帧尾残留 A/OSC7
         finally:
             if _SIGWINCH is not None:
                 _signal.signal(_SIGWINCH, prev_winch)   # 恢复旧 handler（通常 SIG_DFL）
@@ -574,7 +647,7 @@ class PosixShellBackend(ShellBackend):
                     log_fh.close()
                 except OSError:
                     pass
-        code = self._parser.exit_code if self._parser.exit_code is not None else 0
+        code = self._parser.exit_code if self._parser.exit_code is not None else (130 if interrupted else 0)
         from ...prompt import _normalize_newlines, _strip_ansi
         out = _normalize_newlines(_strip_ansi("".join(captured))) if capture else ""
         if tail_capture and len(out) > _TAIL_CAPTURE_CHARS:
@@ -685,10 +758,72 @@ class PosixShellBackend(ShellBackend):
         from ...prompt import run_captured_tty
         return run_captured_tty(command)
 
+    def _ensure_terminal_colors(self) -> None:
+        """惰性查询真终端的 fg/bg 颜色（OSC 10/11），缓存供回答命令的颜色查询。
+
+        只在「真终端 + 非 tty 环境」才查；非 tty / 超时 / 解析失败一律留默认暗色
+        （不阻碍命令执行）。查询要临时把主进程终端(fd 0)设 raw 读应答（canonical 模式
+        下无换行读不到 OSC 响应），读完立即恢复。仅在命令运行期间（prompt_toolkit 不
+        活跃）由 _consume 首次遇到颜色查询时触发一次。
+        """
+        if self._colors_queried:
+            return
+        self._colors_queried = True                 # 只试一次，失败就用默认
+        if not (os.isatty(0) and os.isatty(1)):
+            return
+        try:
+            import termios
+            import tty
+            old = termios.tcgetattr(0)
+            tty.setraw(0)
+            try:
+                os.write(1, b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\")
+                buf = b""
+                deadline = time.time() + 0.3
+                while time.time() < deadline:
+                    r, _, _ = select.select([0], [], [], 0.05)
+                    if 0 in r:
+                        try:
+                            buf += os.read(0, 1024)
+                        except OSError:
+                            break
+                        if b"\x1b]10;" in buf and b"\x1b]11;" in buf:
+                            break
+            finally:
+                termios.tcsetattr(0, termios.TCSADRAIN, old)
+            fg = _parse_osc_color(buf, "10;")
+            bg = _parse_osc_color(buf, "11;")
+            if fg:
+                self._fg = fg
+            if bg:
+                self._bg = bg
+        except Exception:
+            pass                                    # 查询失败 → 留默认暗色
+
     def interrupt(self) -> None:
-        """向常驻 shell 的前台进程组发 SIGINT（卡死/中断兜底）。"""
+        """向 pty 的**前台进程组**发 SIGINT（卡死/中断兜底）。
+
+        关键：不能 `os.killpg(os.getpgid(self._pid))`——那拿的是 shell 自己的进程组。
+        常驻 shell 跑前台命令时，把命令 fork 进**独立进程组**（job control）并
+        tcsetpgrp 成 pty 前台组，shell 自身此时在 wait、不在前台组里。打 shell 组
+        → 前台命令（tar/gh 等）根本收不到 SIGINT，打断不了（I1）。要打的是 pty 的
+        前台进程组 `tcgetpgrp(self._fd)`，那才是正在跑的命令。
+        tcgetpgrp 失败（无 fd / 前台组已散）逐级退回：kill shell 组 → kill shell 本身。
+        """
         if self._pid is None:
             return
+        pgrp = None
+        if self._fd is not None:
+            try:
+                pgrp = os.tcgetpgrp(self._fd)
+            except OSError:
+                pgrp = None
+        if pgrp is not None:
+            try:
+                os.killpg(pgrp, _signal.SIGINT)
+                return
+            except (OSError, ProcessLookupError):
+                pass
         try:
             os.killpg(os.getpgid(self._pid), _signal.SIGINT)
         except (OSError, ProcessLookupError):

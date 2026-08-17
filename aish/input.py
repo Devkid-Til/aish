@@ -18,6 +18,7 @@ macOS 默认 libedit 按字节算宽度（中文退格删不干净）；prompt_t
 
 from __future__ import annotations
 
+import os
 from typing import List, Optional
 
 from prompt_toolkit import PromptSession
@@ -30,6 +31,14 @@ from prompt_toolkit.history import FileHistory, History, InMemoryHistory
 from . import completion as _comp
 from .config import COMMAND_HISTORY_FILE, load_settings
 from .redact import redact
+
+# 关掉 prompt_toolkit 的 CPR（光标位置查询）：它默认会往真终端发 DSR（ESC[6n）并等
+# 终端回 CPR（ESC[行;列R）来算「光标下方可用行数」。aish 的命令输出是常驻 shell 后端
+# 直写 stdout（绕过 prompt_toolkit），CPR 响应常在 prompt_toolkit 没在读 stdin 时回来，
+# 漏成真终端上的 ^[[28;1R 乱码（U1）。之前想靠 OscParser 吞掉是修错了层——那个响应
+# 根本不走 pty 输出流，而来自 prompt_toolkit 对真终端的查询。aish 自己的全屏渲染/直写
+# 都不依赖这个高度计算，直接关掉：prompt_toolkit 不发 DSR，自然没有响应可漏。
+os.environ["PROMPT_TOOLKIT_NO_CPR"] = "1"
 
 
 class AishCompleter(Completer):

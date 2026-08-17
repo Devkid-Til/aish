@@ -37,6 +37,51 @@ def _real_tty_size() -> Tuple[int, int]:
     return 24, 80
 
 
+# ---- 终端查询应答：aish 扮演终端模拟器 ----
+#
+# 命令（gh/ls/delta/bat 等）为探测终端能力，会往 stdout 发「查询」序列（DSR/DA/OSC 颜色）。
+# 真终端会应答；但 aish 的常驻 shell 跑在 pty 里——pty 不是终端模拟器、不会回答。命令
+# 收不到回答就按 no-color 兜底。更糟的是若把这些查询原样转给真终端，真终端的应答会漏
+# 成 ^[[28;1R 乱码。所以 OscParser 把它们转成 ("query", kind) 事件，由 shell 后端把
+# 应答写回 pty（命令从其 stdin 读到，就像面对真终端一样）。这就是 Warp/iTerm2 的做法。
+
+# 暗色主题默认色（查询真终端失败/非 tty 时的兜底），形如 xterm 的 rgb:RRRR/GGGG/BBBB。
+_DEFAULT_FG = "rgb:e4e4/e4e4/e4e4"
+_DEFAULT_BG = "rgb:0000/0000/0000"
+
+
+def _classify_csi_query(final: str, buf: str) -> Optional[str]:
+    """分类一条 CSI 序列：终端查询返回 kind（cpr/dsr/da/da2），非查询返回 None。
+
+    buf 含 final byte（如 "6n" / "c" / ">0c"）。
+    """
+    if final == "n":
+        # ESC[6n 光标位置查询（CPR）/ ESC[5n 设备状态（DSR）/ 其它 DSR 一律按 dsr
+        return "cpr" if "6" in buf[:-1] else "dsr"
+    if final == "c":
+        # ESC[c / ESC[0c 主设备属性；ESC[>c / ESC[>0c 次级设备属性
+        return "da2" if buf[:-1].startswith(">") else "da"
+    return None
+
+
+def terminal_query_response(kind: str, fg: str = _DEFAULT_FG,
+                            bg: str = _DEFAULT_BG) -> str:
+    """返回对某类终端查询的应答字节。fg/bg 是 rgb:RRRR/GGGG/BBBB 形式（OSC 颜色查询用）。"""
+    if kind == "cpr":
+        return "\x1b[1;1R"               # 光标位置报告：报告 (1,1)——能力探测只看有无应答
+    if kind == "dsr":
+        return "\x1b[0n"                 # 设备状态报告：就绪
+    if kind == "da":
+        return "\x1b[?1;2c"              # 主设备属性：VT100 + ANSI 颜色
+    if kind == "da2":
+        return "\x1b[>0;0;0c"            # 次级设备属性
+    if kind == "osc_bg":
+        return f"\x1b]11;{bg}\x1b\\"     # 背景色报告
+    if kind == "osc_fg":
+        return f"\x1b]10;{fg}\x1b\\"     # 前景色报告
+    return ""
+
+
 class OscParser:
     """OSC 133/OSC 7 增量解析器：feed(字节串) → 切出帧段与事件。
 
@@ -120,16 +165,20 @@ class OscParser:
                     self._osc_buf += ch
                 i += 1
                 continue
-            # CSI 收集态：ESC[ 之后，直到 final byte（\x40-\x7e）收尾
+            # CSI 收集态：ESC[ 之后，直到 final byte（\x40-\x7e）收尾。
+            # 终端查询（n=DSR 如 ESC[6n、c=DA 如 ESC[c）转成 query 事件、由后端应答，
+            # 不回显（也不转给真终端，否则漏成 ^[[28;1R）；其余 CSI（颜色/光标/清屏）
+            # 照常回显。
             if self._in_csi:
                 self._csi_buf += ch
                 if "\x40" <= ch <= "\x7e" or len(self._csi_buf) >= 64:
-                    # 完整 CSI：DSR 响应（R 结尾）是终端→host 协议、非命令输出，吞掉
-                    # （否则会漏成 ^[[28;1R 这种乱码）；其余 CSI（颜色/光标等）原样回显。
-                    # 过长（>64）判定为伪 CSI（命令里打印了字面 ESC[），回显兜底。
-                    if ch != "R":
+                    q = _classify_csi_query(ch, self._csi_buf)
+                    if q is None:
+                        # 非查询 CSI（颜色/光标等）或过长伪 CSI（命令打印了字面 ESC[）
                         self._emit_visible(_ESC + "[" + self._csi_buf,
                                            echo_parts, events)
+                    else:
+                        events.append(("query", q))   # 终端查询 → 后端把应答写回 pty
                     self._in_csi = False
                     self._csi_buf = ""
                 i += 1
@@ -141,7 +190,7 @@ class OscParser:
                     self._in_osc = True
                     self._osc_buf = ""
                 elif ch == "[":
-                    # ESC[ → CSI：进入收集态（DSR 响应 R 结尾要吞掉）
+                    # ESC[ → CSI：进入收集态（终端查询序列 n/c 结尾要吞掉）
                     self._in_csi = True
                     self._csi_buf = ""
                 else:
@@ -161,7 +210,7 @@ class OscParser:
                         i += 2
                         continue
                     if data[i + 1] == "[":
-                        # ESC[ → CSI：进入收集态（DSR 响应 R 结尾要吞掉）
+                        # ESC[ → CSI：进入收集态（终端查询序列 n/c 结尾要吞掉）
                         self._in_csi = True
                         self._csi_buf = ""
                         i += 2
@@ -197,6 +246,10 @@ class OscParser:
             self._handle_133(payload[4:], events)
         elif payload.startswith("7;"):
             self._handle_osc7(payload[2:], events)
+        elif payload == "11;?":
+            events.append(("query", "osc_bg"))   # 背景色查询 → 后端应答
+        elif payload == "10;?":
+            events.append(("query", "osc_fg"))   # 前景色查询 → 后端应答
         # 其它 OSC（设标题等）：不影响帧状态，也不回显（控制序列不是给人看的）
 
     def _handle_133(self, body: str, events: List[Tuple[str, object]]) -> None:

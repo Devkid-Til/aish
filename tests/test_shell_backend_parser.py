@@ -186,28 +186,52 @@ def test_color_ansi_in_output_preserved_in_echo():
     assert "\x1b[33m" in captured                # 也进捕获（剥 ANSI 是上层 strip_ansi 的事）
 
 
-def test_dsr_cursor_position_report_swallowed():
-    """DSR 光标位置报告（ESC[28;1R）是终端→host 协议、非命令输出，吞掉不显 ^[。"""
+def test_terminal_query_csi_emits_query_event():
+    """终端查询 CSI（ESC[6n DSR 光标位置查询）不回显，转成 query 事件交给后端应答。"""
     p = OscParser()
-    echo, captured, _ = _run_full(p, f"{C}\x1b[28;1Rhello{D0}")
-    assert "\x1b[28;1R" not in echo              # DSR 响应被吞
+    echo, captured, events = _run_full(p, f"{C}\x1b[6nhello{D0}")
+    assert "\x1b[6n" not in echo
+    assert ("query", "cpr") in events
     assert "hello" in echo and "hello" in captured
 
 
-def test_csi_other_than_dsr_still_echoed():
-    """颜色/光标 CSI（非 R 结尾）照常回显——不误伤正常控制序列。"""
+def test_terminal_query_da_emits_query_event():
+    """设备属性查询（ESC[c 主 / ESC[>0c 次级）转成 da/da2 query 事件。"""
     p = OscParser()
-    echo, _, _ = _run_full(p, f"{C}\x1b[33myellow\x1b[0m\x1b[?25l{D0}")
-    assert "\x1b[33m" in echo and "\x1b[0m" in echo and "\x1b[?25l" in echo
+    echo, _, events = _run_full(p, f"{C}\x1b[c\x1b[>0chello{D0}")
+    assert "\x1b[c" not in echo and "\x1b[>0c" not in echo
+    assert ("query", "da") in events and ("query", "da2") in events
+    assert "hello" in echo
 
 
-def test_dsr_split_across_feeds_swallowed():
-    """DSR 响应跨 read 边界拆分也能被完整吞掉。"""
+def test_terminal_query_csi_split_across_feeds():
+    """终端查询序列跨 read 边界拆分也能被完整识别为 query 事件。"""
     p = OscParser()
-    echo1, _ = p.feed(f"{C}\x1b[2")
-    echo2, _ = p.feed("8;1Rdone")
-    assert "\x1b[28;1R" not in echo1 and "\x1b[28;1R" not in echo2
-    assert "done" in echo2
+    echo1, ev1 = p.feed(f"{C}\x1b[6")
+    echo2, ev2 = p.feed("nhello")
+    assert "\x1b[6n" not in echo1 and "\x1b[6n" not in echo2
+    assert ("query", "cpr") in (ev1 + ev2)
+    assert "hello" in echo2
+
+
+def test_osc_color_query_emits_query_event():
+    """OSC 10;? / 11;? 颜色查询转成 osc_fg/osc_bg query 事件（不回显）。"""
+    p = OscParser()
+    echo, _, events = _run_full(p, f"{C}\x1b]11;?\x1b\\\x1b]10;?\x1b\\hello{D0}")
+    assert "\x1b]11;?" not in echo and "\x1b]10;?" not in echo
+    assert ("query", "osc_bg") in events and ("query", "osc_fg") in events
+    assert "hello" in echo
+
+
+def test_terminal_query_response_bytes():
+    """terminal_query_response 对各类查询返回终端模拟器应答字节。"""
+    from aish.osc import terminal_query_response
+    assert terminal_query_response("cpr") == "\x1b[1;1R"
+    assert terminal_query_response("dsr") == "\x1b[0n"
+    assert terminal_query_response("da") == "\x1b[?1;2c"
+    assert terminal_query_response("da2") == "\x1b[>0;0;0c"
+    assert terminal_query_response("osc_bg") == "\x1b]11;rgb:0000/0000/0000\x1b\\"
+    assert terminal_query_response("osc_fg") == "\x1b]10;rgb:e4e4/e4e4/e4e4\x1b\\"
 
 
 # ---- _parse_whence：词身份解析（zsh whence -w / bash type）----

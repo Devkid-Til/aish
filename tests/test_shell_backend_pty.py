@@ -447,3 +447,111 @@ def test_tail_capture_and_log_file(backend, tmp_path):
     content = log.read_text(encoding="utf-8")
     assert "HEAD-MARKER" in content             # 全量轨：头部在日志里
     assert "TAIL-MARKER" in content
+
+
+def test_interrupt_signals_tcgetpgrp_foreground_group(backend, monkeypatch):
+    """I1：interrupt() 打 pty 前台进程组（tcgetpgrp），而非 shell 组（getpgid）。
+
+    常驻 shell 跑前台命令时把命令 fork 进独立进程组（job control）并 tcsetpgrp 成
+    pty 前台组，shell 自己在 wait。打 getpgid(shell) 组 → 前台命令收不到 SIGINT、
+    打断不了。回归：旧实现正是 getpgid 打错组。
+    """
+    import signal
+    backend._pid = 12345
+    # 真 fd（/dev/null）——不能硬编码假 fd 数字，会撞 pytest 的捕获 fd 导致 EBADF
+    backend._fd = os.open(os.devnull, os.O_RDWR)
+    kills = []
+    monkeypatch.setattr(os, "tcgetpgrp", lambda fd: 999)
+    monkeypatch.setattr(os, "killpg", lambda pgrp, sig: kills.append((pgrp, sig)))
+    backend.interrupt()
+    assert kills == [(999, signal.SIGINT)]    # 打在 tcgetpgrp 返回的前台组 999
+
+
+def test_interrupt_falls_back_to_getpgid(backend, monkeypatch):
+    """tcgetpgrp 失败（无 fd / 前台组已散）→ 退回 killpg(getpgid(shell))。"""
+    backend._pid = 12345
+    backend._fd = os.open(os.devnull, os.O_RDWR)
+    def boom(fd):
+        raise OSError("not a tty")
+    monkeypatch.setattr(os, "tcgetpgrp", boom)
+    monkeypatch.setattr(os, "getpgid", lambda pid: 111)
+    monkeypatch.setattr(os, "killpg", lambda pgrp, sig: kills.append(pgrp))
+    kills = []
+    backend.interrupt()
+    assert kills == [111]                     # 退回到 shell 进程组
+
+
+def test_interrupt_kills_foreground_returns_130_next_clean(backend):
+    """I1 端到端：interrupt() 打断前台命令返回 130。
+
+    用简单命令 `sleep 30`（单一前台进程，fork 后立即进入独立进程组）。等 2s 让 sleep
+    确已运行、tcsetpgrp 成 pty 前台组，再从后台线程调 interrupt()——tcgetpgrp 拿到
+    sleep 的组、SIGINT 杀掉它，命令返回 130 而非 0。注意 backend.run 必须在主线程
+    （_run_persistent 要 signal.signal 装 SIGWINCH，仅主线程可装），故 interrupt()
+    放后台线程（只 tcgetpgrp+killpg，线程安全）。
+    """
+    import time as _t
+    backend._spawn()
+
+    def interrupter():
+        _t.sleep(2.0)                          # 等 sleep 进入前台进程组
+        backend.interrupt()
+
+    t = threading.Thread(target=interrupter, daemon=True)
+    t.start()
+    code, out = backend.run("sleep 30", echo=False)
+    assert code == 130
+    t.join(timeout=5)
+
+    code2, out2 = backend.run("echo AFTER", echo=False)
+    assert code2 == 0
+    assert "AFTER" in out2
+
+
+def test_ctrl_c_keyboardinterrupt_drains_leftover(backend):
+    """I2：真 SIGINT（KeyboardInterrupt）路径排水——残留输出不毒化下一条。
+
+    跑无限输出的 `yes AISH-LEFTOVER`，1.5s 后给主进程发 SIGINT（用户在真终端 Ctrl+C
+    的等价物）→ _run_persistent 的 except KeyboardInterrupt 转发进 pty 前台组 +
+    _drain_until_done 排空残留 + 收 D;130。下一条 `echo AFTER` 输出必须干净（不含
+    AISH-LEFTOVER）。回归：旧实现中断后直接 break 不排水，yes 的残留会毒化下一条。
+    """
+    import signal
+    import time as _t
+    backend._spawn()
+
+    def killer():
+        _t.sleep(1.5)
+        os.kill(os.getpid(), signal.SIGINT)
+
+    threading.Thread(target=killer, daemon=True).start()
+    code, out = backend.run("yes AISH-LEFTOVER", echo=False)
+    assert code == 130
+
+    code2, out2 = backend.run("echo AFTER", echo=False)
+    assert code2 == 0
+    assert "AFTER" in out2
+    assert "AISH-LEFTOVER" not in out2
+
+
+def test_terminal_query_answered_back_to_pty(backend):
+    """终端查询被应答：命令发 ESC[6n（DSR 光标查询），aish 把 CPR（ESC[1;1R）写回 pty，
+    命令能从 stdin 读到——像面对真终端一样。用 Python 设 raw 后发查询、读应答、打 hex
+    （_strip_ansi 会剥掉 ESC 序列本身，hex 才能留在 out 里断言）。"""
+    backend._spawn()
+    cmd = (
+        "python3 -c '"
+        "import os,select,tty,termios;"
+        "old=termios.tcgetattr(0);"
+        "tty.setraw(0);"
+        "os.write(1,b\"\\x1b[6n\");"
+        "r,_,_=select.select([0],[],[],2);"
+        "d=os.read(0,64) if r else b\"NONE\";"
+        "termios.tcsetattr(0,termios.TCSADRAIN,old);"
+        "print(\"GOT:\"+d.hex())"
+        "'"
+    )
+    code, out = backend.run(cmd, echo=False)
+    assert code == 0
+    assert "GOT:1b5b313b3152" in out          # \x1b[1;1R 的 hex
+

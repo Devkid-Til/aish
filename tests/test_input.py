@@ -242,3 +242,15 @@ def test_graceful_exit_closes_backend_and_prints(monkeypatch, capsys):
     monkeypatch.setattr("aish.platform.ShellBackend.get", classmethod(lambda cls: _BadBackend()))
     cli._graceful_exit()                          # 不抛栈即通过
     assert "再见" in capsys.readouterr().out
+
+
+def test_cpr_disabled_to_avoid_dsr_leak():
+    """U1：关掉 prompt_toolkit 的 CPR（DSR 光标查询），避免真终端漏 ^[[28;1R。
+
+    prompt_toolkit 默认发 ESC[6n 查光标位置，响应 ESC[行;列R 常在它没读 stdin 时
+    回来、漏成乱码。aish 靠 PROMPT_TOOLKIT_NO_CPR=1 让 prompt_toolkit 压根不发 DSR
+    （input 模块 import 时已设置）。之前靠 OscParser 吞是修错了层——那个响应不走 pty。
+    """
+    import os
+    assert os.environ.get("PROMPT_TOOLKIT_NO_CPR") == "1"
+
